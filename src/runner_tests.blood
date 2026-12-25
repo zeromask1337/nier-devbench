@@ -1,0 +1,620 @@
+namespace devbench
+
+priv const TEST_SID: str = "0123456789abcdef0123456789abcdef"
+
+priv fn runner_fixture(root: str) -> SessionInfo {
+    SessionInfo { id: TEST_SID, work_dir: "$root/game", log_dir: "$root/log", prof_dir: "$root/prof",
+        display: .Some(":87"), sink: "devbench-null_test" }
+}
+
+test "runner integrity covers hash size and mtime" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let file = "${t.path()}/file"
+        defer std.r#test.TempDir.close(move t)?
+        fixture_file(file, "before")?
+        let guard = IntegrityGuard { paths: [file.clone()] }
+        assert (try guard.verify()).is_err()
+        let before = guard.snapshot()?
+        let entry = before.get(file)?
+        assert entry.size == 6
+        assert entry.sha256 == std.enc.hex_32(std.crypto.sha256("before"))
+        assert guard.verify()?.get(file)? == entry
+        fixture_file(file, "BEFORE")?
+        host_utime_ns(file, entry.mtime_ns)?
+        assert ((try guard.verify()).err() ?? runtime_err("")).message.contains("CHANGED")
+        let _ = guard.snapshot()?
+        host_utime_ns(file, entry.mtime_ns + 2000000)?
+        assert (try guard.verify()).is_err()
+    }
+}
+
+test "runner integrity detects additions deletions and symlinks recursively" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let guard = IntegrityGuard { paths: [root.clone()] }
+        let _ = guard.snapshot()?
+        let save = "$root/nested/save.dat"
+        fixture_file(save, "slot")?
+        assert (try guard.verify()).is_err()
+        let _ = guard.snapshot()?
+        std.sys.Fs.remove(save)?
+        assert (try guard.verify()).is_err()
+        host_symlink(root, save)?
+        assert (try guard.snapshot()).is_err()
+        let redirected = IntegrityGuard { paths: [save.clone()] }
+        assert (try redirected.snapshot()).is_err()
+    }
+}
+
+priv fn changed_on_failure(path: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let guard = IntegrityGuard { paths: [path.clone()] }
+    guard.with_snapshot { =>
+        try {
+            fixture_file("$path/added", "")?
+            fail value_err("original failure")
+        }
+    }?
+}
+
+test "runner integrity is verified on failure" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        assert ((try changed_on_failure(root)).err() ?? runtime_err("")).message.contains("CHANGED")
+    }
+}
+
+priv service AudioScript {
+    fn reset(answers: Vec<str>)
+    fn calls() -> Vec<str>
+}
+
+priv layer ScriptedAudio: PactlRunner, AudioScript {
+    let replies: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    let record: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn reset(answers: Vec<str>) {
+        replies.with_mutex { mut v => v = answers.clone(); v.reverse() }
+        record.with_mutex { mut v => v.clear() }
+    }
+    fn calls() -> Vec<str> { record.with_mutex { mut v => v.clone() } }
+    fn run(args: Vec<str>) -> str fails { DevError } {
+        record.with_mutex { mut v => v.push(std.text.join(args, " ")) }
+        replies.with_mutex { mut v => v.pop() catch { std.NotFound { .. } => fail runtime_err("Unexpected pactl invocation") } }
+    }
+}
+
+test "runner audio creates checks and unloads exactly its own null sink" {
+    provide { ScriptedAudio } {
+        AudioScript.reset(["hardware", "1 hardware", "7", "2 devbench-null_test", "hardware",
+            "7 module-null-sink sink_name=devbench-null_test", "", "1 hardware", "hardware"])
+        let audio = AudioSinkGuard.new("test")?
+        audio.start_with()?
+        assert audio.module_id == Option.Some(7u64)
+        audio.stop_with()?
+        audio.stop_with()?
+        let calls = AudioScript.calls()
+        assert calls.contains("unload-module 7")
+        assert !std.text.join(calls, " ").contains("set-default-sink")
+        assert calls.len() == 9
+    }
+}
+
+test "runner audio refuses reused module id mismatched type and changed default" {
+    provide { ScriptedAudio } {
+        for line in ["7 module-null-sink sink_name=other", "7 module-other sink_name=devbench-null_test",
+            "17 module-null-sink sink_name=devbench-null_test", "7 module-null-sink sink_name=devbench-null_test2"] {
+            AudioScript.reset([line.clone(), "1 other", "other"])
+            let audio = AudioSinkGuard.new("test")?
+            audio.module_id = .Some(7)
+            audio.default_sink = .Some("hardware")
+            assert ((try audio.stop_with()).err() ?? runtime_err("")).message.contains("Default sink")
+            assert !std.text.join(AudioScript.calls(), " ").contains("unload-module")
+        }
+    }
+}
+
+test "runner audio rejects residual sinks invalid ids and unsafe setup" {
+    provide { ScriptedAudio } {
+        for name in ["", "x/y", "x y", "x.y", "ñ", "name\n"] { assert (try AudioSinkGuard.new(name)).is_err() }
+        let audio = AudioSinkGuard.new("test")?
+        audio.module_id = .Some(7)
+        audio.default_sink = .Some("hardware")
+        AudioScript.reset(["", "1 devbench-null_test"])
+        assert ((try audio.stop_with()).err() ?? runtime_err("")).message.contains("Failed to remove")
+        let fresh = AudioSinkGuard.new("test")?
+        AudioScript.reset(["hardware", "1 devbench-null_test"])
+        assert (try fresh.start_with()).is_err()
+        assert AudioScript.calls().len() == 2
+        AudioScript.reset(["hardware", "", "7", "", "7 module-null-sink sink_name=devbench-null_test", "", "", "hardware"])
+        assert (try fresh.start_with()).is_err()
+        assert AudioScript.calls().contains("unload-module 7")
+    }
+}
+
+test "runner stock command removes host renderer and desktop settings" {
+    provide { std.sys.Env.Test } {
+        for key in ["DISPLAY", "WAYLAND_DISPLAY", "NIER_SCENE", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH",
+            "WINEDLLOVERRIDES", "NVR_TEST", "DEVBENCH_X", "LD_PRELOAD", "XAUTHORITY", "DXVK_FOO", "PROTON_FOO"] {
+            std.sys.Env.Test.set(key, ":0")
+        }
+        let paths = RunnerPaths { state_root: "/test" }
+        let session = runner_fixture("/test")
+        let launch = game_command(session, GameOptions { profiler: false }, paths)?
+        let common = "$STEAM/steamapps/common"
+        let expected: Vec<str> = ["$common/SteamLinuxRuntime_4/run", "--", "$common/Proton 11.0/proton", "run", "/test/game/NieRAutomata.exe"]
+        assert launch.argv == expected
+        for key in ["WAYLAND_DISPLAY", "NIER_SCENE", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "WINEDLLOVERRIDES",
+            "NVR_TEST", "DEVBENCH_X", "LD_PRELOAD", "XAUTHORITY", "DXVK_FOO", "PROTON_FOO"] {
+            assert !launch.env.contains(key)
+        }
+        assert launch.env.get("STEAM_COMPAT_DATA_PATH")? == "/test/prefix"
+        assert launch.env.get("PULSE_SINK")? == session.sink
+        assert launch.env.get("DISPLAY")? == ":87"
+        assert launch.env.get("SteamAppId")? == "524220"
+    }
+}
+
+test "runner proxy highfps and private NVR command" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/bin")
+        let paths = RunnerPaths { state_root: "/test" }
+        let session = runner_fixture("/test")
+        let opts = GameOptions { proxy: .Some("xinput1_4.dll"), highfps: true }
+        let stock = game_command(session, opts, paths)?
+        assert stock.env.get("WINEDLLOVERRIDES")? == "xinput1_4=n,b;dinput8=n,b"
+        assert stock.env.get("WINEPATH")? == "Z:/test/game"
+        assert stock.env.get("PATH")? == "/test/game:/bin"
+        assert stock.env.get("DXVK_FRAME_RATE")? == "0"
+        session.build = "live-v31"
+        session.capture = true
+        opts.syncval = true
+        opts.options.insert("NIER_FSR", "off")
+        let cmd = game_command(session, opts, paths)?
+        assert cmd.argv[0] == "/test/nvr/run.sh"
+        assert cmd.argv[1] == "bash" && cmd.argv[2] == "-ec"
+        assert cmd.argv[3] == "cp -- \"$$1\" ./; shift; exec \"$$@\""
+        assert cmd.argv[5] == "/test/game/xinput1_4.dll"
+        assert !std.text.join(cmd.argv, " ").contains(LIVE)
+        assert cmd.env.get("VK_INSTANCE_LAYERS")? == "VK_LAYER_LOCAL_nier_devbench:VK_LAYER_KHRONOS_validation"
+        assert cmd.env.get("VK_ADD_LAYER_PATH")? == "${paths.project}/layers:$LAB/validate/vvl"
+        assert cmd.env.get("DEVBENCH_CAPTURE_ENABLE")? == "1"
+        assert cmd.env.get("NIER_FPS")? == "unlimited"
+        assert cmd.env.get("NIER_FSR_MENU")? == "0"
+        assert cmd.env.get("NIER_FSR")? == "off"
+        assert cmd.env.get("VK_LAYER_ENABLES")?.contains("SYNCHRONIZATION")
+        for proxy in ["steam_api64.DLL", "DINPUT8.dll", "d3d11.dll", "dxgi.dll", ".dll", "a.b.dll", "x.exe", "x-y.dll"] {
+            assert (try game_command(session, GameOptions { proxy: .Some(proxy.clone()) }, paths)).is_err()
+        }
+        for key in ["DISPLAY", "NIER_", "NIER_abc", "NIER_1\n", "NIER_BAD-KEY"] {
+            let invalid = GameOptions {}
+            invalid.options.insert(key.clone(), ":0")
+            assert (try game_command(session, invalid, paths)).is_err()
+        }
+    }
+}
+
+test "runner gamescope ready pipe and private display safety" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let exe = "$root/dev/usr/bin/gamescope"
+        fixture_file(exe, "")?
+        host_chmod(exe, 0o755)?
+        let launch = gamescope_command(7, RunnerPaths { lab: root.clone() })?
+        assert launch.argv[0] == exe
+        assert launch.argv[launch.argv.len() - 2] == "-R"
+        assert launch.argv[launch.argv.len() - 1] == "7"
+        assert launch.argv.contains("headless")
+        assert !launch.env.contains("DISPLAY") && !launch.env.contains("WAYLAND_DISPLAY")
+    }
+    assert private_display(":2 gamescope-0\n", ":1")? == ":2"
+    for value in ["", ":0", ":1", "desktop:2", ":0.0", "wayland-0", ":01", ":2.1", ":2x"] {
+        assert (try private_display(value, ":1.0")).is_err()
+    }
+}
+
+test "runner latest frame ignores partial lines and selects newest bounded tail" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        assert latest_frame(root)?.is_none()
+        let first = "$root/frames-18.csv"
+        fixture_file(first, "frame,mono_ns,swap_w,swap_h\n1,89,1600,900\n2,90,2560,14")?
+        assert latest_frame(root)? == Option.Some(PresentFrame { mono_ns: 89, width: 1600, height: 900 })
+        host_utime_ns(first, 1)?
+        let next = "$root/frames-9.csv"
+        fixture_file(next, "frame,mono_ns,width,height\n1,3,4")?
+        assert latest_frame(root)?.is_none()
+        let text = "frame,mono_ns,width,height\n"
+        for _ in 0..800u64 { text.push("1,2,1600,900\n") }
+        text.push("2,123,2560,1440\n3,124,")
+        fixture_file(next, text)?
+        assert latest_frame(root)? == Option.Some(PresentFrame { mono_ns: 123, width: 2560, height: 1440 })
+    }
+}
+
+test "runner prefix save overlay, clean refresh and redirect guard" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { state_root: "$root/state", saves: "$root/source", lab: "$root/lab" }
+        make_dirs("$root/lab/compat/pfx/drive_c")?
+        fixture_file("$root/source/SlotData_0.dat", "real")?
+        for name in ["Graphic.ini", "SystemData.dat", "GameData.dat"] {
+            fixture_file("$root/lab/opts/high/$name", "preset")?
+        }
+        prepare_prefix(true, paths)?
+        let dest = prefix_saves(paths)?
+        assert std.sys.Fs.read_text("$dest/Graphic.ini")? == "preset"
+        fixture_file("$dest/SlotData_0.dat", "mutated")?
+        fixture_file("$dest/extra", "")?
+        prepare_prefix(false, paths)?
+        assert std.sys.Fs.read_text("$dest/SlotData_0.dat")? == "real"
+        assert !std.sys.Fs.exists("$dest/extra")?
+        assert !std.sys.Fs.exists("$dest/Graphic.ini")?
+        discard_saves(paths)?
+        host_symlink(paths.saves, dest)?
+        assert (try discard_saves(paths)).is_err()
+        assert std.sys.Fs.read_text("$root/source/SlotData_0.dat")? == "real"
+        std.sys.Fs.remove(dest)?
+        host_symlink(paths.saves, "$root/source/redirect")?
+        assert (try prepare_prefix(false, paths)).is_err()
+        assert !std.sys.Fs.exists(dest)?
+    }
+}
+
+test "runner scope and build path injection" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { state_root: root.clone() }
+        assert (try scope_name("../session", "game")).is_err()
+        assert (try scope_name("ABCDEF0123456789abcdef0123456789", "gs")).is_err()
+        assert (try scope_name(TEST_SID, "custom")).is_err()
+        assert scope_name(TEST_SID, "game")? == "nier-devbench-$TEST_SID-game.scope"
+        assert resolve_build("stock", paths)?.is_none()
+        assert resolve_build("live-v31", paths)? == Option.Some(LIVE)
+        fixture_file("$root/live/run.sh", "")?
+        fixture_file("$root/builds/demo/run.sh", "")?
+        host_symlink("$root/live", "$root/builds/redirect")?
+        assert (try resolve_build("../live", paths)).is_err()
+        assert (try resolve_build("redirect", paths)).is_err()
+        assert resolve_build("demo", paths)? == Option.Some("$root/builds/demo")
+        assert resolve_build("$root/live", paths)? == Option.Some("$root/live")
+        assert !is_pid_owned(0, "fake")
+        assert scope_members(scope_name(TEST_SID, "gs")?)?.is_empty()
+    }
+}
+
+priv struct ScreenScript {
+    width: u64 = 2560
+    height: u64 = 1440
+    frozen: bool = false
+    owned: bool = true
+    valid: bool = true
+    mismatch_after: u64 = 99999
+    queries: u64 = 0
+    grabbed: bool = false
+    ungrabs: u64 = 0
+    keys: Vec<str> = []
+    events: u64 = 0
+    states: u64 = 0
+}
+
+priv service ScreenControl {
+    fn reset(s: ScreenScript)
+    fn read() -> ScreenScript
+}
+
+priv layer ScriptedScreen: WindowIO, CompanionReader, ScreenControl {
+    let script: std.sync.Shared<std.sync.Mutex<ScreenScript>> = std.sync.Shared.new_mutex<ScreenScript>(ScreenScript {})
+    fn reset(s: ScreenScript) { script.with_mutex { mut v => v = s.clone() } }
+    fn read() -> ScreenScript { script.with_mutex { mut v => v.clone() } }
+    fn owned(pid: u64, _unit: str) -> bool { script.with_mutex { mut v => pid == 70 || v.owned } }
+    fn query(_handle: u64) -> HostX11Focus {
+        script.with_mutex { mut v =>
+            v.queries += 1
+            HostX11Focus { valid: if v.valid { 1 } else { 0 }, wid: if v.queries > v.mismatch_after { 42 } else { 41 },
+                pid: 60, width: 2560, height: 1440, is_nier_class: 1 }
+        }
+    }
+    fn grab(_handle: u64) { script.with_mutex { mut v => v.grabbed = true } }
+    fn ungrab(_handle: u64) { script.with_mutex { mut v => v.grabbed = false; v.ungrabs += 1 } }
+    fn key(_handle: u64, name: str, down: i32) fails { DevError } {
+        script.with_mutex { mut v =>
+            if !v.grabbed { fail runtime_err("XTest called outside server grab") }
+            v.events += 1
+            if down == 1 { v.keys.push(name.clone()) }
+        }
+    }
+    fn frame(_dir: str) -> Option<PresentFrame> {
+        script.with_mutex { mut v =>
+            Option.Some(PresentFrame { mono_ns: if v.frozen { 1 } else { v.queries }, width: v.width, height: v.height })
+        }
+    }
+    fn available() -> bool { true }
+    fn state(_port: u64) -> CompanionState {
+        script.with_mutex { mut v =>
+            v.states += 1
+            CompanionState { in_gameplay: v.states > 8, is_loading: v.states <= 8, frame: .Some(v.states) }
+        }
+    }
+}
+
+priv fn fixture_window() -> GameWindow {
+    GameWindow { handle: 1, server_pid: 70, gs_unit: "gs", game_unit: "game" }
+}
+
+test "runner startup stall and frozen swapchain never send input" {
+    provide { ScriptedScreen, std.sys.Clock.Test } {
+        let session = runner_fixture("/test")
+        let opts = BootstrapOptions { title_delay_ms: 50000 }
+        for frozen in [false, true] {
+            let window = fixture_window()
+            ScreenControl.reset(if frozen { ScreenScript { frozen: true } } else { ScreenScript { width: 1600, height: 900 } })
+            let e = (try navigate(mut session, mut window, opts)).err() ?? runtime_err("no timeout")
+            assert e.kind == "TimeoutError"
+            assert e.message.contains(if frozen { "Frozen" } else { "1600x900" })
+            assert ScreenControl.read().events == 0
+        }
+    }
+}
+
+test "runner title sequence waits ten stable companion frames" {
+    provide { ScriptedScreen, std.sys.Clock.Test } {
+        let window = fixture_window()
+        let session = runner_fixture("/test")
+        navigate(mut session, mut window, BootstrapOptions { profiler: false, companion: true, title_delay_ms: 1000 })?
+        assert session.gameplay_verified == Option.Some(true)
+        assert session.pid == Option.Some(60u64)
+        let s = ScreenControl.read()
+        assert s.states == 19
+        assert s.keys.len() == LOAD_SLOT.len()
+        for i in 0..s.keys.len() { assert s.keys[i] == LOAD_SLOT[i].0 }
+        assert s.events == 12 && s.ungrabs == 12 && !s.grabbed
+    }
+}
+
+test "runner title state four opens once and repeats only confirmation" {
+    provide { ScriptedScreen, std.sys.Clock.Test } {
+        let window = fixture_window()
+        let nav = Navigation {}
+        let state = CompanionState { in_title: true, title_state: 4 }
+        title_action(mut window, mut nav, state, 2000, false)?
+        title_action(mut window, mut nav, state, 5000, false)?
+        assert std.text.join(ScreenControl.read().keys, " ") == "Return Left Return Left Return"
+    }
+}
+
+test "runner focus mismatch blocks XTest and always ungrabs" {
+    provide { ScriptedScreen, std.sys.Clock.Test } {
+        for s in [ScreenScript { valid: false }, ScreenScript { owned: false }] {
+            ScreenControl.reset(s)
+            let window = fixture_window()
+            let e = (try window.tap("Return")).err() ?? runtime_err("")
+            assert e.message.contains("lost focus")
+            let seen = ScreenControl.read()
+            assert seen.events == 0 && seen.ungrabs == 1 && !seen.grabbed
+        }
+        ScreenControl.reset(ScreenScript { mismatch_after: 1 })
+        let window = fixture_window()
+        assert (try window.tap("Return")).is_err()
+        let seen = ScreenControl.read()
+        assert seen.events == 1 && seen.ungrabs == 2 && !seen.grabbed
+    }
+}
+
+priv struct SessionTrace {
+    games: u64 = 0
+    stops: Vec<str> = []
+    audio_stops: u64 = 0
+    fail_stop: bool = false
+}
+
+priv service SessionControl {
+    fn trace() -> SessionTrace
+    fn block_stop()
+}
+
+priv layer ScriptedSession: SessionRuntime, SessionControl {
+    let calls: std.sync.Shared<std.sync.Mutex<SessionTrace>> = std.sync.Shared.new_mutex<SessionTrace>(SessionTrace {})
+    fn trace() -> SessionTrace { calls.with_mutex { mut c => c.clone() } }
+    fn block_stop() { calls.with_mutex { mut c => c.fail_stop = true } }
+    fn audio_start(mut audio: AudioSinkGuard) { audio.module_id = .Some(7); audio.default_sink = .Some("hardware") }
+    fn audio_stop(mut _audio: AudioSinkGuard) { calls.with_mutex { mut c => c.audio_stops += 1 } }
+    fn steam(_paths: RunnerPaths) {}
+    fn gamescope(mut session: SessionInfo, _paths: RunnerPaths) { session.display = .Some(":87"); session.gamescope_pid = .Some(70) }
+    fn game(_session: SessionInfo, _launch: RunnerCommand) -> u64 { calls.with_mutex { mut c => c.games += 1 }; 71 }
+    fn navigate_game(mut _session: SessionInfo, _opts: BootstrapOptions) fails { DevError } {
+        if calls.with_mutex({ mut c => c.games }) == 1 { fail timeout_err("First bootstrap timed out") }
+    }
+    fn stop(unit: str, _child: u64) fails { DevError } {
+        calls.with_mutex { mut c =>
+            c.stops.push(unit.clone())
+            if c.fail_stop { fail runtime_err("Still running") }
+        }
+    }
+}
+
+test "runner stale cleanup ignores recorded work directory and validates session ID" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let manager = SessionManager { paths: RunnerPaths { state_root: root.clone() } }
+        let keep = "$root/keep"
+        fixture_file("$keep/important", "untouched")?
+        let path = "$root/sessions/active.json"
+        fixture_file(path, "{\"id\":\"../keep\",\"work_dir\":\"$keep\"}")?
+        assert (try manager.stop()).is_err()
+        assert SessionControl.trace().stops.is_empty()
+        fixture_file(path, "{\"id\":\"$TEST_SID\",\"work_dir\":\"$keep\"}")?
+        let status = manager.status()?
+        assert !status.active
+        let json = std.json.encode(status)
+        assert !json.contains("\"session\"")
+        assert std.json.decode<SessionStatus>(json)?.session.is_some()
+        let result = manager.stop()?
+        assert result.stopped == Option.Some(TEST_SID)
+        assert SessionControl.trace().stops.len() == 2
+        assert std.sys.Fs.read_text("$keep/important")? == "untouched"
+        assert load_active_session(manager.paths)?.is_none()
+        assert manager.stop()?.stopped.is_none()
+        assert std.json.encode(manager.status()?) == "{\"active\":false}"
+        save_session(SessionInfo { id: TEST_SID, work_dir: keep.clone() }, manager.paths)?
+        host_symlink(keep, "$root/sessions/$TEST_SID")?
+        assert (try manager.stop()).is_err()
+        assert std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text("$keep/important")? == "untouched"
+    }
+}
+
+test "runner keeps session record on incomplete scope cleanup" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let manager = SessionManager { paths: RunnerPaths { state_root: root.clone() } }
+        save_session(runner_fixture(root), manager.paths)?
+        SessionControl.block_stop()
+        assert (try manager.stop()).is_err()
+        assert load_active_session(manager.paths)?.is_some()
+        assert SessionControl.trace().stops.len() == 2
+        assert SessionControl.trace().audio_stops == 1
+    }
+}
+
+priv fn fixture_paths(root: str) -> RunnerPaths needs { std.sys.Fs } fails { DevError } {
+    let source = "$root/source"
+    let paths = RunnerPaths { game: source.clone(), exe: "$source/NieRAutomata.exe", saves: "$source/saves",
+        state_root: "$root/state", live: "$root/live", lab: "$root/lab", project: "$root/project",
+        exe_sha256: std.enc.hex_32(std.crypto.sha256("fixture")) }
+    fixture_file(paths.exe, "fixture")?
+    fixture_file("${paths.saves}/SlotData_0.dat", "real")?
+    make_dirs("${paths.state_root}/prefix/pfx/drive_c")?
+    for name in ["build/nvr.so", "bridge/bin/d3d11.dll", "bridge/bin/dxgi.dll"] {
+        fixture_file("${paths.live}/$name", "protected")?
+    }
+    paths
+}
+
+test "runner complete stock session retries bootstrap then stops from saved JSON" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = fixture_paths(root)?
+        let manager = SessionManager { paths: paths.clone() }
+        let opts = StartOptions { profile: false, high: false, companion: .Disabled }
+        let session = manager.start("stock", opts)?
+        assert SessionControl.trace().games == 2
+        assert SessionControl.trace().audio_stops == 1
+        let loaded = load_active_session(paths)? ?? runner_fixture("")
+        assert loaded.pid == Option.Some(71u64)
+        assert loaded.id == session.id
+        assert loaded.sink_module_id == Option.Some(7u64)
+        assert loaded.default_sink == Option.Some("hardware")
+        assert loaded.integrity.is_some()
+        assert (try manager.start("stock", opts)).is_err()
+        let work = session.work_dir
+        assert !host_samefile("$work/NieRAutomata.exe", paths.exe)?
+        assert std.sys.Fs.read_text("$work/NieRAutomata.exe")? == "fixture"
+        assert host_stat("$work/data")?.is_symlink != 0
+        assert host_stat("$work/steam_api64.dll")?.is_symlink != 0
+        let sessions = "${paths.state_root}/sessions"
+        let dirs = std.sys.Fs.list(sessions)?.filter { entry => entry.kind is .Dir }
+        assert dirs.len() == 1 && dirs[0].name == session.id
+        let dest = prefix_saves(paths)?
+        fixture_file("$dest/SlotData_0.dat", "mutated")?
+        let another = SessionManager { paths: paths.clone() }
+        let result = another.stop()?
+        assert result.stopped == Option.Some(session.id.clone())
+        assert !std.sys.Fs.exists(work)?
+        assert !std.sys.Fs.exists(dest)?
+        assert std.sys.Fs.read_text("${paths.saves}/SlotData_0.dat")? == "real"
+        let trace = SessionControl.trace()
+        assert trace.audio_stops == 2
+        assert trace.stops.len() == 4
+        assert trace.stops[2] == scope_name(session.id, "game")?
+        assert trace.stops[3] == scope_name(session.id, "gs")?
+    }
+}
+
+test "runner verifies protected files on stop and rejects invalid settings" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = fixture_paths(root)?
+        let manager = SessionManager { paths: paths.clone() }
+        for opts in [StartOptions { ipc_port: 0 }, StartOptions { ipc_port: 65536 }, StartOptions { retries: -1 }] {
+            assert ((try manager.start("stock", opts)).err() ?? runtime_err("")).kind == "ValueError"
+        }
+        let opts = StartOptions { profile: false, high: false, companion: .Disabled, bootstrap_game: false }
+        let _ = manager.start("stock", opts)?
+        fixture_file(paths.exe, "changed")?
+        assert ((try manager.stop()).err() ?? runtime_err("")).message.contains("CHANGED")
+        assert ((try manager.start("stock", opts)).err() ?? runtime_err("")).message.contains("Unsupported")
+        assert load_active_session(paths)?.is_none()
+    }
+}
+
+test "runner production services can stop an empty session and validate input offline" {
+    provide { std.sys.Host, HostBridge, std.sys.ProcSys, NoCompanionReader, LiveSessionRuntime } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let manager = SessionManager { paths: RunnerPaths { state_root: root.clone() } }
+        assert !manager.stop()?.active
+        assert (try manager.start("stock", StartOptions { retries: -1 })).is_err()
+    }
+}
+
+test "runner detached subprocess inherits ready descriptor and releases it on exit" {
+    provide { std.sys.Host, HostBridge, std.sys.ProcSys } {
+        let fds = Vec.filled<i32>(2, -1)
+        assert HostBridge.pipe(mut fds) == 0
+        let reader = fds[0]
+        let writer = fds[1]
+        defer close_runner_fd(reader)
+        let pid = {
+            defer close_runner_fd(writer)
+            let cmd = std.sys.command("bash")
+            cmd.args = ["-ec", r#"printf ':123 gamescope-0\n' >&"$1""#, "devbench", "$writer"]
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .MergeStdout,
+                own_group: false, reset_sigpipe: true, detached: true })?
+            detach_runner(move child)?
+        }
+        let buf = Vec.filled<u8>(1024, 0)
+        let n = HostBridge.poll_read(reader, 2000, mut buf, std.ffi.CSize.from_u64(1024))
+        reap_scope(pid)?
+        assert n > 0
+        assert private_display(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()])?, ":0")? == ":123"
+    }
+}
+
+test "runner reads complete cgroup components from proc" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid().to_u64()
+        let memberships = std.sys.Fs.read_text("/proc/self/cgroup")?
+        assert !memberships.is_empty()
+        for line in memberships.lines() {
+            let components = line.split("/")
+            if components.len() > 1 {
+                let unit = components[components.len() - 1]
+                if !unit.is_empty() {
+                    assert is_pid_owned(pid, unit)
+                    assert !is_pid_owned(pid, "$unit-unrelated")
+                }
+            }
+        }
+    }
+}

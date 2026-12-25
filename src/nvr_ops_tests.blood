@@ -1,0 +1,154 @@
+namespace devbench
+
+priv fn fixture_file(path: str, data: str) needs { std.sys.Fs } fails { DevError } {
+    make_dirs(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, data) catch { e => fail io_to_dev(e) }
+}
+
+priv fn fixture_routes(archive: str) needs { std.sys.Fs } fails { DevError } {
+    for route in ROUTES {
+        for name in ["camera.csv", "frames.csv.gz", "summary.csv", "unrelated"] {
+            fixture_file("$archive/$route/$name", name)?
+        }
+    }
+}
+
+test "nvr copies only route fixtures, preferring a sibling route" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        fixture_routes("$root/archive")?
+        let first = ROUTES[0]
+        for name in ["camera.csv", "frames.csv", "summary.csv"] {
+            fixture_file("$root/source/$first/$name", "sibling")?
+        }
+        copy_route_fixtures("$root/source/nvr", "$root/work/nvr", "$root/archive")?
+        for route in ROUTES {
+            let path = "$root/work/$route"
+            assert std.sys.Fs.list(path)?.len() == 3
+            assert std.sys.Fs.exists("$path/camera.csv")?
+            assert std.sys.Fs.exists("$path/summary.csv")?
+            if route == first { assert std.sys.Fs.read_text("$path/frames.csv")? == "sibling" }
+            else { assert std.sys.Fs.exists("$path/frames.csv.gz")? }
+        }
+    }
+}
+
+test "nvr stage names" {
+    for name in ["", ".", "..", ".stage", "/path", "a/b", "stock", "live-v31", "a\n", "a b", "aé", "_x"] {
+        assert (try validate_stage_name(name)).is_err()
+    }
+    assert validate_stage_name("candidate-3.1")? == "candidate-3.1"
+    let name = "9"
+    for _ in 1..96u64 { name.push("_") }
+    assert validate_stage_name(name)? == name
+    assert (try validate_stage_name("$name-")).is_err()
+}
+
+priv fn fixture_checkout(src: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    for name in ["build.sh", "bridge/build.sh", "bridge/build-layer.sh", "tests/run.sh", "run.sh"] {
+        fixture_file("$src/$name", "#!/bin/sh\nexit 0\n")?
+        host_chmod("$src/$name", 0o755)?
+    }
+}
+
+test "nvr source guards and private state" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { state_root: root.clone() }
+        host_symlink(root, "$root/builds")?
+        assert (try state_dir(root, ["builds"])).is_err()
+        assert (try state_dir(root, ["builds/subdir"])).is_err()
+        assert (try state_dir(root, ["../escape"])).is_err()
+        assert (try state_dir(root, ["/tmp"])).is_err()
+        assert (try validate_source(root, paths)).is_err()
+        let dir = state_dir(root, ["cache", "state"])?
+        assert (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o700
+        fixture_checkout(root)?
+        assert validate_source(root, paths)? == root
+        paths.game = root.clone()
+        assert (try validate_source(root, paths)).is_err()
+        paths.game = GAME
+        std.sys.Fs.remove("$root/build.sh")?
+        host_symlink("$root/run.sh", "$root/build.sh")?
+        assert (try validate_source(root, paths)).is_err()
+    }
+}
+
+test "nvr tool env preserves host paths" {
+    provide { std.sys.Host } {
+        let env = tool_env()
+        assert env.get("PATH")?.starts_with("$DEV/bin:")
+        assert env.get("PATH")?.contains(std.sys.Env.var("PATH") ?? "")
+        assert env.get("LD_LIBRARY_PATH")?.starts_with("$DEV/lib")
+        assert env.get("XDG_DATA_DIRS")?.starts_with("$DEV/share:")
+        assert env.get("PYTHONDONTWRITEBYTECODE")? == "1"
+    }
+}
+
+test "nvr leak scan handles nul records, embedded whitespace, size and deleted files" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        for name in ["my capture.rdc", "SlotData_0.dat", "Game.EXE", "Graphic.ini", "large.datx", "line\nbreak.bin"] {
+            fixture_file("$root/$name", "012345")?
+            let status = "?? $name\0"
+            let limit = if name == "large.datx" { 5u64 } else { 10u64 }
+            assert (try check_leak_status(root, status, limit)).is_err()
+        }
+        check_leak_status(root, " D removed.exe\0 M large.datx\0", 6)?
+        let _ = checked_run(runner_command(["git", "init", "-q"], root, Map.new()))?
+        assert (try scan_leaks(root)).is_err()
+    }
+}
+
+test "nvr isolated build stages a whitelist and suite requires both shader targets" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let src = "$root/checkout"
+        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/lab", archive: "$root/archive" }
+        fixture_checkout(src)?
+        for name in RUNTIME_FILES {
+            if !name.starts_with("build/") && !name.starts_with("bridge/shading/build/") {
+                fixture_file("$src/$name", "source")?
+            }
+        }
+        for name in FPS_FILES { fixture_file("${paths.live}/$name", "fallback")? }
+        fixture_file("$src/build.sh", "#!/bin/sh\nset -eu\n[ -z \"$${NIER_TEST:-}\" ]\nmkdir build\ntouch build/nvr.so build/nvr.json\n")?
+        fixture_file("$src/bridge/build-layer.sh", "#!/bin/sh\nmkdir -p bridge/shading/build\ntouch bridge/shading/build/nier.so bridge/shading/build/nier.json\n")?
+        fixture_file("$src/bridge/build.sh", "#!/bin/sh\nmkdir -p \"$$1\"\nfor f in d3d11.dll dxgi.dll screen.bin; do echo rebuilt > \"$$1/$$f\"; done\n")?
+        fixture_file("$src/.gitignore", "bridge/bin/\n")?
+        fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
+        fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
+        fixture_routes(paths.archive)?
+        let _ = checked_run(runner_command(["git", "init", "-q"], src, Map.new()))?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+            std.sys.Env.Test.set("NIER_TEST", "remove")
+            let stage = build_nvr(src, "demo", false, paths)?
+            assert std.sys.Fs.read_text("$stage/bridge/bin/dxgi.dll")? == "source"
+            assert std.sys.Fs.read_text("$stage/bridge/deps/dinput8.dll")? == "fallback"
+            assert !std.sys.Fs.exists("$stage/build.sh")?
+            assert !std.sys.Fs.exists("$src/build")?
+            assert (try build_nvr(src, "demo", false, paths)).is_err()
+            let rebuilt = build_nvr(src, "rebuilt", true, paths)?
+            assert std.sys.Fs.read_text("$rebuilt/bridge/bin/dxgi.dll")?.trim() == "rebuilt"
+            let pass = "PASS authored shaders and available AO tap rewrites"
+            let script = "#!/bin/sh\nset -eu\n[ \"$$ASAN_OPTIONS\" = halt_on_error=1:detect_leaks=1 ]\n[ \"$$UBSAN_OPTIONS\" = halt_on_error=1 ]\necho '$pass vulkan1.2'\n"
+            fixture_file("$src/tests/run.sh", script)?
+            assert ((try test_nvr(src, paths)).err() ?? runtime_err("suite passed")).message.contains("vulkan1.3")
+            fixture_file("$src/tests/run.sh", "$script\necho '$pass vulkan1.3' >&2\n")?
+            assert (test_nvr(src, paths)?).contains("vulkan1.3")
+            host_symlink("$src/run.sh", "$src/symlink")?
+            assert (try build_nvr(src, "bad", false, paths)).is_err()
+            assert !std.sys.Fs.exists("$root/state/builds/bad")?
+        }
+    }
+}

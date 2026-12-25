@@ -1,0 +1,1220 @@
+namespace devbench
+
+@derive(std.Json, Eq)
+pub struct IntegrityEntry {
+    pub sha256: str
+    pub mtime_ns: i64
+    pub size: u64
+}
+
+pub struct IntegrityGuard {
+    pub paths: Vec<str>
+    pub before: Option<Map<str, IntegrityEntry>> = .None
+}
+
+pub fn IntegrityGuard.protected(paths: RunnerPaths) -> IntegrityGuard {
+    IntegrityGuard { paths: [paths.exe.clone(), paths.saves.clone(), "${paths.live}/build/nvr.so",
+        "${paths.live}/bridge/bin/d3d11.dll", "${paths.live}/bridge/bin/dxgi.dll"] }
+}
+
+priv fn digest_file(path: str) -> str needs { std.sys.Fs } fails { DevError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail io_to_dev(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let digest = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    while true {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) catch { e => fail io_to_dev(e) }
+        if n == 0 { break }
+        digest.update(buf)
+    }
+    std.enc.hex_32(digest.finish())
+}
+
+priv fn snapshot_path(path: str, mut entries: Map<str, IntegrityEntry>)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let st = host_stat(path)?
+    if st.is_symlink != 0 { fail runtime_err("Redirected protected path $path") }
+    if st.is_dir != 0 {
+        for entry in list_strict(path)? { snapshot_path("$path/${entry.name}", mut entries)? }
+    } else {
+        if st.is_file == 0 { fail runtime_err("Missing or unsafe protected file $path") }
+        entries.insert(path.clone(), IntegrityEntry { sha256: digest_file(path)?, mtime_ns: st.mtime_ns, size: st.size })
+    }
+}
+
+priv fn integrity_entries(paths: Vec<str>) -> Map<str, IntegrityEntry>
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let result = Map.new<str, IntegrityEntry>()
+    for path in paths { snapshot_path(path, mut result)? }
+    result
+}
+
+pub fn IntegrityGuard.snapshot(mut g: IntegrityGuard) -> Map<str, IntegrityEntry>
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let entries = integrity_entries(g.paths)?
+    g.before = .Some(entries.clone())
+    entries
+}
+
+pub fn IntegrityGuard.verify(g: IntegrityGuard) -> Map<str, IntegrityEntry>
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let .Some(expected) = g.before else { fail runtime_err("Integrity snapshot missing") }
+    let after = integrity_entries(g.paths)?
+    let changed = Vec.new<str>()
+    for k in expected.keys_view() {
+        if expected.get_view(k) != after.get_view(k) { changed.push(k.clone()) }
+    }
+    for k in after.keys_view() {
+        if !expected.contains(k) { changed.push(k.clone()) }
+    }
+    if !changed.is_empty() {
+        changed.sort()
+        fail runtime_err("PROTECTED FILES CHANGED: $changed")
+    }
+    after
+}
+
+// An integrity failure takes precedence over an error in the protected operation.
+pub fn IntegrityGuard.with_snapshot<T>(mut g: IntegrityGuard, body: || -> Result<T, DevError> from { body }) -> T
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let _ = g.snapshot()?
+    let result = body()
+    let _ = g.verify()?
+    result?
+}
+
+pub service PactlRunner {
+    fn run(args: Vec<str>) -> str fails { DevError }
+}
+
+pub layer LivePactl: PactlRunner needs { std.sys.Process } {
+    fn run(args: Vec<str>) -> str fails { DevError } {
+        let cmd = std.sys.command("pactl")
+        cmd.args = args.clone()
+        cmd.timeout_ns = 10000000000
+        checked_run(cmd)?.trim()
+    }
+}
+
+pub struct AudioSinkGuard {
+    pub name: str
+    pub module_id: Option<u64> = .None
+    pub default_sink: Option<str> = .None
+}
+
+pub fn AudioSinkGuard.new(session_id: str) -> AudioSinkGuard fails { DevError } {
+    if session_id.is_empty() { fail value_err("Invalid sink suffix") }
+    for i in 0..session_id.len() {
+        let c = session_id.byte(i)
+        if !is_ascii_alnum(c) && c != '_' && c != '-' { fail value_err("Invalid sink suffix") }
+    }
+    AudioSinkGuard { name: "devbench-null_$session_id" }
+}
+
+priv fn sink_present(name: str) -> bool needs { PactlRunner } fails { DevError } {
+    for line in PactlRunner.run(["list", "short", "sinks"])?.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() > 1 && fields[1] == name { return true }
+    }
+    false
+}
+
+pub fn AudioSinkGuard.start_with(mut audio: AudioSinkGuard)
+    needs { PactlRunner } fails { DevError } {
+    let initial = PactlRunner.run(["get-default-sink"])?
+    if initial.is_empty() || sink_present(audio.name)? { fail runtime_err("Cannot safely create private audio sink") }
+    audio.default_sink = .Some(initial.clone())
+    let id = PactlRunner.run(["load-module", "module-null-sink", "sink_name=${audio.name}",
+        "sink_properties=device.description=DevBenchNull"])?
+    audio.module_id = .Some(std.num.parse_u64(id) catch { _ => fail runtime_err("Invalid pactl module ID") })
+    try {
+        if !sink_present(audio.name)? || initial != PactlRunner.run(["get-default-sink"])? {
+            fail runtime_err("Null sink missing or default sink changed during setup")
+        }
+    } catch {
+        e => {
+            audio.stop_with()?
+            fail e
+        }
+    }
+}
+
+pub fn AudioSinkGuard.stop_with(mut audio: AudioSinkGuard)
+    needs { PactlRunner } fails { DevError } {
+    let .Some(id) = audio.module_id else { return }
+    for line in PactlRunner.run(["list", "short", "modules"])?.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 3 && fields[0] == "$id" && fields[1] == "module-null-sink" &&
+            fields.contains("sink_name=${audio.name}") {
+            let _ = PactlRunner.run(["unload-module", "$id"])?
+            break
+        }
+    }
+    if sink_present(audio.name)? { fail runtime_err("Failed to remove owned sink ${audio.name}") }
+    audio.module_id = .None
+    if audio.default_sink != Option.Some(PactlRunner.run(["get-default-sink"])?) {
+        fail runtime_err("Default sink changed during DevBench session")
+    }
+}
+
+pub fn AudioSinkGuard.start(mut audio: AudioSinkGuard) needs { std.sys.Process } fails { DevError } {
+    provide { LivePactl } { audio.start_with()? }
+}
+
+pub fn AudioSinkGuard.stop(mut audio: AudioSinkGuard) needs { std.sys.Process } fails { DevError } {
+    provide { LivePactl } { audio.stop_with()? }
+}
+
+pub fn private_display(ready: str, host_display: str) -> str fails { DevError } {
+    let display = std.text.split_whitespace(ready).get(0) ?? ""
+    if display.len() < 2 || !display.starts_with(":") || display.byte(1) == '0' ||
+        display == host_display.split(".")[0] {
+        fail runtime_err("Refusing untrusted Gamescope display '$display'")
+    }
+    for i in 1..display.len() {
+        if !is_ascii_digit(display.byte(i)) { fail runtime_err("Refusing untrusted Gamescope display '$display'") }
+    }
+    display
+}
+
+pub fn scope_name(sid: str, role: str) -> str fails { DevError } {
+    if sid.len() != 32 || (role != "game" && role != "gs") { fail value_err("Invalid DevBench scope") }
+    for i in 0..sid.len() {
+        if !is_ascii_lower_hex(sid.byte(i)) { fail value_err("Invalid DevBench scope") }
+    }
+    "nier-devbench-$sid-$role.scope"
+}
+
+pub fn is_pid_owned(pid: u64, unit: str) -> bool needs { std.sys.Fs } {
+    if pid == 0 || unit.is_empty() { return false }
+    let text = std.sys.Fs.read_text("/proc/$pid/cgroup") ?? ""
+    for line in text.lines() {
+        if line.split("/").contains(unit) { return true }
+    }
+    false
+}
+
+pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevError } {
+    let members = Vec.new<u64>()
+    let entries = std.sys.Fs.list("/proc") catch { e => fail io_to_dev(e) }
+    for entry in entries {
+        let pid = std.num.parse_u64(entry.name) ?? 0
+        if is_pid_owned(pid, unit) { members.push(pid) }
+    }
+    members
+}
+
+@derive(std.Json)
+pub struct SessionInfo {
+    pub id: str
+    pub build: str = "stock"
+    pub work_dir: str = ""
+    pub log_dir: str = ""
+    pub prof_dir: str = ""
+    pub ipc_port: u64 = 17920
+    pub sink: str = ""
+    pub highfps: bool = false
+    pub profile: bool = false
+    pub capture: bool = false
+    pub companion: Option<str> = .None
+    pub vvl: bool = false
+    pub pid: Option<u64> = .None
+    pub gamescope_pid: Option<u64> = .None
+    pub display: Option<str> = .None
+    pub sink_module_id: Option<u64> = .None
+    pub default_sink: Option<str> = .None
+    pub prefix_ready: bool = false
+    pub launcher_pid: Option<u64> = .None
+    pub window_id: Option<u64> = .None
+    pub gameplay_verified: Option<bool> = .None
+    pub integrity: Option<Map<str, IntegrityEntry>> = .None
+}
+
+pub fn load_active_session(paths: RunnerPaths) -> Option<SessionInfo>
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let path = "${paths.state_root}/sessions/active.json"
+    if !safe_absolute(path)? { fail value_err("Unsafe active session path") }
+    if host_stat(path)?.exists == 0 { return .None }
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+    let session = std.json.decode_bytes<SessionInfo>(bytes) catch { e => fail json_to_dev(e) }
+    let _ = scope_name(session.id, "gs")?
+    .Some(move session)
+}
+
+pub fn save_session(session: SessionInfo, paths: RunnerPaths) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let _ = scope_name(session.id, "gs")?
+    let dir = state_dir(paths.state_root, ["sessions"])?
+    std.sys.Fs.write_atomic("$dir/active.json", std.json.encode_pretty(session)) catch { e => fail io_to_dev(e) }
+}
+
+pub fn resolve_build(build: str, paths: RunnerPaths) -> Option<str> needs { HostBridge } fails { DevError } {
+    if build == "stock" { return .None }
+    if build == "live-v31" { return .Some(paths.live.clone()) }
+    let path = expand_home(build)
+    if !std.path.is_abs(path) { path = "${paths.state_root}/builds/$path" }
+    if !safe_absolute(path)? || host_stat(path)?.is_dir == 0 || host_stat("$path/run.sh")?.is_file == 0 {
+        fail value_err("Invalid staged NVR build $build")
+    }
+    .Some(move path)
+}
+
+pub fn clean_env(env: Map<str, str>) -> Map<str, str> {
+    let clean = Map.new<str, str>()
+    for key in env.keys_view() {
+        if runner_has(["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "LD_PRELOAD",
+            "GAMESCOPE_WAYLAND_DISPLAY", "SDL_VIDEODRIVER", "XAUTHORITY"], key) { continue }
+        let keep = for prefix in ["VK_", "NIER_", "NVR_", "DEVBENCH_", "DXVK_", "WINE",
+            "PROTON_", "STEAM_COMPAT_", "PRESSURE_VESSEL_"] {
+            if key.starts_with(prefix) { break false }
+        } else { true }
+        if keep { clean.insert(key.clone(), env.get(key) ?? "") }
+    }
+    clean
+}
+
+pub struct RunnerCommand {
+    pub argv: Vec<str>
+    pub env: Map<str, str>
+}
+
+pub fn gamescope_command(fd: i32, paths: RunnerPaths) -> RunnerCommand
+    needs { std.sys.Fs, std.sys.Env } fails { DevError } {
+    let env = clean_env(tool_env(paths.lab))
+    let program = std.sys.which("${paths.lab}/dev/usr/bin/gamescope", .BinaryOnly)
+    if program.is_none() { program = std.sys.which("gamescope", .BinaryOnly) }
+    let .Some(exe) = program else { fail err("FileNotFoundError", "gamescope missing from system PATH and DevBench sysroot") }
+    RunnerCommand { argv: [exe.clone(), "--backend", "headless", "-W", "2560", "-H", "1440",
+        "-w", "2560", "-h", "1440", "-r", "144", "--force-windows-fullscreen", "--expose-wayland", "-R", "$fd"], env }
+}
+
+pub struct GameOptions {
+    pub profiler: bool = true
+    pub vvl: bool = false
+    pub syncval: bool = false
+    pub highfps: bool = false
+    pub proxy: Option<str> = .None
+    pub options: Map<str, str> = Map.new()
+}
+
+priv fn proxy_name(path: str) -> str fails { DevError } {
+    let name = std.path.file_name(path) ?? ""
+    let lower = to_lower_ascii(name)
+    if name.len() <= 4 || !lower.ends_with(".dll") ||
+        runner_has(["steam_api64.dll", "dinput8.dll", "d3d11.dll", "dxgi.dll"], lower) {
+        fail value_err("Conflicting or invalid proxy DLL $name")
+    }
+    for i in 0..(name.len() - 4) {
+        if !is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { fail value_err("Conflicting or invalid proxy DLL $name") }
+    }
+    name
+}
+
+priv fn renderer_key(key: str) -> bool {
+    if !key.starts_with("NIER_") || key.len() <= 5 { return false }
+    for i in 5..key.len() {
+        let c = key.byte(i)
+        if !(c >= 'A' && c <= 'Z') && !is_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) -> RunnerCommand
+    needs { std.sys.Env } fails { DevError } {
+    let work: view str = session.work_dir
+    let logs: view str = session.log_dir
+    let state: view str = paths.state_root
+    let steam: view str = paths.steam
+    let proton = "$steam/steamapps/common/Proton 11.0"
+    let runtime = "$steam/steamapps/common/SteamLinuxRuntime_4"
+    let layers = "${paths.project}/layers"
+    let save_parent = std.path.parent(paths.saves) ?? "."
+    let stock = session.build == "stock"
+    let env = clean_env(host_environment())
+    env.insert("DISPLAY", private_display(session.display.clone() ?? "", std.sys.Env.var("DISPLAY") ?? "")?)
+    env.insert("XDG_SESSION_TYPE", "x11")
+    env.insert("SDL_VIDEODRIVER", "x11")
+    env.insert("SteamAppId", "524220")
+    env.insert("SteamGameId", "524220")
+    env.insert("STEAM_COMPAT_APP_ID", "524220")
+    env.insert("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam.to_owned())
+    env.insert("STEAM_COMPAT_DATA_PATH", "$state/prefix")
+    env.insert("STEAM_COMPAT_INSTALL_PATH", work.to_owned())
+    env.insert("STEAM_COMPAT_LIBRARY_PATHS", "$steam/steamapps")
+    env.insert("STEAM_COMPAT_TOOL_PATHS", "$proton:$runtime")
+    env.insert("PRESSURE_VESSEL_FILESYSTEMS_RW", state.to_owned())
+    env.insert("PRESSURE_VESSEL_FILESYSTEMS_RO", "${paths.game}:${paths.lab}:$layers:$save_parent")
+    env.insert("PRESSURE_VESSEL_VARIABLE_DIR", "$state/cache/vessel")
+    env.insert("PROTON_LOG", "1")
+    env.insert("PROTON_LOG_DIR", logs.to_owned())
+    env.insert("WINEDEBUG", "-all")
+    env.insert("PULSE_SINK", session.sink.clone())
+    env.insert("PULSE_PROP", "application.name=DevBench media.role=game")
+    env.insert("DXVK_STATE_CACHE_PATH", "$state/cache/dxvk")
+    env.insert("DXVK_SHADER_CACHE_PATH", "$state/cache/dxvk")
+    env.insert("DXVK_LOG_PATH", logs.to_owned())
+    env.insert("__GL_SHADER_DISK_CACHE", "1")
+    env.insert("__GL_SHADER_DISK_CACHE_PATH", "$state/cache/nvidia")
+    env.insert("XDG_CACHE_HOME", "$state/cache")
+    env.insert("PYTHONDONTWRITEBYTECODE", "1")
+
+    let names = Vec.new<str>()
+    let dirs = Vec.new<str>()
+    if opts.profiler {
+        names.push("VK_LAYER_LOCAL_nier_devbench")
+        dirs.push(move layers)
+        env.insert("DEVBENCH_PROF_DIR", session.prof_dir.clone())
+        if session.capture { env.insert("DEVBENCH_CAPTURE_ENABLE", "1") }
+    }
+    if opts.vvl || opts.syncval {
+        names.push("VK_LAYER_KHRONOS_validation")
+        dirs.push("${paths.lab}/validate/vvl")
+    }
+    if opts.syncval {
+        env.insert("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+        env.insert("VK_KHRONOS_VALIDATION_VALIDATE_SYNC", "true")
+    }
+    if !names.is_empty() {
+        env.insert("VK_INSTANCE_LAYERS", std.text.join(names, ":"))
+        env.insert("VK_ADD_LAYER_PATH", std.text.join(dirs, ":"))
+    }
+    let argv = Vec.new<str>()
+    let overrides = Vec.new<str>()
+    if !stock {
+        argv.push("${std.path.parent(work) ?? "."}/nvr/run.sh")
+        for key in opts.options.keys_view() {
+            if !renderer_key(key) { fail value_err("Invalid renderer option $key") }
+            env.insert(key.clone(), opts.options.get(key) ?? "")
+        }
+        env.insert("NIER_FPS", if opts.highfps { "unlimited" } else { "stock" })
+    }
+    if opts.proxy is .Some(proxy) {
+        let name = proxy_name(proxy)?
+        overrides.push("${name[0..name.len() - 4]}=n,b")
+        env.insert("WINEPATH", "Z:$work")
+        prepend_env(mut env, "PATH", work.to_owned())
+        env.insert("DEVBENCH_IPC_PORT", "${session.ipc_port}")
+        env.insert("DEVBENCH_CTRL_LOG", "Z:$logs/companion.log")
+        if !stock {
+            // The companion checks the original Steam PE image.
+            env.insert("NIER_FSR_MENU", "0")
+            argv.push("bash")
+            argv.push("-ec")
+            argv.push(r#"cp -- "$1" ./; shift; exec "$@""#)
+            argv.push("devbench")
+            argv.push("$work/$name")
+        }
+    }
+    if stock && opts.highfps {
+        overrides.push("dinput8=n,b")
+        env.insert("DXVK_FRAME_RATE", "0")
+        env.insert("DXVK_CONFIG", "dxgi.syncInterval = 0; dxgi.maxFrameRate = 0")
+    }
+    if !overrides.is_empty() { env.insert("WINEDLLOVERRIDES", std.text.join(overrides, ";")) }
+    let exe = std.path.file_name(paths.exe) ?? "NieRAutomata.exe"
+    argv.push("$runtime/run")
+    argv.push("--")
+    argv.push("$proton/proton")
+    argv.push("run")
+    argv.push("$work/$exe")
+    RunnerCommand { argv, env }
+}
+
+pub fn prefix_saves(paths: RunnerPaths) -> str needs { HostBridge } fails { DevError } {
+    let dest = "${paths.state_root}/prefix/$SAVE_REL"
+    if !safe_absolute(dest)? { fail runtime_err("Refusing redirected prefix save directory $dest") }
+    dest
+}
+
+pub fn discard_saves(paths: RunnerPaths) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    remove_runner_tree(prefix_saves(paths)?)?
+}
+
+pub fn prepare_prefix(high: bool, paths: RunnerPaths)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    let root = state_dir(paths.state_root, [])?
+    let prefix = "$root/prefix"
+    if host_stat(prefix)?.exists == 0 {
+        let seed = "$root/.seed-${uuid_hex()?}"
+        std.sys.Fs.create_dir_mode(seed, 0o700) catch { e => fail io_to_dev(e) }
+        defer remove_runner_tree(seed)?
+        let _ = checked_run(runner_command(["cp", "-a", "--reflink=auto", "--", "${paths.lab}/compat", "$seed/prefix"], "", Map.new()))?
+        rename_runner_path("$seed/prefix", prefix)?
+    }
+    if host_stat("$prefix/pfx/drive_c")?.is_dir == 0 { fail runtime_err("Incomplete DevBench Proton prefix") }
+    discard_saves(paths)?
+    let dest = prefix_saves(paths)?
+    try {
+        copy_tree(paths.saves, dest, false)?
+        if high {
+            for name in ["Graphic.ini", "SystemData.dat", "GameData.dat"] {
+                copy_regular("${paths.lab}/opts/high/$name", "$dest/$name")?
+            }
+        }
+    } catch {
+        e => {
+            discard_saves(paths)?
+            fail e
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PresentFrame {
+    pub mono_ns: u64
+    pub width: u64
+    pub height: u64
+}
+
+priv fn frame_number(headers: Vec<str>, fields: Vec<str>, key: str, fallback: str) -> u64 fails { DevError } {
+    for name in [key.clone(), fallback.clone()] {
+        if name.is_empty() { continue }
+        for i in 0..std.num.min(headers.len(), fields.len()) {
+            if headers[i] == name {
+                return std.num.parse_u64(fields[i]) catch { _ => fail value_err("Invalid frame field $key") }
+            }
+        }
+    }
+    if fallback.is_empty() { fail value_err("Missing frame field $key") }
+    0
+}
+
+pub fn latest_frame(prof_dir: str) -> Option<PresentFrame> needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if host_stat(prof_dir)?.exists == 0 { return .None }
+    let path = ""
+    let newest = std.i64.MIN
+    for entry in list_strict(prof_dir)? {
+        if entry.kind is .File && entry.name.starts_with("frames-") && entry.name.ends_with(".csv") {
+            let file = "$prof_dir/${entry.name}"
+            let modified = host_stat(file)?.mtime_ns
+            if modified > newest { path = move file; newest = modified }
+        }
+    }
+    if path.is_empty() { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail io_to_dev(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { e => fail io_to_dev(e) }
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 4096, mut head) catch { e => fail io_to_dev(e) }
+    let text = head.to_str() catch { std.Malformed { .. } => fail value_err("Invalid frame headers") }
+    let end = text.find("\n") catch { std.NotFound { .. } => return .None }
+    let headers = text[0..end].trim().split(",")
+    let tail = std.bytes.Bytes.new()
+    let n = std.num.min(size, 4096)
+    let offset = std.num.max(size - n, end + 1)
+    if offset >= size { return .None }
+    let _ = std.sys.Fs.read_at(fd, offset, size - offset, mut tail) catch { e => fail io_to_dev(e) }
+    let rows = (tail.to_str() catch { std.Malformed { .. } => fail value_err("Invalid frame data") }).split("\n")
+    if rows.len() < 2 { return .None }
+    let fields = rows[rows.len() - 2].trim().split(",")
+    .Some(PresentFrame { mono_ns: frame_number(headers, fields, "mono_ns", "")?,
+        width: frame_number(headers, fields, "swap_w", "width")?,
+        height: frame_number(headers, fields, "swap_h", "height")? })
+}
+
+// Keep the grab, focus query and XTest event on the same connection. The
+// window and PID are pinned together on the first successful query.
+pub struct GameWindow {
+    priv handle: u64
+    priv server_pid: u64
+    priv gs_unit: str
+    priv game_unit: str
+    pub wid: u64 = 0
+    pub pid: u64 = 0
+}
+
+pub service WindowIO {
+    fn owned(pid: u64, unit: str) -> bool
+    fn query(handle: u64) -> HostX11Focus
+    fn grab(handle: u64) fails { DevError }
+    fn ungrab(handle: u64) fails { DevError }
+    fn key(handle: u64, name: str, down: i32) fails { DevError }
+    fn frame(dir: str) -> Option<PresentFrame> fails { DevError }
+}
+
+pub layer LiveWindowIO: WindowIO needs { std.sys.Fs, HostBridge } {
+    fn owned(pid: u64, unit: str) -> bool { is_pid_owned(pid, unit) }
+    fn query(handle: u64) -> HostX11Focus {
+        let focus = HostX11Focus { valid: 0, wid: 0, pid: 0, width: 0, height: 0, is_nier_class: 0 }
+        if HostBridge.x11_query_focus(handle, mut focus) != 0 { focus.valid = 0 }
+        focus
+    }
+    fn grab(handle: u64) fails { DevError } {
+        if HostBridge.x11_grab(handle) != 0 { fail runtime_err("Cannot grab Gamescope X server") }
+    }
+    fn ungrab(handle: u64) fails { DevError } {
+        if HostBridge.x11_ungrab_sync(handle) != 0 { fail runtime_err("Cannot ungrab Gamescope X server") }
+    }
+    fn key(handle: u64, name: str, down: i32) fails { DevError } {
+        provide { std.mem.Arena } {
+            let code = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail value_err("Invalid key") }
+            let rc = HostBridge.x11_key_event(handle, code, down)
+            if rc == -2 { fail value_err(name) }
+            if rc != 0 { fail runtime_err("XTest input failed") }
+        }
+    }
+    fn frame(dir: str) -> Option<PresentFrame> fails { DevError } { latest_frame(dir)? }
+}
+
+pub fn GameWindow.open(session: SessionInfo) -> GameWindow needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
+    let display = private_display(session.display.clone() ?? "", std.sys.Env.var("DISPLAY") ?? "")?
+    let gs_unit = scope_name(session.id, "gs")?
+    let game_unit = scope_name(session.id, "game")?
+    let server_pid = session.gamescope_pid ?? 0
+    if !is_pid_owned(server_pid, gs_unit) { fail runtime_err("Private Gamescope process is gone") }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(display) catch { std.Malformed { .. } => fail value_err("Invalid X display") }
+        let handle = HostBridge.x11_open(name)
+        if handle == 0 { fail runtime_err("Cannot open private Gamescope X display") }
+        GameWindow { handle, server_pid, gs_unit, game_unit }
+    }
+}
+
+pub fn GameWindow.close(mut window: GameWindow) needs { HostBridge } {
+    HostBridge.x11_close(window.handle)
+    window.handle = 0
+}
+
+pub fn GameWindow.geometry(mut window: GameWindow) -> Option<(u64, u64)> needs { WindowIO } fails { DevError } {
+    if !WindowIO.owned(window.server_pid, window.gs_unit) { fail runtime_err("Private Gamescope process is gone") }
+    let focus = WindowIO.query(window.handle)
+    if focus.valid == 0 || focus.is_nier_class == 0 || focus.wid == 0 || focus.pid == 0 ||
+        !WindowIO.owned(focus.pid, window.game_unit) { return .None }
+    if window.wid == 0 {
+        window.wid = focus.wid
+        window.pid = focus.pid
+    }
+    if window.wid != focus.wid || window.pid != focus.pid { return .None }
+    .Some((focus.width.to_u64(), focus.height.to_u64()))
+}
+
+priv fn key_event(mut window: GameWindow, name: str, down: i32) needs { WindowIO } fails { DevError } {
+    let handle = window.handle
+    WindowIO.grab(handle)?
+    defer WindowIO.ungrab(handle)?
+    if window.geometry()?.is_none() { fail runtime_err("Private game window lost focus. Input cancelled.") }
+    WindowIO.key(handle, name, down)?
+}
+
+pub fn GameWindow.tap(mut window: GameWindow, name: str) needs { WindowIO, std.sys.Clock } fails { DevError } {
+    key_event(mut window, name, 1)?
+    std.sys.Clock.sleep(std.time.millis(90))
+    key_event(mut window, name, 0)?
+    std.sys.Clock.sleep(std.time.millis(160))
+}
+
+@derive(Copy)
+pub struct CompanionState {
+    pub in_gameplay: bool = false
+    pub is_loading: bool = false
+    pub is_fading: bool = false
+    pub in_title: bool = false
+    pub title_state: i64 = -1
+    pub frame: Option<u64> = .None
+    pub fps: u64 = 60
+}
+
+// The IPC adapter supplies this callback when available. Timed navigation
+// remains usable without the IPC module and never claims verified gameplay.
+pub service CompanionReader default NoCompanionReader {
+    fn available() -> bool
+    fn state(port: u64) -> CompanionState fails { DevError }
+}
+
+pub layer NoCompanionReader: CompanionReader {
+    fn available() -> bool { false }
+    fn state(_port: u64) -> CompanionState { CompanionState {} }
+}
+
+priv fn gameplay_ready(s: CompanionState) -> bool { s.in_gameplay && !s.is_loading && !s.is_fading }
+
+priv fn settle_gameplay(port: u64) needs { CompanionReader, std.sys.Clock } fails { DevError } {
+    let start = std.sys.Clock.now()
+    let last: Option<u64> = .None
+    let stable = 0u64
+    while std.sys.Clock.now() - start < 10000000000 {
+        let s = CompanionReader.state(port)?
+        if !gameplay_ready(s) {
+            stable = 0
+            last = .None
+        } else {
+            if s.frame.is_none() || s.frame != last { stable += 1 }
+            if stable >= 10 { return }
+            last = s.frame
+        }
+        let fps = if s.fps == 0 { 60u64 } else { std.num.clamp(s.fps, 10, 120) }
+        std.sys.Clock.sleep(std.time.millis((1000 / fps).to_i64()))
+    }
+    fail timeout_err("Timed out waiting for stable gameplay")
+}
+
+pub const LOAD_SLOT: [(str, i64); 6] = [
+    ("Return", 3400), ("Return", 1450), ("Return", 1100), ("Left", 350), ("Return", 2400), ("Return", 1000),
+]
+
+priv fn load_first_slot(mut window: GameWindow) needs { WindowIO, std.sys.Clock } fails { DevError } {
+    for step in LOAD_SLOT {
+        window.tap(step.0)?
+        std.sys.Clock.sleep(std.time.millis(step.1))
+    }
+}
+
+@derive(Copy)
+pub struct BootstrapOptions {
+    pub profiler: bool = true
+    pub companion: bool = false
+    pub timeout_ms: u64 = 120000
+    pub title_delay_ms: u64 = 6000
+}
+
+priv struct Navigation {
+    stable_since: Option<u64> = .None
+    sent_at: Option<u64> = .None
+    wrong_since: Option<u64> = .None
+    previous: Option<u64> = .None
+    last_action: u64 = 0
+    state4_tried: bool = false
+    progress: u64 = 0
+}
+
+priv fn runner_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn title_action(mut window: GameWindow, mut nav: Navigation, state: CompanionState, now: u64, delayed: bool)
+    needs { WindowIO, std.sys.Clock } fails { DevError } {
+    if state.in_title {
+        if now - nav.last_action < 1200 { return }
+        if state.title_state == 4 {
+            if !nav.state4_tried {
+                window.tap("Return")?
+                std.sys.Clock.sleep(std.time.millis(900))
+            }
+            window.tap("Left")?
+            std.sys.Clock.sleep(std.time.millis(300))
+            window.tap("Return")?
+            nav.state4_tried = true
+        } else if state.title_state == 2 || state.title_state == 3 || state.title_state == 7 ||
+            (delayed && now - nav.last_action >= 2500) {
+            window.tap("Return")?
+        } else { return }
+        nav.last_action = runner_ms()
+    } else if nav.sent_at.is_none() && delayed {
+        load_first_slot(mut window)?
+        nav.sent_at = .Some(runner_ms())
+    }
+}
+
+priv fn navigate(mut session: SessionInfo, mut window: GameWindow, opts: BootstrapOptions)
+    needs { WindowIO, std.sys.Clock, CompanionReader } fails { DevError } {
+    let start = runner_ms()
+    let nav = Navigation { progress: start }
+    let companion = opts.companion && CompanionReader.available()
+    while runner_ms() - start < opts.timeout_ms {
+        let now = runner_ms()
+        let size = window.geometry()?
+        let frame: Option<PresentFrame> = if opts.profiler { WindowIO.frame(session.prof_dir)? } else { .None }
+        if frame is .Some(row) {
+            if size.is_some() && row.width != 0 && row.height != 0 { size = .Some((row.width, row.height)) }
+            if nav.previous != Option.Some(row.mono_ns) {
+                nav.previous = .Some(row.mono_ns)
+                nav.progress = now
+            }
+        }
+        if opts.profiler && nav.previous.is_some() && now - nav.progress > 15000 { fail timeout_err("Frozen swapchain") }
+        if size == Option.Some((1600u64, 900u64)) {
+            let since = nav.wrong_since ?? now
+            nav.wrong_since = .Some(since)
+            if now - since > 18000 { fail timeout_err("Stalled at the 1600x900 startup swapchain") }
+        } else { nav.wrong_since = .None }
+        if size != Option.Some((2560u64, 1440u64)) || (opts.profiler && frame.is_none()) {
+            nav.stable_since = .None
+        } else {
+            let since = nav.stable_since ?? now
+            nav.stable_since = .Some(since)
+            let delayed = now - since >= opts.title_delay_ms
+            session.pid = .Some(window.pid)
+            session.window_id = .Some(window.wid)
+            if companion {
+                let state = CompanionReader.state(session.ipc_port) catch {
+                    DevError { kind, message } => {
+                        if kind != "IoError" && kind != "OSError" { fail err(kind, message) }
+                        CompanionState {}
+                    }
+                }
+                if gameplay_ready(state) {
+                    settle_gameplay(session.ipc_port)?
+                    session.gameplay_verified = .Some(true)
+                    return
+                }
+                title_action(mut window, mut nav, state, now, delayed)?
+            } else if nav.sent_at is .Some(sent) {
+                if now - sent > 12000 { session.gameplay_verified = .Some(false); return }
+            } else if delayed {
+                load_first_slot(mut window)?
+                nav.sent_at = .Some(runner_ms())
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    fail timeout_err("Timed out waiting for focused 1440p gameplay")
+}
+
+pub fn bootstrap(mut session: SessionInfo, opts: BootstrapOptions)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, HostBridge, CompanionReader } fails { DevError } {
+    let window = GameWindow.open(session)?
+    defer window.close()
+    provide { LiveWindowIO } { navigate(mut session, mut window, opts)? }
+}
+
+priv fn detach_runner(move child: std.sys.IoChild) -> u64 needs { std.sys.Process } fails { DevError } {
+    let result = std.sys.IoChild.detach(move child)
+    match move result {
+        .Ok(pid) => pid.to_u64(),
+        .Err(std.sys.IoDetachError { child: owned, error }) => {
+            std.sys.IoChild.abort(move owned)
+            fail io_to_dev(error)
+        },
+    }
+}
+
+priv fn steam_running() -> bool needs { std.sys.Process } fails { DevError } {
+    let cmd = std.sys.command("pgrep")
+    cmd.args = ["-x", "steam"]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let result = std.sys.Process.run_status(cmd) catch { e => fail io_to_dev(e) }
+    result.status == std.sys.Exit.Code(0)
+}
+
+pub fn ensure_steam(paths: RunnerPaths, timeout_ms: u64 = 25000)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    if steam_running()? { return }
+    let dir = state_dir(paths.state_root, ["steam"])?
+    let cmd = std.sys.command("systemd-run")
+    cmd.args = ["--user", "--scope", "--quiet", "--collect", "--unit=nier-devbench-steam.scope", "--", "bash", "-c",
+        r#"Xvfb :99 -screen 0 1280x720x24 >/dev/null 2>&1 & XVPID=$!; sleep 0.5
+trap "kill $XVPID 2>/dev/null || true" EXIT
+DISPLAY=:99 WAYLAND_DISPLAY= SDL_VIDEODRIVER=x11 exec steam -silent -no-browser -nofriendsui -cef-disable-gpu -noverifyfiles >"$1" 2>&1"#,
+        "devbench", "$dir/steam.log"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail io_to_dev(e) }
+    let _ = detach_runner(move child)?
+    let start = runner_ms()
+    let seen: Option<u64> = .None
+    while runner_ms() - start < timeout_ms {
+        if steam_running()? {
+            let since = seen ?? runner_ms()
+            seen = .Some(since)
+            if runner_ms() - since >= 6000 { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail timeout_err("Headless Steam client did not become ready")
+}
+
+priv fn spawn_scope(session: SessionInfo, role: str, launch: RunnerCommand) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DevError } {
+    let unit = scope_name(session.id, role)?
+    let argv: Vec<str> = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+        "--property=TimeoutStopSec=5s", "--unit=$unit", "--"]
+    argv.append_cloned(launch.argv)
+    let cmd = runner_command(argv, session.work_dir, launch.env)
+    let log = "${session.log_dir}/$role.log"
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true },
+        stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, opts) catch { e => fail io_to_dev(e) }
+    let pid = child.pid().to_u64()
+    let start = runner_ms()
+    while !is_pid_owned(pid, unit) {
+        let exited = child.try_wait() catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                fail io_to_dev(e)
+            }
+        }
+        if exited.is_some() {
+            std.sys.IoChild.abort(move child)
+            fail runtime_err("$unit exited. Check $log")
+        }
+        if runner_ms() - start >= 10000 {
+            std.sys.IoChild.abort(move child)
+            fail timeout_err("Scope did not start: $unit")
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    detach_runner(move child)?
+}
+
+priv fn log_display(text: str, host: str) -> Option<str> needs { HostBridge } fails { DevError } {
+    if !text.contains("vblank:") { return .None }
+    let chunks = text.split("Starting Xwayland on :")
+    let candidate = ""
+    for i in 1..chunks.len() {
+        let s = chunks[i]
+        let end = 0u64
+        while end < s.len() && is_ascii_digit(s.byte(end)) { end += 1 }
+        if end > 0 && s.byte(0) != '0' { candidate = ":${s[0..end]}" }
+    }
+    if candidate.is_empty() { return .None }
+    let display = private_display(candidate, host)?
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(display) catch { std.Malformed { .. } => fail value_err("Invalid display") }
+        if HostBridge.x11_probe_display(cs) == 0 { return .None }
+    }
+    .Some(move display)
+}
+
+priv fn launch_gamescope(session: SessionInfo, paths: RunnerPaths, fd: i32) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    defer close_runner_fd(fd)
+    let launch = gamescope_command(fd, paths)?
+    launch.env.insert("PULSE_SINK", session.sink.clone())
+    launch.env.insert("XDG_CACHE_HOME", "${paths.state_root}/cache")
+    spawn_scope(session, "gs", launch)?
+}
+
+priv fn start_gamescope(mut session: SessionInfo, paths: RunnerPaths)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    let fds = Vec.filled<i32>(2, -1)
+    if HostBridge.pipe(mut fds) != 0 { fail io_err("Cannot open Gamescope ready pipe") }
+    let reader = fds[0]
+    defer close_runner_fd(reader)
+    session.gamescope_pid = .Some(launch_gamescope(session, paths, fds[1])?)
+    let start = runner_ms()
+    let host = std.sys.Env.var("DISPLAY") ?? ""
+    let buf = Vec.filled<u8>(1024, 0)
+    while runner_ms() - start < 25000 {
+        let n = HostBridge.poll_read(reader, 200, mut buf, std.ffi.CSize.from_u64(1024))
+        if n > 0 {
+            let raw = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch {
+                std.Malformed { .. } => fail runtime_err("Invalid Gamescope ready message")
+            }
+            if !raw.trim().is_empty() {
+                session.display = .Some(private_display(raw, host)?)
+                return
+            }
+        }
+        let text = std.sys.Fs.read_text("${session.log_dir}/gs.log") ?? ""
+        if log_display(text, host)? is .Some(display) {
+            session.display = .Some(display.clone())
+            return
+        }
+        if n <= 0 { std.sys.Clock.sleep(std.time.millis(25)) }
+    }
+    fail timeout_err("Gamescope ready-fd timed out")
+}
+
+priv fn stop_scope(unit: str) needs { std.sys.Fs, std.sys.Process } fails { DevError } {
+    if scope_members(unit)?.is_empty() { return }
+    let cmd = std.sys.command("systemctl")
+    cmd.args = ["--user", "stop", unit.clone()]
+    cmd.timeout_ns = 20000000000
+    let _ = std.sys.Process.run_status(cmd) catch { e => fail io_to_dev(e) }
+    let rest = scope_members(unit)?
+    if !rest.is_empty() { fail runtime_err("Processes still in $unit: $rest") }
+}
+
+// Only wait for children recorded by this process, never PIDs from active.json.
+priv fn reap_scope(pid: u64) needs { std.sys.Clock, std.sys.ProcSys } fails { DevError } {
+    if pid == 0 || pid > 2147483647 { return }
+    let start = runner_ms()
+    while runner_ms() - start < 5000 {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let rc = std.sys.ProcSys.wait(pid.to_i32(), mut status, std.sys.WNOHANG) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ECHILD { return }
+                if code == std.os.EINTR { continue }
+                fail io_err("Cannot wait for scope child $pid")
+            }
+        }
+        if rc > 0 { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail timeout_err("Scope child $pid did not exit")
+}
+
+pub service SessionRuntime {
+    fn audio_start(mut audio: AudioSinkGuard) fails { DevError }
+    fn audio_stop(mut audio: AudioSinkGuard) fails { DevError }
+    fn steam(paths: RunnerPaths) fails { DevError }
+    fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError }
+    fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError }
+    fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError }
+    fn stop(unit: str, child: u64) fails { DevError }
+}
+
+// At the application root provide std.sys.Host, HostBridge, std.sys.ProcSys,
+// a CompanionReader (or NoCompanionReader), and LiveSessionRuntime.
+pub layer LiveSessionRuntime: SessionRuntime needs { std.sys.ProcSys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, HostBridge, CompanionReader } {
+    fn audio_start(mut audio: AudioSinkGuard) fails { DevError } { audio.start()? }
+    fn audio_stop(mut audio: AudioSinkGuard) fails { DevError } { audio.stop()? }
+    fn steam(paths: RunnerPaths) fails { DevError } { ensure_steam(paths)? }
+    fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError } { start_gamescope(mut session, paths)? }
+    fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError } { spawn_scope(session, "game", launch)? }
+    fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError } { bootstrap(mut session, opts)? }
+    fn stop(unit: str, child: u64) fails { DevError } {
+        stop_scope(unit)?
+        reap_scope(child)?
+    }
+}
+
+pub enum CompanionChoice {
+    Auto
+    Disabled
+    Dll(str)
+}
+
+pub struct StartOptions {
+    pub profile: bool = true
+    pub capture: bool = false
+    pub vvl: bool = false
+    pub syncval: Option<bool> = .None
+    pub highfps: Option<bool> = .None
+    pub high: bool = true
+    pub companion: CompanionChoice = .Auto
+    pub ipc_port: u64 = 17920
+    pub options: Map<str, str> = Map.new()
+    pub bootstrap_game: bool = true
+    pub retries: i64 = 1
+    pub title_delay_ms: u64 = 12000
+}
+
+pub struct SessionManager {
+    pub paths: RunnerPaths = RunnerPaths {}
+    priv children: Map<str, u64> = Map.new()
+}
+
+pub struct SessionStatus {
+    pub active: bool
+    pub session: Option<SessionInfo>
+}
+
+@derive(std.Json)
+priv struct ActiveStatus {
+    active: bool
+    @std.Json(flatten) session: SessionInfo
+}
+
+@derive(std.Json)
+priv struct StatusHeader {
+    active: bool
+    @std.Json(omit_empty) id: Option<str> = .None
+}
+
+// Match the CLI's flat status object, including {"active":false} when idle.
+impl std.Json for SessionStatus {
+    fn to_json(status: SessionStatus, mut out: [u8], mut at: u64) {
+        if status.session is .Some(s) {
+            std.Json.to_json(ActiveStatus { active: status.active, session: s.clone() }, mut out, mut at)
+        } else {
+            std.Json.to_json(StatusHeader { active: status.active }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionStatus fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SessionStatus fails { std.json.Bad } {
+        let start = at
+        let header: StatusHeader = std.Json.from_json_at(bytes, mut at, depth)?
+        let session: Option<SessionInfo> = if header.id.is_some() {
+            .Some(std.Json.from_json_at(bytes, mut start, depth)?)
+        } else { .None }
+        SessionStatus { active: header.active, session }
+    }
+    fn absent() -> SessionStatus fails { std.json.Bad } {
+        let header: StatusHeader = std.Json.absent()?
+        SessionStatus { active: header.active, session: .None }
+    }
+}
+
+@derive(std.Json)
+pub struct StopResult {
+    pub active: bool = false
+    pub stopped: Option<str> = .None
+}
+
+pub fn SessionManager.status(manager: SessionManager) -> SessionStatus
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let session = load_active_session(manager.paths)?
+    let active = if session is .Some(s) {
+        is_pid_owned(s.gamescope_pid ?? 0, scope_name(s.id, "gs")?) &&
+            is_pid_owned(s.pid ?? 0, scope_name(s.id, "game")?)
+    } else { false }
+    SessionStatus { active, session }
+}
+
+priv fn session_lock(paths: RunnerPaths) -> i32 needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let sessions = state_dir(paths.state_root, ["sessions"])?
+    if host_stat("$sessions/.lock")?.is_symlink != 0 { fail value_err("Unsafe session lock") }
+    host_flock_open("$sessions/.lock", false, true)?
+}
+
+priv fn resolve_companion(choice: CompanionChoice, paths: RunnerPaths) -> Option<str>
+    needs { HostBridge, std.sys.Env } fails { DevError } {
+    if choice is .Disabled { return .None }
+    let path = if choice is .Dll(file) { file.clone() } else { std.sys.Env.var("DEVBENCH_COMPANION_DLL") ?? "" }
+    if path.is_empty() {
+        for dir in ["companion", "companion/build", "companion/bin", "build/companion", "build"] {
+            let candidate = "${paths.project}/$dir/xinput1_4.dll"
+            if host_stat(candidate)?.is_file != 0 { path = move candidate; break }
+        }
+    }
+    if path.is_empty() { return .None }
+    let proxy = host_realpath(path)?
+    let _ = proxy_name(proxy)?
+    .Some(move proxy)
+}
+
+priv fn new_session(build: str, opts: StartOptions, proxy: Option<str>, paths: RunnerPaths) -> SessionInfo
+    needs { std.sys.Fs, std.sys.Random, HostBridge } fails { DevError } {
+    let id = uuid_hex()?
+    let log_dir = state_dir(paths.state_root, ["runs", id.clone(), "logs"])?
+    let prof_dir = state_dir(paths.state_root, ["runs", id.clone(), "prof"])?
+    let sessions = state_dir(paths.state_root, ["sessions"])?
+    let root = "$sessions/$id"
+    std.sys.Fs.create_dir_mode(root, 0o700) catch { e => fail io_to_dev(e) }
+    SessionInfo { id: id.clone(), build: build.clone(), work_dir: "$root/game", log_dir, prof_dir,
+        ipc_port: opts.ipc_port, sink: "devbench-null_$id", highfps: opts.highfps ?? (build != "stock"),
+        profile: opts.profile || opts.capture, capture: opts.capture, companion: proxy.clone(),
+        vvl: opts.vvl || (opts.syncval ?? false) }
+}
+
+priv fn prepare_work(session: SessionInfo, source: Option<str>, paths: RunnerPaths)
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    let work = session.work_dir.clone()
+    make_dirs(work)?
+    let name = std.path.file_name(paths.exe) ?? "NieRAutomata.exe"
+    let _ = checked_run(runner_command(["cp", "--reflink=auto", "--", paths.exe.clone(), "$work/$name"], "", Map.new()))?
+    for item in ["data", "steam_api64.dll"] { host_symlink("${paths.game}/$item", "$work/$item")? }
+    if source is .Some(src) {
+        copy_runtime(src, "${paths.state_root}/sessions/${session.id}/nvr", .None, .None, paths.live)?
+    } else if session.highfps {
+        for item in FPS_FILES {
+            let leaf = std.path.file_name(item) ?? ""
+            copy_regular("${paths.live}/$item", "$work/$leaf")?
+        }
+    }
+}
+
+priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionInfo, opts: StartOptions, source: Option<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
+    let paths = manager.paths.clone()
+    let guard = IntegrityGuard.protected(paths)
+    let entries = guard.snapshot()?
+    let .Some(exe) = entries.get_view(paths.exe) else { fail runtime_err("Missing Steam executable") }
+    if exe.sha256 != paths.exe_sha256 { fail runtime_err("Unsupported Steam executable") }
+    session.integrity = .Some(move entries)
+    save_session(session, paths)?
+    for name in ["dxvk", "nvidia", "vessel"] {
+        let _ = state_dir(paths.state_root, ["cache", name.clone()])?
+    }
+    prepare_prefix(opts.high, paths)?
+    session.prefix_ready = true
+    save_session(session, paths)?
+    prepare_work(session, source, paths)?
+    let audio = AudioSinkGuard.new(session.id)?
+    let started = try SessionRuntime.audio_start(mut audio)
+    session.sink_module_id = audio.module_id
+    session.default_sink = audio.default_sink
+    started?
+    save_session(session, paths)?
+    SessionRuntime.steam(paths)?
+    let ready = try SessionRuntime.gamescope(mut session, paths)
+    if session.gamescope_pid is .Some(pid) { manager.children.insert(scope_name(session.id, "gs")?, pid) }
+    ready?
+    save_session(session, paths)?
+    let launch = game_command(session, GameOptions { profiler: session.profile, vvl: opts.vvl,
+        syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
+        options: opts.options.clone() }, paths)?
+    if session.companion is .Some(proxy) {
+        copy_regular(proxy, "${session.work_dir}/${proxy_name(proxy)?}")?
+    }
+    let pid = SessionRuntime.game(session, launch)?
+    manager.children.insert(scope_name(session.id, "game")?, pid)
+    session.launcher_pid = .Some(pid)
+    session.pid = .Some(pid)
+    save_session(session, paths)?
+    if opts.bootstrap_game {
+        let nav = BootstrapOptions { profiler: session.profile, companion: session.companion.is_some(),
+            title_delay_ms: opts.title_delay_ms }
+        SessionRuntime.navigate_game(mut session, nav)?
+    }
+    save_session(session, paths)?
+}
+
+priv fn remove_session_files(session: SessionInfo, paths: RunnerPaths) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    // The session document is untrusted. Only the validated ID participates
+    // in the deletion path. Never remove the recorded work, log or prof path.
+    let sessions = "${paths.state_root}/sessions"
+    let root = "$sessions/${session.id}"
+    if !safe_absolute(root)? { fail runtime_err("Unsafe session cleanup path") }
+    if session.prefix_ready { discard_saves(paths)? }
+    remove_runner_tree(root)?
+    if host_stat("$sessions/active.json")?.exists != 0 {
+        std.sys.Fs.remove("$sessions/active.json") catch { e => fail io_to_dev(e) }
+    }
+}
+
+priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInfo)
+    needs { std.sys.Fs, HostBridge, SessionRuntime } fails { DevError } {
+    let errors = Vec.new<str>()
+    for role in ["game", "gs"] {
+        let unit = scope_name(session.id, role)?
+        let child = manager.children.remove(unit) ?? 0
+        SessionRuntime.stop(unit, child) catch { e => errors.push("$e") }
+    }
+    let audio = AudioSinkGuard.new(session.id)?
+    audio.module_id = session.sink_module_id
+    audio.default_sink = session.default_sink.clone()
+    SessionRuntime.audio_stop(mut audio) catch { e => errors.push("$e") }
+    if errors.is_empty() {
+        remove_session_files(session, manager.paths) catch { e => errors.push("$e") }
+    }
+    if session.integrity is .Some(snapshot) {
+        let guard = IntegrityGuard.protected(manager.paths)
+        guard.before = .Some(snapshot.clone())
+        let _ = guard.verify()?
+    }
+    if !errors.is_empty() { fail runtime_err("Session cleanup incomplete: $errors") }
+}
+
+pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31", opts: StartOptions = StartOptions {}) -> SessionInfo
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
+    if opts.ipc_port < 1 || opts.ipc_port > 65535 || opts.retries < 0 { fail value_err("Invalid IPC port or retry count") }
+    let source = resolve_build(build, manager.paths)?
+    let proxy = resolve_companion(opts.companion, manager.paths)?
+    if opts.profile || opts.capture {
+        for ext in ["so", "json"] {
+            if host_stat("${manager.paths.project}/layers/devbench_prof.$ext")?.is_file == 0 {
+                fail err("FileNotFoundError", "Build the DevBench profiler with layers/build.sh first")
+            }
+        }
+    }
+    let lock = session_lock(manager.paths)?
+    defer close_runner_fd(lock)
+    if load_active_session(manager.paths)?.is_some() {
+        fail runtime_err("An active or interrupted session already owns the prefix. Stop it first.")
+    }
+    let attempt = 0i64
+    loop {
+        let session = new_session(build, opts, proxy, manager.paths)?
+        try {
+            manager.launch(mut session, opts, source)?
+            return session
+        } catch {
+            e => {
+                manager._cleanup(session)?
+                if e.kind != "TimeoutError" || attempt >= opts.retries { fail e }
+                attempt += 1
+            }
+        }
+    }
+}
+
+pub fn SessionManager.stop(mut manager: SessionManager) -> StopResult
+    needs { std.sys.Fs, HostBridge, SessionRuntime } fails { DevError } {
+    let lock = session_lock(manager.paths)?
+    defer close_runner_fd(lock)
+    let .Some(session) = load_active_session(manager.paths)? else { return StopResult {} }
+    manager._cleanup(session)?
+    StopResult { stopped: .Some(session.id.clone()) }
+}
