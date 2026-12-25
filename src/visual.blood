@@ -1,0 +1,470 @@
+namespace devbench
+
+pub const FRAME_WIDTH: u32 = 2560
+pub const FRAME_HEIGHT: u32 = 1440
+pub const BAR_HEIGHT: u32 = 36
+
+@derive(std.Json)
+pub struct ComparisonCrop {
+    path: str
+    x: u32
+    y: u32
+    size: u32
+}
+
+@derive(std.Json)
+pub struct ComparisonResult {
+    width: u32
+    height: u32
+    resolution_ok: bool
+    label_a: str
+    label_b: str
+    mae_rgb: f64
+    rmse_rgb: f64
+    psnr_db: Option<f64>
+    max_delta: u8
+    pct_diff_gt_2: f64
+    pct_diff_gt_8: f64
+    comparison_strip: str
+    crops: Vec<ComparisonCrop>
+}
+
+priv fn comparison_to_json(r: ComparisonResult) -> str {
+    let json = std.json.encode(r)
+    std.json.format_pretty(json) ?? json
+}
+
+priv fn ppm_space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+priv fn ppm_number(data: [u8], mut at: u64) -> u32 fails { DevError } {
+    while at < data.len() {
+        if data[at] == '#' {
+            while at < data.len() && data[at] != 10 && data[at] != 13 { at += 1 }
+        } else if ppm_space(data[at]) {
+            at += 1
+        } else {
+            break
+        }
+    }
+    let start = at
+    let n = 0u64
+    while at < data.len() && is_ascii_digit(data[at]) {
+        n = n * 10 + (data[at] - '0').to_u64()
+        if n > 4294967295 { fail value_err("PPM number too large") }
+        at += 1
+    }
+    if at == start || at == data.len() || (!ppm_space(data[at]) && data[at] != '#') {
+        fail value_err("Invalid PPM header")
+    }
+    n.to_u32()
+}
+
+priv fn ppm_header(data: [u8], file_size: u64) -> (u32, u32, u64) fails { DevError } {
+    if data.len() < 3 || data[0] != 'P' || data[1] != '6' || !ppm_space(data[2]) {
+        fail value_err("Expected a binary P6 PPM")
+    }
+    let at = 2u64
+    let w = ppm_number(data, mut at)?
+    let h = ppm_number(data, mut at)?
+    let maxval = ppm_number(data, mut at)?
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS {
+        fail value_err("Invalid or oversized PPM dimensions")
+    }
+    if maxval != 255 || !ppm_space(data[at]) { fail value_err("Expected PPM maxval 255") }
+    // Consume only the raster delimiter. The first pixel can itself start with whitespace or '#'.
+    let size = w.to_u64() * h.to_u64() * 3
+    if file_size == at + 2 + size && at + 1 < data.len() && data[at] == 13 && data[at + 1] == 10 { at += 1 }
+    at += 1
+    if file_size - at < size { fail value_err("Truncated PPM raster") }
+    (w, h, at)
+}
+
+priv fn ppm_dimensions(ppm_path: str) -> (u32, u32) needs { std.sys.Fs } fails { DevError } {
+    // IPC checks dimensions before conversion. Avoid reading the entire capture twice.
+    let fd = std.sys.Fs.open(ppm_path, .Read) catch { e => fail io_to_dev(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { e => fail io_to_dev(e) }
+    let head = std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, 4096u64)) catch { e => fail io_to_dev(e) }
+    let (w, h, _) = ppm_header(head, size) catch {
+        e => {
+            if size == head.len() { fail e }
+            // Long comments can extend beyond the initial read.
+            let data = std.sys.Fs.read_exact_at(fd, 0, size) catch { io => fail io_to_dev(io) }
+            ppm_header(data, size)?
+        }
+    }
+    (w, h)
+}
+
+priv fn ppm_decode(data: [u8]) -> image.Image fails { DevError } {
+    let (w, h, start) = ppm_header(data, data.len())?
+    let n = w.to_u64() * h.to_u64()
+    let pixels = Vec.filled<u8>(n * 4, 255)
+    let dst = pixels.view_of_mut()
+    for i in 0..n {
+        dst[i * 4] = data[start + i * 3]
+        dst[i * 4 + 1] = data[start + i * 3 + 1]
+        dst[i * 4 + 2] = data[start + i * 3 + 2]
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn visual_load(path: str) -> image.Image needs { std.sys.Fs } fails { DevError } {
+    let data = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+    if data.len() >= 2 && data[0] == 'P' && data[1] == '6' { return ppm_decode(data)? }
+    let frame = image.decode(data, image.Caps {}) catch { e => fail value_err("Cannot decode $path ($e)") }
+    let px = frame.pixels.view_of_mut()
+    for i in 0..(px.len() / 4) { px[i * 4 + 3] = 255 }
+    frame
+}
+
+priv fn visual_save(path: str, frame: image.Image) needs { std.sys.Fs } fails { DevError } {
+    let data = image.png_encode(frame) catch { e => fail value_err("Cannot encode $path ($e)") }
+    std.sys.Fs.write(path, data) catch { e => fail io_to_dev(e) }
+}
+
+priv fn ppm_to_png(ppm_path: str, png_path: str) -> str needs { std.sys.Fs } fails { DevError } {
+    let data = std.sys.Fs.read(ppm_path) catch { e => fail io_to_dev(e) }
+    let frame = ppm_decode(data)?
+    let parent = std.path.parent(png_path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) catch { e => fail io_to_dev(e) } }
+    visual_save(png_path, frame)?
+    png_path.clone()
+}
+
+priv fn heat_color(delta: u64) -> u32 {
+    let p = std.num.min(255u64, delta * 8)
+    // ImageOps.colorize uses 127 samples before the midpoint and 128 after it.
+    if p < 127 {
+        return (0xff000000u64 + (p * 237 / 127) + (p * 73 / 127) * 256 + (p * 57 / 127) * 65536).to_u32()
+    }
+    let t = p - 127
+    (0xff3949edu64 + t * 18 / 128 + (t * 171 / 128) * 256 + (t * 111 / 128) * 65536).to_u32()
+}
+
+priv fn visual_delta(a: [u8], b: [u8], mut peak: [u8], mut heat: [u8], mut r: ComparisonResult) {
+    let colors = [0u32; 256]
+    for i in 0..256u64 { colors[i] = heat_color(i) }
+    let total = 0u64
+    let squares = 0u64
+    let gt2 = 0u64
+    let gt8 = 0u64
+    let largest = 0u8
+    for i in 0..peak.len() {
+        let j = i * 4
+        let high = 0u8
+        for c in 0..3u64 {
+            let x = a[j + c]
+            let y = b[j + c]
+            let d = if x >= y { x - y } else { y - x }
+            high = std.num.max(high, d)
+            total += d.to_u64()
+            squares += d.to_u64() * d.to_u64()
+        }
+        if high > 2 { gt2 += 1 }
+        if high > 8 { gt8 += 1 }
+        largest = std.num.max(high, largest)
+        peak[i] = high
+        std.bytes.store_u32_le_slice(mut heat, j, colors[high.to_u64()])
+    }
+    let n = peak.len().to_f64()
+    r.mae_rgb = total.to_f64() / (3.0 * n)
+    r.rmse_rgb = std.f64.sqrt(squares.to_f64() / (3.0 * n))
+    if r.rmse_rgb > 0.0 { r.psnr_db = .Some(20.0 * std.f64.log10(255.0 / r.rmse_rgb)) }
+    r.max_delta = largest
+    r.pct_diff_gt_2 = 100.0 * gt2.to_f64() / n
+    r.pct_diff_gt_8 = 100.0 * gt8.to_f64() / n
+}
+
+@derive(Copy)
+priv struct PeakBlock { score: u64, x: u64, y: u64 }
+
+priv fn visual_regions(peak: [u8], w: u64, h: u64, side: u64, count: u64) -> Vec<(u64, u64)> {
+    let chosen = Vec.new<(u64, u64)>()
+    if count == 0 { return chosen }
+    let stride = std.num.max(16u64, side / 2)
+    let cols = (w + stride - 1) / stride
+    let rows = (h + stride - 1) / stride
+    let blocks = Vec.filled<u64>(rows * cols, 0)
+    let left = w
+    let top = h
+    for by in 0..rows {
+        for bx in 0..cols {
+            let x0 = bx * stride
+            let y0 = by * stride
+            let x1 = std.num.min(x0 + stride, w)
+            let y1 = std.num.min(y0 + stride, h)
+            let sum = 0u64
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = peak[y * w + x]
+                    if p > 0 {
+                        left = std.num.min(left, x)
+                        top = std.num.min(top, y)
+                        sum += p.to_u64()
+                    }
+                }
+            }
+            // Pillow's 8-bit reduce multiplies by a truncated 24-bit reciprocal.
+            let n = (x1 - x0) * (y1 - y0)
+            blocks[by * cols + bx] = (sum + n / 2) * (16777216 / n) / 16777216
+        }
+    }
+    let ranked = Vec.with_capacity<PeakBlock>(rows * cols)
+    for y in 0..rows {
+        for x in 0..cols {
+            let score = 0u64
+            for j in y..std.num.min(y + 2, rows) {
+                for i in x..std.num.min(x + 2, cols) { score += blocks[j * cols + i] }
+            }
+            ranked.push(PeakBlock { score, x: x * stride, y: y * stride })
+        }
+    }
+    ranked.sort_by { a, b => b.score.cmp(a.score) }
+    let candidates = Vec.new<(u64, u64)>()
+    let half = side.to_f64() / 2.0
+    if ranked[0].score > 0 {
+        candidates.push((ranked[0].x, ranked[0].y))
+    } else if left < w {
+        candidates.push(((left.to_f64() - half).to_u64(), (top.to_f64() - half).to_u64()))
+    }
+    for anchor in [(0.5f64, 0.5f64), (0.22, 0.23), (0.5, 0.77), (0.8, 0.36)] {
+        candidates.push(((w.to_f64() * anchor.0 - half).to_u64(), (h.to_f64() * anchor.1 - half).to_u64()))
+    }
+    for block in ranked { candidates.push((block.x, block.y)) }
+    for gap in [side.to_f64() * 0.7, 1.0, 0.0] {
+        for point in candidates {
+            let x = std.num.min(point.0, w - side)
+            let y = std.num.min(point.1, h - side)
+            let accept = for other in chosen {
+                let dx = if x > other.0 { x - other.0 } else { other.0 - x }
+                let dy = if y > other.1 { y - other.1 } else { other.1 - y }
+                if std.num.max(dx, dy).to_f64() < gap { break false }
+            } else { true }
+            if accept {
+                chosen.push((x, y))
+                if chosen.len() == count { return chosen }
+            }
+        }
+    }
+    chosen
+}
+
+// Five columns per glyph, low bit at the top. Each dot occupies a 2×2 square.
+priv fn visual_glyph(code: u32) -> u64 {
+    let glyphs = [
+        0x0000000000u64, 0x00005f0000, 0x0007000700, 0x147f147f14,
+        0x242a7f2a12, 0x2313086462, 0x3649552250, 0x0000030000,
+        0x001c224100, 0x0041221c00, 0x14083e0814, 0x08083e0808,
+        0x0050300000, 0x0808080808, 0x0060600000, 0x2010080402,
+        0x3e5149453e, 0x00427f4000, 0x4261514946, 0x2141454b31,
+        0x1814127f10, 0x2745454539, 0x3c4a494930, 0x0171090503,
+        0x3649494936, 0x064949291e, 0x0036360000, 0x0056360000,
+        0x0814224100, 0x1414141414, 0x0041221408, 0x0201510906,
+        0x3e415d551e, 0x7e1111117e, 0x7f49494936, 0x3e41414122,
+        0x7f4141221c, 0x7f49494941, 0x7f09090901, 0x3e4149497a,
+        0x7f0808087f, 0x00417f4100, 0x2040413f01, 0x7f08142241,
+        0x7f40404040, 0x7f020c027f, 0x7f0408107f, 0x3e4141413e,
+        0x7f09090906, 0x3e4151215e, 0x7f09192946, 0x2649494932,
+        0x01017f0101, 0x3f4040403f, 0x1f2040201f, 0x7f2018207f,
+        0x6314081463, 0x0304780403, 0x6151494543, 0x007f414100,
+        0x0204081020, 0x0041417f00, 0x0402010204, 0x4040404040,
+        0x0001020000, 0x2054545478, 0x7f48444438, 0x3844444420,
+        0x384444487f, 0x3854545418, 0x087e090102, 0x0c5252523e,
+        0x7f08040478, 0x00447d4000, 0x2040443d00, 0x7f10284400,
+        0x00417f4000, 0x7c04180478, 0x7c08040478, 0x3844444438,
+        0x7c14141408, 0x081414187c, 0x7c08040408, 0x4854545420,
+        0x043f444020, 0x3c4040207c, 0x1c2040201c, 0x3c4030403c,
+        0x4428102844, 0x0c5050503c, 0x4464544c44, 0x0008364100,
+        0x00007f0000, 0x0041360800, 0x0804081008,
+    ]
+    if code == 215 { return 0x2214081422 }
+    if code < 32 || code > 126 { return glyphs[31] }
+    glyphs[(code - 32).to_u64()]
+}
+
+priv fn visual_header(mut dst: [u8], panel: u64, width: u64, label: str, color: u32) {
+    let base = panel * width
+    let stride = 3 * width
+    for y in 0..BAR_HEIGHT.to_u64() {
+        for x in 0..width {
+            let ink = if x < 4 { color } else { 0xff291d14 }
+            std.bytes.store_u32_le_slice(mut dst, (y * stride + base + x) * 4, ink)
+        }
+    }
+    let pen = 13u64
+    for code in label.chars() {
+        if pen >= width { break }
+        let bits = visual_glyph(code)
+        for x in 0..std.num.min(10u64, width - pen) {
+            for y in 0..14u64 {
+                if (bits >> (32 - (x / 2) * 8 + y / 2)) & 1 != 0 {
+                    std.bytes.store_u32_le_slice(mut dst, ((11 + y) * stride + base + pen + x) * 4, color)
+                }
+            }
+        }
+        pen += 12
+    }
+}
+
+priv fn visual_panel(mut strip: image.Image, panel: u64, frame: image.Image, crop: Option<(u64, u64)>) fails { DevError } {
+    let width = strip.w.to_u64() / 3
+    let height = (strip.h - BAR_HEIGHT).to_u64()
+    let pitch = width * 12
+    let start = BAR_HEIGHT.to_u64() * pitch + panel * width * 4
+    if crop is .Some(origin) {
+        let src = frame.pixels.view_of()
+        let dst = strip.pixels.view_of_mut()
+        for y in 0..(height / 2) {
+            let from = ((origin.1 + y) * frame.w.to_u64() + origin.0) * 4
+            let to = start + y * pitch * 2
+            for x in 0..(width / 2) {
+                let px = std.bytes.load_u32_le(src, from + x * 4)
+                let at = to + x * 8
+                std.bytes.store_u32_le_slice(mut dst, at, px)
+                std.bytes.store_u32_le_slice(mut dst, at + 4, px)
+                std.bytes.store_u32_le_slice(mut dst, at + pitch, px)
+                std.bytes.store_u32_le_slice(mut dst, at + pitch + 4, px)
+            }
+        }
+    } else {
+        let small = visual_resize(frame, width, height)?
+        for y in 0..height {
+            strip.pixels.copy_from_slice(start + y * pitch, small, y * width * 4, width * 4)
+        }
+    }
+}
+
+priv fn visual_strip(path: str, a: image.Image, b: image.Image, heat: image.Image, labels: ComparisonResult,
+                     width: u64, height: u64, crop: Option<(u64, u64)>) needs { std.sys.Fs } fails { DevError } {
+    let rows = height + BAR_HEIGHT.to_u64()
+    if rows * width * 3 > image.DEFAULT_MAX_PIXELS { fail value_err("Oversized comparison strip") }
+    let strip = image.Image { w: (width * 3).to_u32(), h: rows.to_u32(), pixels: Vec.filled<u8>(rows * width * 12, 0) }
+    visual_header(mut strip.pixels, 0, width, labels.label_a, 0xffffcaaf)
+    visual_header(mut strip.pixels, 1, width, labels.label_b, 0xffc2e361)
+    visual_header(mut strip.pixels, 2, width, "8× |delta|  /  max channel", 0xff76baff)
+    visual_panel(mut strip, 0, a, crop)?
+    visual_panel(mut strip, 1, b, crop)?
+    visual_panel(mut strip, 2, heat, crop)?
+    visual_save(path, strip)?
+}
+
+priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, label_a: str, label_b: str,
+                      crop_size: i64, num_crops: i64) -> ComparisonResult needs { std.sys.Fs } fails { DevError } {
+    if crop_size < 1 || num_crops < 0 {
+        fail value_err("crop_size must be positive and num_crops nonnegative")
+    }
+    let a = visual_load(img_a_path)?
+    let b = visual_load(img_b_path)?
+    if a.w != b.w || a.h != b.h {
+        fail value_err("Image dimensions differ: (${a.w}, ${a.h}) vs (${b.w}, ${b.h})")
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch { e => fail io_to_dev(e) }
+    let w = a.w.to_u64()
+    let h = a.h.to_u64()
+    let r = ComparisonResult {
+        width: a.w, height: a.h, resolution_ok: a.w == FRAME_WIDTH && a.h == FRAME_HEIGHT,
+        label_a: label_a.clone(), label_b: label_b.clone(), mae_rgb: 0.0, rmse_rgb: 0.0,
+        psnr_db: .None, max_delta: 0, pct_diff_gt_2: 0.0, pct_diff_gt_8: 0.0,
+        comparison_strip: "comparison_strip.png", crops: [],
+    }
+    let peak = Vec.filled<u8>(w * h, 0)
+    let heat = image.Image { w: a.w, h: a.h, pixels: Vec.filled<u8>(w * h * 4, 0) }
+    visual_delta(a.pixels, b.pixels, mut peak, mut heat.pixels, mut r)
+    let height = std.num.max(1u64, std.f64.round_ties_even(640.0 * h.to_f64() / w.to_f64()).to_u64())
+    visual_strip(std.path.join(out_dir, r.comparison_strip), a, b, heat, r, 640, height, .None)?
+    let side = std.num.min(crop_size.to_u64(), std.num.min(w, h))
+    let points = visual_regions(peak, w, h, side, num_crops.to_u64())
+    for point in points {
+        let i = r.crops.len() + 1
+        let name = if i < 10 { "crop_0$i.png" } else { "crop_$i.png" }
+        visual_strip(std.path.join(out_dir, name), a, b, heat, r, side * 2, side * 2, .Some(point))?
+        r.crops.push(ComparisonCrop { path: name, x: point.0.to_u32(), y: point.1.to_u32(), size: side.to_u32() })
+    }
+    std.sys.write_text(std.path.join(out_dir, "comparison.json"), "${comparison_to_json(r)}\n") catch { e => fail io_to_dev(e) }
+    r
+}
+
+// Pillow's RGB Lanczos filter rounds to 8 bits after each axis. A single
+// floating-point 2D filter changes the result, especially around sharp edges.
+priv struct LanczosAxis {
+    starts: Vec<u64>
+    offsets: Vec<u64>
+    weights: Vec<i32>
+}
+
+priv fn visual_sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let t = x * 3.141592653589793
+    std.f64.sin(t) / t
+}
+
+priv fn visual_axis(source: u64, dest: u64) -> LanczosAxis {
+    let scale = source.to_f64() / dest.to_f64()
+    let radius = if scale > 1.0 { scale } else { 1.0 }
+    let axis = LanczosAxis { starts: [], offsets: [0], weights: [] }
+    let coeffs = Vec.new<f64>()
+    for i in 0..dest {
+        let center = (i.to_f64() + 0.5) * scale
+        let first = (center - 3.0 * radius + 0.5).to_u64()
+        let end = std.num.min(source, (center + 3.0 * radius + 0.5).to_u64())
+        axis.starts.push(first)
+        let sum = 0.0f64
+        coeffs.clear()
+        for j in first..end {
+            let x = (j.to_f64() - center + 0.5) / radius
+            let weight = if x >= -3.0 && x < 3.0 { visual_sinc(x) * visual_sinc(x / 3.0) } else { 0.0 }
+            coeffs.push(weight)
+            sum += weight
+        }
+        for weight in coeffs {
+            axis.weights.push(std.f64.round(weight / sum * 4194304.0).to_i32())
+        }
+        axis.offsets.push(axis.weights.len())
+    }
+    axis
+}
+
+priv fn visual_resample(src: [u8], mut dst: [u8], axis: LanczosAxis, lines: u64,
+                        source_width: u64) {
+    let weights = axis.weights.view_of()
+    for i in 0..axis.starts.len() {
+        let first = axis.starts[i] * 4
+        let start = axis.offsets[i]
+        let end = axis.offsets[i + 1]
+        for j in 0..lines {
+            let pos = first + j * source_width * 4
+            let r = 2097152i32
+            let g = 2097152i32
+            let b = 2097152i32
+            for k in start..end {
+                let w = weights[k]
+                r += src[pos].to_i32() * w
+                g += src[pos + 1].to_i32() * w
+                b += src[pos + 2].to_i32() * w
+                pos += 4
+            }
+            let at = (i * lines + j) * 4
+            dst[at] = std.num.clamp(r >> 22, 0, 255).to_u8()
+            dst[at + 1] = std.num.clamp(g >> 22, 0, 255).to_u8()
+            dst[at + 2] = std.num.clamp(b >> 22, 0, 255).to_u8()
+            dst[at + 3] = 255
+        }
+    }
+}
+
+priv fn visual_resize(frame: image.Image, width: u64, height: u64) -> Vec<u8> fails { DevError } {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    if width * h > image.DEFAULT_MAX_PIXELS { fail value_err("Oversized resize buffer") }
+    // Store the horizontal pass transposed so each vertical filter reads a contiguous row.
+    let x = visual_axis(w, width)
+    let y = visual_axis(h, height)
+    let tmp = Vec.filled<u8>(width * h * 4, 0)
+    let dst = Vec.filled<u8>(width * height * 4, 0)
+    visual_resample(frame.pixels, mut tmp, x, h, w)
+    visual_resample(tmp, mut dst, y, width, h)
+    dst
+}

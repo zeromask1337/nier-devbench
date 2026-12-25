@@ -1,0 +1,165 @@
+namespace devbench
+
+test "report per location and missing metrics" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("city.json")?, r#"{"build":"stock","fps":25}"#)?
+        let path = generate_html_report(dir.path(), .None)?
+        assert path == dir.join("report.html")?
+        let page = std.sys.Fs.read_text(path)?
+        assert page.contains("city  /  still")
+        assert page.contains("25.00 FPS")
+        assert page.contains("VVL errors</small><strong>—")
+        assert page.contains("No paired locations")
+        assert page.contains("Uncovered shaders</small><strong>—")
+    }
+}
+
+test "report analysis profile and discovery output" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let summary = r#"{
+            "discover":{"uncovered_hotspots":[
+                {"sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                 "stage":"cs","covered":false,"gpu_us":120,"draws":0,"dispatches":1,
+                 "pass_tag":"C2","zones":["desert"],"coverage":"Uncovered · zone-specific"}]},
+            "results":[{"location":"desert","build":"stock","profile":{"passes":{"C2":{"mean_us":120}}}}]
+        }"#
+        std.sys.write_text(dir.join("summary.json")?, summary)?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        assert page.contains("C2 · 120.00 µs")
+        assert page.contains("Uncovered · zone-specific")
+        assert page.contains("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+    }
+}
+
+test "report cards charts activation hotspots escaping and embedded crops" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let summary = r#"{
+            "locations":[
+                {"location":"amusement_park","motion":"still",
+                 "stock":{"fps":40,"p99_ms":32,"passes_us":{"C2":140}},
+                 "nvr":{"fps":60,"p99_ms":21,"passes_us":{"C2":90,"R07":10},"activation_rates":{"seedOnce":0.97}}},
+                {"location":"desert_center","motion":"orbit360","stock_fps":60,"nvr_fps":65}
+            ],"vvl":{"errors":0},"integrity":{"protected_paths":"verified"},
+            "environment":{"GPU":"P0 <script> & \"quote\" '","clocks":2985}
+        }"#
+        let discover = r#"{"uncovered_hotspots":[
+            {"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","gpu_us":12,
+             "zones":["desert_center"],"pass_tag":"R09","draws":15},
+            {"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","gpu_us":50,
+             "zones":["desert_center"],"pass_tag":"R09","draws":15}]}"#
+        std.sys.write_text(dir.join("summary.json")?, summary)?
+        std.sys.write_text(dir.join("discover.json")?, discover)?
+        let image_path = dir.join("a.png")?
+        visual_save(image_path, visual_fixture(96, 64, 0xff000000))?
+        let _ = compare_images(image_path, image_path, dir.join("visual")?, "Stock", "NVR 3.1", 32, 1)?
+        let out = dir.join("out/report.html")?
+        let path = generate_html_report(dir.path(), .Some(out.clone()))?
+        assert path == out
+        let page = std.sys.Fs.read_text(path)?
+        assert page.starts_with("<!doctype html>")
+        for token in ["+25.00%", "+50.00%", "-11.00 ms", "+40.0 µs", "97.0%", "orbit360",
+                      "data:image/png;base64,iVBOR", "PSNR ∞", "verified", "&lt;script&gt;", "<table",
+                      "&amp;", "&quot;", "&#x27;", "Unexpected resolution", "2× at (32, 16)"] {
+            assert page.contains(token)
+        }
+        assert page.find("bbbbbbbbbbbbbbbb")? < page.find("aaaaaaaaaaaaaaaa")?
+        assert !page.contains("<script>") && !page.contains("https://") && !page.contains("http://")
+        assert page.split("<img ").len() == 3
+        let charts = page.split("<svg ")
+        assert charts.len() == 3
+        for i in 1..3u64 {
+            let parts = charts[i].split("</svg>")
+            assert parts.len() == 2 && parts[0].contains("<rect ")
+            assert parts[0].contains("<g><title>") && parts[0].ends_with("</g>")
+            assert parts[0].split("<g>").len() == parts[0].split("</g>").len()
+            assert parts[0].split("<title>").len() == parts[0].split("</title>").len()
+        }
+    }
+}
+
+test "report sweep schemas weighted duplicates and pass aliases" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("one.json")?, r#"[
+            {"location":{"id":"city"},"build":"stock","mean_fps":30,"seconds":1},
+            {"location":"city","build":"stock","fps":50,"seconds":3},
+            {"location":"city","build":"live-v31","fps":90,"gpu_passes":{"R08":10,"R12-R16_AO":20,
+             "R34-R49_Bloom":30,"R32_Motion":40,"R32_Effects":5,"mystery":6},"activation_rates":{"<extra>":76}}
+        ]"#)?
+        std.sys.write_text(dir.join("two.json")?, r#"{"seconds":3,"fps":50.0,"build":"stock","location":"city"}"#)?
+        std.sys.write_text(dir.join("summary.json")?, r#"{"locations":{
+            "park":{"a":{"passes":{"R07":{"mean_us":12}}},"b":{"passes_us":{"C2":4}}},
+            "factory":{"stock":{"passes":{"R10":11}},"live-v31":{"activation_rates":{"bloomOpt":0.5}}}
+        }}"#)?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        for token in ["45.00 FPS", "+100.00%", "R08/DR · 10.00 µs", "AO · 20.00 µs", "Bloom · 30.00 µs",
+                      "R32 · 45.00 µs", "Other · 6.00 µs", "&lt;extra&gt;", "76.0%", "+8.0 µs", "50.0%",
+                      "R07 · 12.00 µs", "R10 · 11.00 µs", "3 locations"] {
+            assert page.contains(token)
+        }
+    }
+}
+
+test "report GPU windows integrity and validation evidence" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("vvl.json")?, r#"{"errors":["one","two"]}"#)?
+        std.sys.write_text(dir.join("summary.json")?, r#"{
+            "vvl":{"error_count":3},"gpu_clocks":{"max":1234},
+            "gpu_guard":[{"tag":"<test>","attempts":[{"ok":false},{"ok":true,
+                "pre":{"sample":{"pstate":0,"throttle_mask":0,"core_mhz":2000}},
+                "samples":[{"sample":{"pstate":"P0","throttle_mask":0,"core_mhz":2040,"mem_mhz":7000}}],
+                "post":{"sample":{"pstate":0,"throttle_mask":0,"core_mhz":2015,"mem_mhz":7010}}}]}],
+            "integrity":[{"protected_paths":"verified"},{"protected_paths":"unknown"}],
+            "hotspots":[{"sha256":"covered-shader","covered":true},{"sha256":"unique","locations":["a","b"]}],
+            "audit":{"flag":"ok"},"protected_paths":"verified"
+        }"#)?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        for token in ["VVL errors</small><strong>5", "Uncovered shaders</small><strong>1",
+                      "2000–2040", "7000–7010", "Yes</td><td>Clear</td><td>Passed", "&lt;test&gt;",
+                      "Protected paths verified in 1 of 2 sessions", "gpu_clocks", "a, b", "flag"] {
+            assert page.contains(token)
+        }
+        assert !page.contains("covered-shader")
+    }
+}
+
+test "report confines the gallery and ignores symlinks and sidecars" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("run")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(dir.join("run-copy")?)?
+        let other = dir.join("run-copy/secret.png")?
+        visual_save(other, visual_fixture(1, 1, 0xff000000))?
+        visual_save(dir.join("run/local.PNG")?, visual_fixture(2, 2, 0xff001122))?
+        host_symlink(other, dir.join("run/link.png")?)?
+        host_symlink(dir.path(), dir.join("run/cycle")?)?
+        std.sys.write_text(dir.join("bad.json")?, "invalid")?
+        host_symlink(dir.join("bad.json")?, dir.join("run/bad.json")?)?
+        std.sys.write_text(dir.join("run/a.meta.json")?, "invalid")?
+        std.sys.write_text(dir.join("run/a.audit.json")?, "invalid")?
+        std.sys.write_text(dir.join("run/summary.json")?, r#"{
+            "visual":[{"location":"<img onerror='x'>","comparison_strip":"local.PNG","mae_rgb":1.5,"psnr_db":31,
+                       "crops":["link.png","../run-copy/secret.png","local.PNG","summary.json","missing.png"]}],
+            "vvl_errors":1234,"uncovered_shader_count":9887,"pooled_speedup_pct":-4.5
+        }"#)?
+        let page = std.sys.Fs.read_text(generate_html_report(root, .None)?)?
+        assert page.split("<img ").len() == 2 && page.split("Unavailable image").len() == 5
+        assert page.contains("PSNR 31.00 dB") && page.contains("MAE 1.5000")
+        assert page.contains("&lt;img onerror=&#x27;x&#x27;&gt;")
+        assert page.contains("1,234") && page.contains("9,887") && page.contains("-4.50%")
+        assert (try generate_html_report(other, .None)).is_err()
+        std.sys.write_text(dir.join("run/malformed.json")?, "{")?
+        assert (try generate_html_report(root, .None)).is_err()
+    }
+}

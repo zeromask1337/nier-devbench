@@ -1,0 +1,812 @@
+namespace devbench
+
+priv const REPORT_PASSES: [str; 10] = ["R07", "R08/DR", "R09", "R10", "C2", "AO", "R26", "R32", "Bloom", "Other"]
+priv const REPORT_COLORS: [str; 10] = [
+    "#81aaff", "#b698ff", "#ff9eb7", "#ffbc78", "#f7e28e",
+    "#86d9a7", "#32c4bc", "#69cbfb", "#c5d782", "#66758f",
+]
+priv const REPORT_EMPTY: str = "<p class=\"empty\">No measurements recorded</p>"
+
+priv fn report_field(doc: std.json.Value, key: str) -> std.json.Value {
+    doc.get(key) ?? .Null
+}
+
+priv fn report_text(value: std.json.Value) -> str {
+    if value.is_null() { return "None" }
+    if value.as_bool() is .Some(b) { return if b { "True" } else { "False" } }
+    value.as_str() ?? value.encode()
+}
+
+priv fn report_get(doc: std.json.Value, key: str, fallback: str) -> str {
+    if doc.get_view(key) is .Some(v) { return report_text(v) }
+    fallback.clone()
+}
+
+priv fn report_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}
+
+priv fn report_number(v: std.json.Value, key: str) -> Option<f64> {
+    report_field(v, key).as_f64()
+}
+
+priv fn report_truth(v: std.json.Value) -> bool {
+    v.len() != 0 || (v.as_bool() ?? false) || (v.as_f64() ?? 0.0) != 0.0
+}
+
+priv fn report_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+priv fn report_fixed(value: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, decimals)
+}
+
+priv fn report_fmt(value: Option<f64>, decimals: u64, unit: str) -> str {
+    let .Some(n) = value else { return "—" }
+    "${report_fixed(n, decimals)}$unit"
+}
+
+priv fn report_grouped(s: str) -> str {
+    let end = s.find(".") ?? s.len()
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && i < end && (end - i) % 3 == 0 && is_ascii_digit(s.byte(i - 1)) { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn report_signed(value: Option<f64>, decimals: u64, unit: str) -> str {
+    let .Some(n) = value else { return "—" }
+    let digits = report_fixed(n, decimals)
+    let sign = if digits.starts_with("-") { "" } else { "+" }
+    let number = if unit == " µs" { report_grouped(digits) } else { digits }
+    "$sign$number$unit"
+}
+
+@derive(Copy)
+priv struct ReportMean {
+    sum: f64 = 0.0
+    weight: f64 = 0.0
+}
+
+priv fn ReportMean.add(mut m: ReportMean, n: f64, weight: f64) {
+    m.sum += n * weight
+    m.weight += weight
+}
+
+priv fn ReportMean.value(m: ReportMean) -> Option<f64> {
+    if m.weight == 0.0 { .None } else { .Some(m.sum / m.weight) }
+}
+
+priv struct ReportRow {
+    zone: str
+    motion: str
+    build: str
+    samples: Vec<std.json.Value>
+    fps: ReportMean
+    p99: ReportMean
+    passes: [f64; 10]
+    pass_count: u64
+    rates: Map<str, ReportMean>
+}
+
+priv fn report_bucket(key: str) -> u64 {
+    if key == "R08" { return 1 }
+    if key == "R12-R16_AO" { return 5 }
+    if key == "R34-R49_Bloom" { return 8 }
+    if key.starts_with("R32") { return 7 }
+    for i in 0..10u64 {
+        if key == REPORT_PASSES[i] { return i }
+    }
+    9
+}
+
+priv fn report_passes(sample: std.json.Value) -> Option<view std.json.Value> {
+    for key in ["passes_us", "profile", "gpu_passes", "passes"] {
+        let .Some(v) = sample.get_view(key) else { continue }
+        if key == "profile" {
+            if v.get_view("passes") is .Some(p) {
+                if report_truth(p) { return .Some(p) }
+            }
+        } else if report_truth(v) { return .Some(v) }
+    }
+    .None
+}
+
+// A summary may repeat the same sample from a per-location file in a different key order.
+priv fn report_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
+    if a.len() != b.len() { return false }
+    if a is .Object { keys, values } {
+        if !b.is_object() { return false }
+        for i in 0..a.len() {
+            let .Some(other) = b.get_view(keys.get(i)) else { return false }
+            if !report_same(values.get(i), other) { return false }
+        }
+        return true
+    }
+    if a is .List { items } {
+        if !b.is_array() { return false }
+        for i in 0..a.len() {
+            let .Some(other) = b.at_view(i) else { return false }
+            if !report_same(items.get(i), other) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn report_add(mut rows: Vec<ReportRow>, zone: str, motion: str, build: str, sample: std.json.Value) {
+    let index = for i in 0..rows.len() {
+        if rows[i].zone == zone && rows[i].motion == motion && rows[i].build == build { break i }
+    } else { rows.len() }
+    if index == rows.len() {
+        rows.push(ReportRow {
+            zone: zone.clone(), motion: motion.clone(), build: build.clone(), samples: [],
+            fps: ReportMean {}, p99: ReportMean {}, passes: [0.0; 10], pass_count: 0,
+            rates: Map.new<str, ReportMean>(),
+        })
+    }
+    for seen in rows[index].samples {
+        if report_same(seen, sample) { return }
+    }
+    rows[index].samples.push(sample.clone())
+    let fps_key = if sample.get_view("fps").is_some() { "fps" } else { "mean_fps" }
+    if report_number(sample, fps_key) is .Some(rate) {
+        let span = report_number(sample, "seconds") ?? 1.0
+        rows[index].fps.add(rate, if span == 0.0 { 1.0 } else { span })
+    }
+    if report_number(sample, "p99_ms") is .Some(ms) { rows[index].p99.add(ms, 1.0) }
+    if report_passes(sample) is .Some(times) {
+        if times is .Object { keys, values } {
+            let measured = false
+            for i in 0..times.len() {
+                let v = values.get(i)
+                let us = if v.is_object() { report_number(v, "mean_us") } else { v.as_f64() }
+                if us is .Some(n) {
+                    rows[index].passes[report_bucket(keys.get(i))] += n
+                    measured = true
+                }
+            }
+            if measured { rows[index].pass_count += 1 }
+        }
+    }
+    if sample.get_view("activation_rates") is .Some(rates) {
+        if rates is .Object { keys, values } {
+            for i in 0..rates.len() {
+                let key = keys.get(i)
+                let avg = rows[index].rates.get(key) ?? ReportMean {}
+                if values.get(i).as_f64() is .Some(n) { avg.add(n, 1.0) }
+                rows[index].rates.insert(key.clone(), avg)
+            }
+        }
+    }
+}
+
+priv fn report_build(name: str) -> str {
+    let lower = to_lower_ascii(name)
+    if lower == "stock" { return "Stock" }
+    if lower == "nvr" || lower == "live-v31" { return "NVR 3.1" }
+    name.clone()
+}
+
+priv fn report_record(mut rows: Vec<ReportRow>, doc: std.json.Value, row: std.json.Value, fallback: str, loc: str) {
+    if !row.is_object() { return }
+    let zone = loc.clone()
+    if zone.is_empty() {
+        let v = report_field(row, "location")
+        if !report_truth(v) { v = report_field(row, "id") }
+        if !report_truth(v) { v = report_field(doc, "location") }
+        zone = if v.is_object() { report_get(v, "id", fallback) } else if report_truth(v) { report_text(v) } else { fallback.clone() }
+    }
+    let motion = report_get(row, "motion", report_get(doc, "motion", "still"))
+    for key in ["stock", "nvr", "live-v31", "a", "b"] {
+        let build = if key == "stock" || key == "a" { "Stock" } else { "NVR 3.1" }
+        if row.get_view(key) is .Some(data) {
+            if data.is_object() {
+                report_add(mut rows, zone, motion, build, data)
+                continue
+            }
+        }
+        if row.get_view("${key}_fps") is .Some(rate) {
+            let data = std.json.object()
+            data.push("fps", rate)
+            data.push("p99_ms", report_field(row, "${key}_p99_ms"))
+            report_add(mut rows, zone, motion, build, data.finish())
+        }
+    }
+    for key in ["fps", "mean_fps", "passes_us", "profile", "activation_rates", "gpu_passes", "passes"] {
+        if row.get_view(key).is_some() {
+            let build = report_get(row, "build", report_get(doc, "build", "live-v31"))
+            report_add(mut rows, zone, motion, report_build(build), row)
+            break
+        }
+    }
+}
+
+priv fn report_records(mut rows: Vec<ReportRow>, doc: std.json.Value, fallback: str) {
+    if doc is .List { items } {
+        for i in 0..items.len() { report_record(mut rows, doc, items.get(i), fallback, "") }
+        return
+    }
+    for key in ["results", "locations"] {
+        let .Some(group) = doc.get_view(key) else { continue }
+        if !report_truth(group) { continue }
+        if group is .List { items } {
+            for i in 0..items.len() { report_record(mut rows, doc, items.get(i), fallback, "") }
+        } else if group is .Object { keys, values } {
+            for i in 0..group.len() { report_record(mut rows, doc, values.get(i), fallback, keys.get(i)) }
+        }
+        return
+    }
+    report_record(mut rows, doc, doc, fallback, "")
+}
+
+priv fn report_prepare(mut rows: Vec<ReportRow>) -> Vec<str> {
+    let builds = Vec.new<str>()
+    let standard = true
+    for row in mut rows {
+        row.samples.clear()
+        if row.pass_count > 0 {
+            for i in 0..10u64 { row.passes[i] /= row.pass_count.to_f64() }
+        }
+        if !builds.contains(row.build) { builds.push(row.build.clone()) }
+        if row.build != "Stock" && row.build != "NVR 3.1" { standard = false }
+    }
+    if standard {
+        builds = ["Stock", "NVR 3.1"]
+    } else if builds.len() == 1 {
+        let only = builds[0].clone()
+        builds = ["Stock", only]
+    }
+    rows.sort_by { a, b =>
+        if a.zone != b.zone { a.zone.cmp(b.zone) }
+        else if a.motion != b.motion { a.motion.cmp(b.motion) }
+        else { (builds.index_of(a.build) ?? 0).cmp(builds.index_of(b.build) ?? 0) }
+    }
+    builds
+}
+
+priv fn report_build_title(build: str) -> str {
+    let name = report_name(build)
+    let end = 0u64
+    for _ in 0..14u64 {
+        if end == name.len() { break }
+        end += std.text.decode_char(name, end).len
+    }
+    report_escape(name[0..end].clone())
+}
+
+priv fn report_total(row: ReportRow, gpu: bool) -> Option<f64> {
+    if !gpu { return row.fps.value() }
+    if row.pass_count == 0 { return .None }
+    let sum = 0.0f64
+    for us in row.passes { sum += us }
+    .Some(sum)
+}
+
+priv fn report_color(i: u64, gpu: bool) -> str {
+    if gpu { return REPORT_COLORS[i].clone() }
+    let idx = i % 11
+    if idx == 0 { return "#84aaff" }
+    if idx == 1 { return "#61e3c2" }
+    REPORT_COLORS[idx - 1].clone()
+}
+
+priv fn report_chart(rows: Vec<ReportRow>, builds: Vec<str>, gpu: bool) -> str {
+    let count = 0u64
+    let largest = 0.0f64
+    for row in rows {
+        if report_total(row, gpu) is .Some(total) {
+            if count == 0 || total > largest { largest = total }
+            count += 1
+        }
+    }
+    if count == 0 { return REPORT_EMPTY }
+    let scale = if largest == 0.0 { 520.0 } else { 520.0 / largest }
+    let unit = if gpu { "µs" } else { "FPS" }
+    let out = "<div class=\"legend\">"
+    let n = if gpu { 10u64 } else { builds.len() }
+    for i in 0..n {
+        let label = if gpu { REPORT_PASSES[i].clone() } else { report_escape(builds[i]) }
+        out.push("<span><i style=\"background:${report_color(i, gpu)}\"></i>$label</span>")
+    }
+    out.push("</div><div class=\"scroll\"><svg role=\"img\" aria-label=\"Per-location $unit\" viewBox=\"0 0 1060 ${count * 36 + 16}\">")
+    let y = 27u64
+    for row in rows {
+        let .Some(total) = report_total(row, gpu) else { continue }
+        let zone = row.zone.replace("_", " ")
+        let label = report_escape("$zone  /  ${row.motion}")
+        let digits = report_fixed(total, 2)
+        out.push("<g><title>$label · ${report_escape(row.build)} · $digits $unit</title>")
+        out.push("<text x=\"10\" y=\"$y\">$label</text>")
+        out.push("<text x=\"402\" y=\"$y\" text-anchor=\"end\">${report_build_title(row.build)}</text>")
+        out.push("<rect x=\"420\" y=\"${y - 13}\" width=\"520\" height=\"16\" fill=\"#222e41\"/>")
+        let x = 420.0f64
+        let first = if gpu { 0u64 } else { builds.index_of(row.build) ?? 0 }
+        let last = if gpu { 10u64 } else { first + 1 }
+        for i in first..last {
+            let value = if gpu { row.passes[i] } else { total }
+            if value <= 0.0 { continue }
+            let width = value * scale
+            let name = if gpu { REPORT_PASSES[i].clone() } else { report_escape(row.build) }
+            out.push("<rect x=\"${report_fixed(x, 2)}\" y=\"${y - 13}\" width=\"${report_fixed(width, 2)}\" height=\"16\" ")
+            out.push("fill=\"${report_color(i, gpu)}\"><title>$name · ${report_fixed(value, 2)} $unit</title></rect>")
+            x += width
+        }
+        out.push("<text x=\"1050\" y=\"$y\" text-anchor=\"end\">${report_grouped(digits)} $unit</text></g>")
+        y += 36
+    }
+    out.push("</svg></div>")
+    out
+}
+
+priv fn report_table(headers: [str], body: str) -> str {
+    if body.is_empty() { return REPORT_EMPTY }
+    let out = "<div class=\"scroll\"><table><thead><tr>"
+    for header in headers { out.push("<th>${report_escape(header)}</th>") }
+    out.push("</tr></thead><tbody>$body</tbody></table></div>")
+    out
+}
+
+priv fn report_matrix(rows: Vec<ReportRow>) -> str {
+    let headers: Vec<str> = ["Location", "c2Coarse", "shadowSlice", "shadowSeamless", "seedOnce",
+                            "windQuery", "cascadeC4", "aoV3", "bloomOpt", "motionDiscard"]
+    let extra = Vec.new<str>()
+    for row in rows {
+        for key in row.rates.keys_view() {
+            if !headers.contains(key) && !extra.contains(key) { extra.push(key.clone()) }
+        }
+    }
+    extra.sort()
+    headers.append_move(move extra)
+    let body = ""
+    for row in rows {
+        if row.rates.len() == 0 { continue }
+        body.push("<tr><th>${report_escape(row.zone)} · ${report_escape(row.motion)}</th>")
+        for i in 1..headers.len() {
+            let avg = row.rates.get(headers[i]) ?? ReportMean {}
+            if avg.value() is .Some(v) {
+                let rate = if v <= 1.0 { v } else { v / 100.0 }
+                let alpha = report_fixed(0.45 * rate, 3)
+                body.push("<td style=\"background:rgba(35,180,146,$alpha)\">${report_fixed(rate * 100.0, 1)}%</td>")
+            } else {
+                body.push("<td>—</td>")
+            }
+        }
+        body.push("</tr>")
+    }
+    report_table(headers, body)
+}
+
+priv fn report_hotspots(mut shaders: Vec<std.json.Value>) -> str {
+    shaders.sort_by { a, b =>
+        let x = report_number(a, "gpu_us") ?? 0.0
+        let y = report_number(b, "gpu_us") ?? 0.0
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    }
+    let body = ""
+    let i = 0u64
+    for row in shaders {
+        i += 1
+        let zones = report_field(row, if row.get_view("zones").is_some() { "zones" } else { "locations" })
+        let text = ""
+        if zones is .List { items } {
+            for j in 0..items.len() {
+                if j > 0 { text.push(", ") }
+                text.push(report_text(items.get(j)))
+            }
+        } else if !zones.is_null() { text = report_text(zones) }
+        let hash = report_get(row, "sha256", "—")
+        let pass = report_get(row, "pass_tag", report_get(row, "pass", "—"))
+        let draws = report_get(row, "draws", "—")
+        let status = report_get(row, "coverage", "Uncovered")
+        let rank = if i < 10 { "0$i" } else { "$i" }
+        let us = report_fmt(report_number(row, "gpu_us"), 2, "")
+        body.push("<tr><td>$rank</td><td><code>${report_escape(hash)}</code></td>")
+        body.push("<td>${report_escape(text)}</td><td>${report_escape(pass)}</td>")
+        body.push("<td>$us</td><td>${report_escape(draws)}</td><td>${report_escape(status)}</td></tr>")
+    }
+    report_table(["#", "SHA-256", "Zones", "Pass", "GPU µs", "Draws", "NVR coverage"], body)
+}
+
+priv struct ReportClock {
+    min: f64 = 0.0
+    max: f64 = 0.0
+    low: str
+    high: str
+}
+
+priv fn ReportClock.observe(mut c: ReportClock, v: std.json.Value) {
+    let .Some(n) = v.as_f64() else { return }
+    if c.low.is_empty() || n < c.min { c.low = report_text(v); c.min = n }
+    if c.high.is_empty() || n > c.max { c.high = report_text(v); c.max = n }
+}
+
+priv fn ReportClock.range(c: ReportClock) -> str {
+    if c.low.is_empty() { return "—" }
+    "${c.low}–${c.high}"
+}
+
+priv struct ReportWindow {
+    core: ReportClock
+    memory: ReportClock
+    p0: bool = true
+    clear: bool = true
+    measured: bool = false
+}
+
+priv fn ReportWindow.observe(mut w: ReportWindow, check: std.json.Value) {
+    let .Some(sample) = check.get_view("sample") else { return }
+    if !report_truth(sample) { return }
+    w.measured = true
+    w.core.observe(report_field(sample, "core_mhz"))
+    w.memory.observe(report_field(sample, "mem_mhz"))
+    let state = report_field(sample, "pstate")
+    if state.as_f64() != .Some(0.0) && state.as_str() != .Some("P0") { w.p0 = false }
+    if report_number(sample, "throttle_mask") != .Some(0.0) { w.clear = false }
+}
+
+priv fn report_environment(windows: std.json.Value) -> str {
+    let .List { items } = windows else { return "" }
+    let body = ""
+    for i in 0..items.len() {
+        let window = items.get(i)
+        let .Some(attempts) = window.get_view("attempts") else { continue }
+        if attempts.len() == 0 { continue }
+        let .Some(last) = attempts.at_view(attempts.len() - 1) else { continue }
+        let w = ReportWindow {
+            core: ReportClock { low: "", high: "" }, memory: ReportClock { low: "", high: "" },
+        }
+        w.observe(report_field(last, "pre"))
+        if last.get_view("samples") is .Some(samples) {
+            for j in 0..samples.len() {
+                if samples.at_view(j) is .Some(check) { w.observe(check) }
+            }
+        }
+        w.observe(report_field(last, "post"))
+        if !w.measured { continue }
+        let name = report_get(window, "tag", report_get(window, "profile", "—"))
+        let p0 = if w.p0 { "Yes" } else { "Unverified" }
+        let clear = if w.clear { "Clear" } else { "Check" }
+        let gate = if report_truth(report_field(last, "ok")) { "Passed" } else { "Rejected" }
+        body.push("<tr><td>${report_escape(name)}</td><td>${attempts.len()}</td>")
+        body.push("<td>${w.core.range()}</td><td>${w.memory.range()}</td>")
+        body.push("<td>$p0</td><td>$clear</td><td>$gate</td></tr>")
+    }
+    if body.is_empty() { return "" }
+    report_table(["Window", "Attempts", "Core MHz", "Memory MHz", "P0", "Throttling", "Gate"], body)
+}
+
+priv fn report_audit(doc: std.json.Value, relative: str) -> str {
+    let obj = std.json.object()
+    for key in ["environment", "gpu_guard", "gpu_clocks", "integrity", "protected_paths", "audit"] {
+        if doc.get_view(key) is .Some(v) { obj.push(key, v) }
+    }
+    let audit = obj.finish()
+    if audit.len() == 0 { return "" }
+    let out = ""
+    if audit.get_view("gpu_guard") is .Some(windows) { out = report_environment(windows) }
+    if audit.get_view("integrity") is .Some(sessions) {
+        if sessions.is_array() && sessions.len() > 0 {
+            let passed = 0u64
+            for i in 0..sessions.len() {
+                if sessions.at_view(i) is .Some(session) {
+                    if report_get(session, "protected_paths", "") == "verified" { passed += 1 }
+                }
+            }
+            out.push("<p>Protected paths verified in $passed of ${sessions.len()} sessions</p>")
+        }
+    }
+    let opened = if out.is_empty() { " open" } else { "" }
+    let json = audit.encode()
+    let pretty = std.json.format_pretty(json) ?? json
+    out.push("<details$opened><summary>${report_escape(relative)}</summary><pre>${report_escape(pretty)}</pre></details>")
+    out
+}
+
+priv struct ReportGallery {
+    root: str
+    embedded: Set<str>
+    html: str
+}
+
+priv fn report_png(root: str, folder: str, filename: str) -> Option<str> needs { HostBridge } {
+    let target = std.path.join(folder, filename)
+    let path = host_realpath(target) catch { DevError { .. } => return .None }
+    if root != "/" && !path.starts_with("$root/") { return .None }
+    if !to_lower_ascii(path).ends_with(".png") { return .None }
+    let info = host_stat(path) catch { DevError { .. } => return .None }
+    if info.is_file == 0 || info.is_symlink != 0 { return .None }
+    .Some(path)
+}
+
+priv fn ReportGallery.add(mut g: ReportGallery, folder: str, comp: std.json.Value) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if !comp.is_object() { return }
+    let title = report_escape(report_get(comp, "location", report_name(folder)))
+    let crops = report_field(comp, "crops")
+    let figures = ""
+    let n = if crops.is_array() { crops.len() } else { 0u64 }
+    for i in 0..=n {
+        let item = if i == 0 { report_field(comp, "comparison_strip") } else { crops.at(i - 1) ?? .Null }
+        let file = if item.is_object() { report_get(item, "path", "") } else { item.as_str() ?? "" }
+        if file.is_empty() { continue }
+        let .Some(path) = report_png(g.root, folder, file) else {
+            figures.push("<p>Unavailable image · ${report_escape(file)}</p>")
+            continue
+        }
+        if !g.embedded.insert(path.clone()) { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_to_dev(e) }
+        let name = report_name(path)
+        let label = name[0..name.len() - 4].clone().replace("_", " ")
+        if item.get_view("x").is_some() && item.get_view("y").is_some() {
+            let x = report_get(item, "x", "")
+            let y = report_get(item, "y", "")
+            label.push(" · 2× at ($x, $y)")
+        }
+        let caption = report_escape(label)
+        figures.push("<figure><figcaption>$caption</figcaption><img loading=\"lazy\" alt=\"$title $caption\" src=\"data:image/png;base64,")
+        std.enc.push_base64(mut figures, data, data.len(), .Standard)
+        figures.push("\"></figure>")
+    }
+    if figures.is_empty() && n != 0 { return }
+    let warning = if report_field(comp, "resolution_ok").as_bool() == .Some(false) { " · Unexpected resolution" } else { "" }
+    let mae = report_fmt(report_number(comp, "mae_rgb"), 4, "")
+    let delta = report_escape(report_get(comp, "max_delta", "—"))
+    let psnr = if report_number(comp, "rmse_rgb") == .Some(0.0) { "∞" } else { report_fmt(report_number(comp, "psnr_db"), 2, " dB") }
+    g.html.push("<details open><summary>$title$warning <b>MAE $mae</b><b>Max delta $delta</b><b>PSNR $psnr</b></summary>")
+    g.html.push(figures)
+    g.html.push("</details>")
+}
+
+priv struct ReportRun {
+    rows: Vec<ReportRow>
+    shaders: Vec<std.json.Value>
+    gallery: ReportGallery
+    audits: str
+    errors: Option<u64>
+    discovery: bool
+    summary: std.json.Value
+}
+
+priv fn report_count(value: std.json.Value) -> Option<u64> {
+    if value.is_array() { return .Some(value.len()) }
+    if value.as_str() is .Some(s) { return (try std.num.parse_u64(s)).ok() }
+    value.as_u64()
+}
+
+priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if !doc.is_object() && !doc.is_array() { return }
+    let folder = std.path.parent(path) ?? "."
+    let name = report_name(path)
+    let stem = name[0..name.len() - 5].clone()
+    let fallback = if stem == "summary" || stem == "result" { report_name(folder) } else { stem.clone() }
+    report_records(mut run.rows, doc, fallback)
+    if doc.is_array() { return }
+    if folder == run.gallery.root && name == "summary.json" {
+        let summary = std.json.object()
+        for key in ["vvl_errors", "uncovered_shader_count", "pooled_speedup_pct"] {
+            if doc.get_view(key) is .Some(v) { summary.push(key, v) }
+        }
+        run.summary = summary.finish()
+    }
+    if doc.get_view("mae_rgb").is_some() { run.gallery.add(folder, doc)? }
+    if doc.get_view("visual") is .Some(visual) {
+        if visual is .List { items } {
+            for i in 0..items.len() { run.gallery.add(folder, items.get(i))? }
+        } else {
+            run.gallery.add(folder, visual)?
+        }
+    }
+    let coverage: view std.json.Value = doc.get_view("discover") ?? doc
+    for key in ["uncovered_hotspots", "uncovered_shaders", "hotspots"] {
+        let .Some(list) = coverage.get_view(key) else { continue }
+        if list is .List { items } {
+            run.discovery = true
+            for i in 0..items.len() {
+                let shader = items.get(i)
+                if shader.is_object() && !report_truth(report_field(shader, "covered")) { run.shaders.push(shader.clone()) }
+            }
+            break
+        }
+    }
+    let vvl: view std.json.Value = doc.get_view("vvl") ?? doc
+    let field = if vvl.get_view("vvl_errors").is_some() { "vvl_errors" } else { "error_count" }
+    let count = report_field(vvl, field)
+    if count.is_null() && (doc.get_view("vvl").is_some() || stem == "vvl") {
+        count = report_field(vvl, "errors")
+    }
+    if report_count(count) is .Some(n) {
+        let previous = run.errors ?? 0
+        if n > std.u64.MAX - previous { fail value_err("VVL error count overflow") }
+        run.errors = .Some(previous + n)
+    }
+    run.audits.push(report_audit(doc, std.path.relative(run.gallery.root, path)))
+}
+
+priv fn report_card(mut out: str, label: str, value: str, note: str) {
+    out.push("<article><small>$label</small><strong>$value</strong><span>$note</span></article>")
+}
+
+priv fn report_card_count(summary: std.json.Value, key: str, fallback: Option<u64>) -> str {
+    let count = if summary.get_view(key) is .Some(v) { report_count(v) } else { fallback }
+    if count is .Some(n) { return report_grouped("$n") }
+    "—"
+}
+
+priv fn report_cards(run: ReportRun, builds: Vec<str>) -> str {
+    let a = ReportMean {}
+    let b = ReportMean {}
+    let p99 = ReportMean {}
+    let savings = ReportMean {}
+    let matched = 0u64
+    let ratios = Map.new<str, ReportMean>()
+    for stock in run.rows {
+        if stock.build != builds[0] { continue }
+        for nvr in run.rows {
+            if nvr.build != builds[1] || nvr.zone != stock.zone || nvr.motion != stock.motion { continue }
+            if stock.fps.value() is .Some(base) {
+                if nvr.fps.value() is .Some(next) {
+                    if base != 0.0 {
+                        matched += 1
+                        a.add(base, stock.fps.weight)
+                        b.add(next, nvr.fps.weight)
+                        let zone = to_lower_ascii(stock.zone).replace(" ", "_")
+                        let avg = ratios.get(zone) ?? ReportMean {}
+                        avg.add(100.0 * (next / base - 1.0), 1.0)
+                        ratios.insert(zone, avg)
+                    }
+                }
+            }
+            if stock.p99.value() is .Some(before) {
+                if nvr.p99.value() is .Some(after) { p99.add(after - before, 1.0) }
+            }
+            if report_total(stock, true) is .Some(before) {
+                if report_total(nvr, true) is .Some(after) { savings.add(before - after, 1.0) }
+            }
+            break
+        }
+    }
+    let pooled = report_number(run.summary, "pooled_speedup_pct")
+    if run.summary.get_view("pooled_speedup_pct").is_none() {
+        let base = a.value() ?? 0.0
+        if base != 0.0 && b.weight != 0.0 { pooled = .Some(100.0 * ((b.value() ?? 0.0) / base - 1.0)) }
+    }
+    let park = ratios.get("amusement_park") ?? ReportMean {}
+    let span = Vec.new<f64>()
+    for zone in ratios.keys_view() {
+        let avg = ratios.get(zone) ?? ReportMean {}
+        if avg.value() is .Some(n) { span.push(n) }
+    }
+    let median: Option<f64> = .None
+    let note = "No paired locations"
+    if !span.is_empty() {
+        span.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        let last = span.len() - 1
+        median = .Some((span[last / 2] + span[span.len() / 2]) / 2.0)
+        let low = report_signed(.Some(span[0]), 2, "%")
+        let high = report_signed(.Some(span[last]), 2, "%")
+        note = "Min $low · Max $high"
+    }
+    let unique = Set.new<str>()
+    for shader in run.shaders {
+        if shader.get_view("sha256") is .Some(hash) { let _ = unique.insert(report_text(hash)) }
+    }
+    let errors = report_card_count(run.summary, "vvl_errors", run.errors)
+    let uncovered = report_card_count(run.summary, "uncovered_shader_count", if run.discovery { .Some(unique.len()) } else { .None })
+    let baseline = report_escape(report_name(builds[0]))
+    let out = ""
+    report_card(mut out, "Cross-game speedup", report_signed(pooled, 2, "%"), "$matched matched scenarios · pooled FPS vs $baseline")
+    report_card(mut out, "Amusement Park", report_signed(park.value(), 2, "%"), "FPS change vs $baseline")
+    report_card(mut out, "Location median", report_signed(median, 2, "%"), note)
+    report_card(mut out, "P99 delta", report_signed(p99.value(), 2, " ms"), "Mean frame time change · lower is better")
+    report_card(mut out, "GPU pass savings", report_signed(savings.value(), 1, " µs"), "Mean time saved per frame")
+    report_card(mut out, "VVL errors", errors, "Vulkan validation")
+    report_card(mut out, "Uncovered shaders", uncovered, "Unique shader hashes")
+    out
+}
+
+priv const REPORT_STYLE: str = r#"
+:root{color-scheme:dark;--ink:#eef3fd;--sub:#a4b4cd;--teal:#61e3c2;--line:#283649}
+*{box-sizing:border-box}body{margin:0;background:#0b111c;color:var(--ink);font:15px/1.5 system-ui,sans-serif;
+font-variant-numeric:tabular-nums}main{max-width:1380px;margin:auto;padding:44px 4vw}
+header{display:flex;align-items:end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:26px}
+h1,h2{letter-spacing:-.035em;margin:0;font-weight:600}h1{font-size:clamp(28px,4vw,48px)}
+h2{font-size:23px;margin:0 0 18px}h2 em{font:14px monospace;color:var(--teal);margin-right:16px}
+small,figcaption,.legend,article span,header span,.empty{color:var(--sub);font-size:13px}
+header small{color:var(--teal);font:600 12px monospace;letter-spacing:.16em}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(236px,1fr));gap:12px}
+section,footer,article{background:#121c2b;border:1px solid var(--line);border-radius:12px;padding:22px;min-width:0}
+article:first-child{background:#122c30;border-color:#286052}
+article:first-child strong{color:var(--teal)}strong{display:block;font-size:30px;font-weight:600;letter-spacing:-.03em}
+section,footer{margin-top:20px}a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}
+nav,.legend{display:flex;flex-wrap:wrap;gap:10px 24px;margin:20px 0;font-size:13px}
+i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+.scroll{overflow:auto}svg{display:block;min-width:880px;width:100%;font:14px system-ui;fill:var(--ink)}
+svg g:hover text{fill:var(--teal)}svg g rect:hover{stroke:white}
+table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}th{font-weight:500;color:var(--sub)}
+td,th{padding:12px;border-bottom:1px solid var(--line);text-align:left}tbody tr:hover{background:#1b2b40}
+code{font:12px monospace;display:inline-block;max-width:28ch;white-space:normal;overflow-wrap:anywhere}
+details{border-top:1px solid var(--line);padding:14px 0}summary{cursor:pointer;font-weight:500}
+b{display:inline-block;background:#22344b;padding:4px 10px;margin:4px;border-radius:5px;font:13px monospace}
+figure{margin:18px 0 0;overflow:auto}figcaption{margin-bottom:6px}img{display:block;width:100%;cursor:zoom-in}
+img:active{width:auto;max-width:none;cursor:zoom-out}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--sub)}
+@media(max-width:600px){main{padding:22px 12px}section,article,footer{padding:14px}}
+"#
+
+priv fn report_page(mut run: ReportRun) -> str {
+    let builds = report_prepare(mut run.rows)
+    let name = report_escape(report_name(run.gallery.root))
+    let zones = Set.new<str>()
+    for row in run.rows { let _ = zones.insert(row.zone.clone()) }
+    let baseline = report_escape(report_name(builds[0]))
+    let candidate = report_escape(report_name(builds[1]))
+    let titles = ["$baseline vs $candidate · FPS", "GPU pass breakdown · µs per frame", "NVR activation rates",
+                  "Uncovered Zone-Specific Shader Hotspots", "Visual Diff · 2× nearest neighbor"]
+    let ids = ["fps", "gpu", "activation", "shaders", "visual"]
+    let page = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+    page.push("<title>NieR DevBench · $name</title><style>$REPORT_STYLE</style></head>\n")
+    page.push("<body><main><header><div><small>NIER / DEVBENCH</small><h1>Renderer benchmark</h1></div>\n")
+    page.push("<span>$name · ${zones.len()} locations</span></header>\n<div class=\"cards\">")
+    page.push(report_cards(run, builds))
+    page.push("</div>\n<nav>")
+    for i in 0..5u64 {
+        let parts = titles[i].split(" · ")
+        page.push("<a href=\"#${ids[i]}\">${parts[0]}</a>")
+    }
+    page.push("<a href=\"#audit\">Integrity audit</a></nav>")
+    for i in 0..5u64 {
+        page.push("<section id=\"${ids[i]}\"><h2><em>0${i + 1}</em>${titles[i]}</h2>")
+        match i {
+            0 => page.push(report_chart(run.rows, builds, false)),
+            1 => page.push(report_chart(run.rows, builds, true)),
+            2 => page.push(report_matrix(run.rows)),
+            3 => page.push(report_hotspots(mut run.shaders)),
+            _ => page.push(if run.gallery.html.is_empty() { REPORT_EMPTY } else { run.gallery.html }),
+        }
+        page.push("</section>")
+    }
+    page.push("\n<footer id=\"audit\"><h2><em>06</em>Environment &amp; integrity audit</h2>\n")
+    page.push("<p class=\"empty\">GPU clocks · P0 residency · throttle checks · protected paths</p>\n")
+    page.push(if run.audits.is_empty() { REPORT_EMPTY } else { run.audits })
+    page.push("</footer></main></body></html>")
+    page
+}
+
+priv fn report_files(dir: str, mut paths: Vec<str>) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let entries = std.sys.Fs.list(dir) catch { e => fail io_to_dev(e) }
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        let info = host_stat(path)?
+        if info.is_symlink != 0 { continue }
+        if info.is_dir != 0 {
+            report_files(path, mut paths)?
+        } else if info.is_file != 0 && path.ends_with(".json") && !path.ends_with(".meta.json") && !path.ends_with(".audit.json") {
+            paths.push(path)
+        }
+    }
+}
+
+priv fn generate_html_report(run_dir: str, out_html: Option<str>) -> str needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let root = host_realpath(run_dir)?
+    if host_stat(root)?.is_dir == 0 { fail err("NotADirectoryError", root) }
+    let out = if out_html is .Some(path) { path.clone() } else { std.path.join(root, "report.html") }
+    let paths = Vec.new<str>()
+    report_files(root, mut paths)?
+    paths.sort()
+    let run = ReportRun {
+        rows: [], shaders: [], audits: "", errors: .None, discovery: false, summary: .Null,
+        gallery: ReportGallery { root, html: "", embedded: Set.new<str>() },
+    }
+    for path in paths {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_to_dev(e) }
+        let doc = std.json.Value.parse_bytes(bytes) catch { e => fail json_to_dev(e) }
+        run.collect(doc, path)?
+    }
+    let parent = std.path.parent(out) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) catch { e => fail io_to_dev(e) } }
+    std.sys.write_text(out, report_page(mut run)) catch { e => fail io_to_dev(e) }
+    out
+}
