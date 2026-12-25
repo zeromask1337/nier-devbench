@@ -205,7 +205,7 @@ pub fn NvrCoverageCatalog.scan(source: str) -> NvrCoverageCatalog needs { std.sy
     catalog
 }
 
-pub fn NvrCoverageCatalog.r#match(catalog: NvrCoverageCatalog, sha: str, fnv: str, matcher: str) -> Option<view CoverageEntry> from { catalog } {
+priv fn match_shader(catalog: NvrCoverageCatalog, sha: str, fnv: str, matcher: str) -> Option<view CoverageEntry> from { catalog } {
     lookup_shader(catalog, sha.ascii_lower_str(), fnv, matcher)
 }
 

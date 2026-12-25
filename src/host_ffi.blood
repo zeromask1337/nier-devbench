@@ -121,7 +121,7 @@ pub fn host_symlink(target: str, linkpath: str) needs { HostBridge } fails { Dev
     }
 }
 
-pub fn host_flock_open(path: str, shared: bool, nonblocking: bool) -> i32 needs { HostBridge } fails { DevError } {
+priv fn host_flock_open(path: str, shared: bool, nonblocking: bool) -> i32 needs { HostBridge } fails { DevError } {
     provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail value_err("NUL in path") }
         let fd = HostBridge.flock_open(cs, if shared { 1 } else { 0 }, if nonblocking { 1 } else { 0 })
@@ -132,7 +132,7 @@ pub fn host_flock_open(path: str, shared: bool, nonblocking: bool) -> i32 needs 
     }
 }
 
-pub fn host_chmod(path: str, mode: u32) needs { HostBridge } fails { DevError } {
+priv fn host_chmod(path: str, mode: u32) needs { HostBridge } fails { DevError } {
     provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail value_err("NUL in path") }
         if HostBridge.chmod(cs, mode) != 0 {

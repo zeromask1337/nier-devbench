@@ -351,8 +351,17 @@ priv fn visual_strip(path: str, a: image.Image, b: image.Image, heat: image.Imag
     visual_save(path, strip)?
 }
 
-priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, label_a: str, label_b: str,
-                      crop_size: i64, num_crops: i64) -> ComparisonResult needs { std.sys.Fs } fails { DevError } {
+priv struct ComparisonOptions {
+    label_a: str = "Stock"
+    label_b: str = "NVR 3.1"
+    crop_size: i64 = 320
+    num_crops: i64 = 4
+}
+
+priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, opts: ComparisonOptions)
+    -> ComparisonResult needs { std.sys.Fs } fails { DevError } {
+    let crop_size = opts.crop_size
+    let num_crops = opts.num_crops
     if crop_size < 1 || num_crops < 0 {
         fail value_err("crop_size must be positive and num_crops nonnegative")
     }
@@ -366,7 +375,7 @@ priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, label_a: 
     let h = a.h.to_u64()
     let r = ComparisonResult {
         width: a.w, height: a.h, resolution_ok: a.w == FRAME_WIDTH && a.h == FRAME_HEIGHT,
-        label_a: label_a.clone(), label_b: label_b.clone(), mae_rgb: 0.0, rmse_rgb: 0.0,
+        label_a: opts.label_a.clone(), label_b: opts.label_b.clone(), mae_rgb: 0.0, rmse_rgb: 0.0,
         psnr_db: .None, max_delta: 0, pct_diff_gt_2: 0.0, pct_diff_gt_8: 0.0,
         comparison_strip: "comparison_strip.png", crops: [],
     }

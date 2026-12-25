@@ -332,13 +332,13 @@ priv fn CounterTimeline.finish(move log: CounterTimeline) -> CounterLog {
     CounterLog { totals: move log.totals, snapshots }
 }
 
-pub fn parse_counters(source: str) -> CounterLog {
+priv fn parse_counters(source: str) -> CounterLog {
     let log = CounterTimeline {}
     log.parse(source)
     log.finish()
 }
 
-pub fn parse_counters_json(source: str) -> str { std.json.encode(parse_counters(source)) }
+priv fn parse_counters_json(source: str) -> str { std.json.encode(parse_counters(source)) }
 
 priv fn counter_gauge(key: str) -> bool {
     key.ends_with("Mask") || key.ends_with("Mode") || key.ends_with("Role") ||
@@ -350,7 +350,7 @@ priv fn counter_change(key: str, before: u64, after: u64) -> u64 {
     if after < before || counter_gauge(key) { after } else { after - before }
 }
 
-pub fn counter_delta(before: Map<str, u64>, after: Map<str, u64>) -> Map<str, u64> {
+priv fn counter_delta(before: Map<str, u64>, after: Map<str, u64>) -> Map<str, u64> {
     let changes = Map.with_capacity<str, u64>(after.len())
     for i in 0..after.len() {
         let key = after.keys_view()[i]

@@ -14,7 +14,7 @@ test "visual identical full frame and null PSNR" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("a.png")?
         visual_save(path, visual_fixture(FRAME_WIDTH, FRAME_HEIGHT, 0xff800000))?
-        let r = compare_images(path, path, dir.path(), "Stock", "NVR 3.1", 320, 0)?
+        let r = compare_images(path, path, dir.path(), ComparisonOptions { num_crops: 0 })?
         assert r.resolution_ok && r.crops.is_empty()
         assert r.mae_rgb == 0.0 && r.rmse_rgb == 0.0 && r.max_delta == 0
         assert r.pct_diff_gt_2 == 0.0 && r.pct_diff_gt_8 == 0.0 && r.psnr_db.is_none()
@@ -52,7 +52,7 @@ test "visual known delta and exact nearest neighbor crops" {
         visual_save(ap, a)?
         visual_save(bp, b)?
         let start = std.sys.Clock.now()
-        let r = compare_images(ap, bp, dir.path(), "Stock", "NVR 3.1", 320, 4)?
+        let r = compare_images(ap, bp, dir.path(), ComparisonOptions {})?
         assert std.sys.Clock.now() - start < 5_000_000_000
         assert r.mae_rgb == 7.0 && r.max_delta == 11
         assert r.pct_diff_gt_2 == 100.0 && r.pct_diff_gt_8 == 100.0
@@ -92,14 +92,14 @@ test "visual thresholds ROI and validation" {
             }
         }
         visual_save(bp, b)?
-        let r = compare_images(ap, bp, dir.path(), "A", "B", 320, 1)?
+        let r = compare_images(ap, bp, dir.path(), ComparisonOptions { label_a: "A", label_b: "B", num_crops: 1 })?
         assert !r.resolution_ok && r.crops[0].x == 480
         assert std.f64.abs(r.pct_diff_gt_2 - (50.0 + 100.0 / 38.4)) < 0.0000001
         assert std.f64.abs(r.pct_diff_gt_8 - 100.0 / 38.4) < 0.0000001
-        assert (try compare_images(ap, bp, dir.path(), "", "", 0, 0)).is_err()
-        assert (try compare_images(ap, bp, dir.path(), "", "", 1, -1)).is_err()
+        assert (try compare_images(ap, bp, dir.path(), ComparisonOptions { label_a: "", label_b: "", crop_size: 0, num_crops: 0 })).is_err()
+        assert (try compare_images(ap, bp, dir.path(), ComparisonOptions { label_a: "", label_b: "", crop_size: 1, num_crops: -1 })).is_err()
         visual_save(bp, visual_fixture(1, 1, 0xff000000))?
-        assert (try compare_images(ap, bp, dir.path(), "", "", 320, 1)).is_err()
+        assert (try compare_images(ap, bp, dir.path(), ComparisonOptions { label_a: "", label_b: "", num_crops: 1 })).is_err()
     }
 }
 
@@ -123,7 +123,7 @@ test "visual P6 comments and lossless RGB PNG roundtrip" {
             let rgb = if i == 0 { 0xff20230au32 } else { 0xff4d1ac9 }
             assert std.bytes.load_u32_le(frame.pixels, i * 4) == rgb
         }
-        let r = compare_images(path, png, dir.path(), "PPM", "PNG", 32, 1)?
+        let r = compare_images(path, png, dir.path(), ComparisonOptions { label_a: "PPM", label_b: "PNG", crop_size: 32, num_crops: 1 })?
         assert r.max_delta == 0 && r.crops[0].size == 8
         for invalid in ["P3\n1 1\n255\nabc", "P6\n1 1\n256\nabc", "P6\n1 1\n255\nab", "P6\n0 0\n255\n"] {
             std.sys.write_text(path, invalid)?
@@ -163,7 +163,7 @@ test "visual dimensions with long comments and RGB comparison ignores alpha" {
         assert w == 1 && h == 1
         let png = dir.join("transparent.png")?
         visual_save(png, visual_fixture(1, 1, 0x00434241))?
-        let r = compare_images(png, path, dir.path(), "A", "B", 1, 1)?
+        let r = compare_images(png, path, dir.path(), ComparisonOptions { label_a: "A", label_b: "B", crop_size: 1, num_crops: 1 })?
         assert r.max_delta == 0 && r.psnr_db.is_none()
         assert r.crops[0].x == 0 && r.crops[0].y == 0
     }

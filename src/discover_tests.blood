@@ -21,7 +21,7 @@ test "coverage scans complete real NVR source when available" {
             assert catalog.entries.len() >= 61
             assert catalog.fingerprints.len() == 535
             assert catalog.replay_only.len() == 2
-            for sha in catalog.replay_only.items_view() { assert catalog.r#match(sha, "", "").is_none() }
+            for sha in catalog.replay_only.items_view() { assert match_shader(catalog, sha, "", "").is_none() }
             for i in 0..catalog.entries.len() {
                 let sha = catalog.entries.keys_view()[i]
                 assert literal.contains(sha)
@@ -30,9 +30,9 @@ test "coverage scans complete real NVR source when available" {
                 assert std.sys.Fs.read_text(file)?.contains(sha)
                 assert std.json.decode<Map<str, str>>(std.json.encode(entry))?.len() == 4
             }
-            let .Some(pixel) = catalog.r#match("a".repeat(64), "045a9ae723a390cb", "") else { fail value_err("FNV not found") }
+            let .Some(pixel) = match_shader(catalog, "a".repeat(64), "045a9ae723a390cb", "") else { fail value_err("FNV not found") }
             assert pixel.file == "bridge/shading/src/shaders.inc"
-            let .Some(probe) = catalog.r#match("f".repeat(64), "", "probe_reader") else { fail value_err("Probe reader not found") }
+            let .Some(probe) = match_shader(catalog, "f".repeat(64), "", "probe_reader") else { fail value_err("Probe reader not found") }
             assert probe.pass_hint == "R26"
             assert catalog.structural.contains("distortion_fs") && catalog.structural.contains("distortion_vs")
             assert catalog.entries.get("dd5056e91c4218f5226096846b5a318fcfefa0c5483ea2ba048f08626177a93c")?.pass_hint == "C1"
@@ -97,7 +97,7 @@ test "coverage matches output names and excludes replay and overlong hashes" {
         let catalog = NvrCoverageCatalog.scan("/nvr")?
         assert catalog.entries.len() == 2
         assert catalog.entries.get(normal)?.pass_hint == "R10"
-        assert catalog.r#match(replay, "", "").is_none()
+        assert match_shader(catalog, replay, "", "").is_none()
         assert catalog.outputs.get(to_lower_ascii(output))?.pass_hint == MOTION
         let profiles = Map.new<str, Vec<CoverageProfile>>()
         profiles.push_entry("park", .Shaders([ShaderUse { sha256: .Some("oops") }]))

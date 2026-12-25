@@ -57,7 +57,7 @@ test "report cards charts activation hotspots escaping and embedded crops" {
         std.sys.write_text(dir.join("discover.json")?, discover)?
         let image_path = dir.join("a.png")?
         visual_save(image_path, visual_fixture(96, 64, 0xff000000))?
-        let _ = compare_images(image_path, image_path, dir.join("visual")?, "Stock", "NVR 3.1", 32, 1)?
+        let _ = compare_images(image_path, image_path, dir.join("visual")?, ComparisonOptions { crop_size: 32, num_crops: 1 })?
         let out = dir.join("out/report.html")?
         let path = generate_html_report(dir.path(), .Some(out.clone()))?
         assert path == out

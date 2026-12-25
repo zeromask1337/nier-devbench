@@ -51,7 +51,7 @@ test "runner integrity detects additions deletions and symlinks recursively" {
 
 priv fn changed_on_failure(path: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
     let guard = IntegrityGuard { paths: [path.clone()] }
-    guard.with_snapshot { =>
+    with_integrity_snapshot(mut guard) { =>
         try {
             fixture_file("$path/added", "")?
             fail value_err("original failure")

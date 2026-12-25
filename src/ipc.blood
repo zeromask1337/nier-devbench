@@ -150,7 +150,7 @@ priv fn CompanionClient.simple(c: CompanionClient, cmd: str) -> std.json.Value
     c.request(cmd, ipc_command(cmd), ipc_deadline(c.timeout_s)?)?
 }
 
-pub fn CompanionClient.ping(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+priv fn companion_ping(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     c.simple("ping")?
 }
 

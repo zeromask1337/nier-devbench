@@ -76,7 +76,7 @@ pub fn IntegrityGuard.verify(g: IntegrityGuard) -> Map<str, IntegrityEntry>
 }
 
 // An integrity failure takes precedence over an error in the protected operation.
-pub fn IntegrityGuard.with_snapshot<T>(mut g: IntegrityGuard, body: || -> Result<T, DevError> from { body }) -> T
+priv fn with_integrity_snapshot<T>(mut g: IntegrityGuard, body: || -> Result<T, DevError> from { body }) -> T
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let _ = g.snapshot()?
     let result = body()
@@ -466,7 +466,7 @@ pub struct PresentFrame {
     pub height: u64
 }
 
-priv fn frame_number(headers: Vec<str>, fields: Vec<str>, key: str, fallback: str) -> u64 fails { DevError } {
+priv fn runner_frame_number(headers: Vec<str>, fields: Vec<str>, key: str, fallback: str) -> u64 fails { DevError } {
     for name in [key.clone(), fallback.clone()] {
         if name.is_empty() { continue }
         for i in 0..std.num.min(headers.len(), fields.len()) {
@@ -507,9 +507,9 @@ pub fn latest_frame(prof_dir: str) -> Option<PresentFrame> needs { std.sys.Fs, H
     let rows = (tail.to_str() catch { std.Malformed { .. } => fail value_err("Invalid frame data") }).split("\n")
     if rows.len() < 2 { return .None }
     let fields = rows[rows.len() - 2].trim().split(",")
-    .Some(PresentFrame { mono_ns: frame_number(headers, fields, "mono_ns", "")?,
-        width: frame_number(headers, fields, "swap_w", "width")?,
-        height: frame_number(headers, fields, "swap_h", "height")? })
+    .Some(PresentFrame { mono_ns: runner_frame_number(headers, fields, "mono_ns", "")?,
+        width: runner_frame_number(headers, fields, "swap_w", "width")?,
+        height: runner_frame_number(headers, fields, "swap_h", "height")? })
 }
 
 // Keep the grab, focus query and XTest event on the same connection. The

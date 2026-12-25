@@ -112,7 +112,7 @@ pub fn is_hex64(s: str) -> bool {
     true
 }
 
-pub fn fmt_f64(v: f64, decimals: u64) -> str {
+priv fn fmt_f64(v: f64, decimals: u64) -> str {
     if !is_finite_f64(v) {
         return "0"
     }
@@ -140,4 +140,12 @@ pub fn fmt_f64(v: f64, decimals: u64) -> str {
     }
     out.push_str(frac_s)
     out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+test "common formatting and ASCII helpers" {
+    assert is_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !is_hex64("short")
+    assert fmt_f64(12.345, 2) == "12.35"
+    assert fmt_f64(-0.5, 2) == "-0.50"
+    assert to_lower_ascii("AbC_12") == "abc_12"
 }

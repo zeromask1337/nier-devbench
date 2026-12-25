@@ -1,0 +1,208 @@
+namespace devbench
+
+test "cli parses commands and rejects invalid options" {
+    for line in [
+        "session start --build stock --vvl --capture --profile", "session stop", "session status",
+        "camera motion run_forward --seconds 12", "camera lock", "camera get", "camera unlock", "state",
+        "sweep --build live-v31 --locations all --motion still,orbit360 --seconds 10",
+        "abba --a stock --b live-v31 --locations all --pairs 2", "discover --locations all",
+        "vvl --locations desert_center", "build-nvr --dxvk", "test-nvr --src .",
+        "report runs", "diff a.png b.png --out output",
+    ] {
+        let _ = parse_command(line.split(" "))?
+    }
+    let .Warp { location, pos } = parse_command(["warp", "desert_center", "--pos", "-1,2,-3"])? else { fail value_err("Expected warp") }
+    assert location == "desert_center" && pos == .Some(Vec3 { x: -1.0, y: 2.0, z: -3.0 })
+    let .Camera(.Set { eye, target, up, lock, .. }) = parse_command("camera set --eye -1,2,3 --target=-3,2,1 --no-lock".split(" "))?
+        else { fail value_err("Expected camera set") }
+    assert eye.x == -1.0 && target.x == -3.0 && up.y == 1.0 && !lock
+    let .Camera(.Set { lock: enabled, .. }) = parse_command("camera set --eye 1,2,3 --target 3,2,1".split(" "))?
+        else { fail value_err("Expected camera set") }
+    assert enabled
+    for line in ["sweep --build stock --locations all --motion unknown", "camera motion unknown",
+                 "sweep --locations all", "warp city --pos 1,2", "camera motion still --duration 0",
+                 "abba --a stock --b live-v31 --locations all --pairs 0", "analyze discover --src .",
+                 "analyze discover --src . --prof-dir . city=a", "analyze discover --src . missing",
+                 "session unknown", "state --profile", "warp city --pos 1,nan,3"] {
+        let parsed: Option<DevCommand> = try parse_command(line.split(" "))
+        assert parsed.is_none()
+    }
+}
+
+test "cli top level and nested help" {
+    for line in ["--help", "-h", "camera -h", "camera motion --help", "analyze profile -h", "abba --help"] {
+        let .Err(cli.Usage { message, code, .. }) = try cli.parse<DevCommand>(line.split(" ")) else { fail value_err("Expected help") }
+        assert code == 0 && message.contains("devbench")
+        if line.starts_with("-") {
+            for name in ["warp", "state", "camera", "session", "sweep", "abba", "discover", "vvl", "build-nvr",
+                         "test-nvr", "report", "diff", "analyze"] { assert message.contains(name) }
+        }
+    }
+}
+
+test "cli measurement excludes warmup and post-window presents" {
+    let rows = Vec.new<FrameRow>()
+    for pair in [(1i64, 1000.0f64), (20000001, 20.0), (50000001, 30.0), (150000001, 100.0)] {
+        rows.push(FrameRow { frame: pair.0, mono_ns: pair.0, dt_ms: pair.1, swap_w: 2560, swap_h: 1440 })
+    }
+    let stats = measurement(rows, 0, 60000000)?
+    assert stats.fps == 40.0 && stats.p99_ms == 30.0 && stats.frames == 2
+    assert stats.first_frame == 1 && stats.last_frame == 50000001 && stats.seconds == 0.05
+    assert (try measurement(rows, 0, 100)).is_err()
+    rows[2].result = 1000001003
+    assert measurement(rows, 0, 60000000)?.fps == 40.0
+    rows[2].result = -1
+    assert (try measurement(rows, 0, 60000000)).is_err()
+    rows[2].result = 0
+    rows[1].swap_h = 1080
+    assert (try measurement(rows, 0, 60000000)).is_err()
+}
+
+test "cli abba order cleanup counters and interruption" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let catalog = Map.new<str, LocationSpec>()
+        catalog.insert("desert_center", get_location("desert_center")?)
+        let cmd = parse_command(["abba", "--a", "stock", "--b", "live-v31", "--locations", "all",
+                                 "--pairs", "1", "--out", root.clone()])?
+        let paths = RunnerPaths { state_root: root.clone() }
+        let plan = benchmark_plan(cmd, catalog, paths)?
+        assert plan.locations == ["desert_center"] && plan.seconds == 10.0 && plan.motions == ["still"]
+        std.sys.write_text(tmp.join("game.log")?, "frame=600 seedOnceSkipped=10\nframe=1200 seedOnceSkipped=80\n")?
+        let stops = 0u64
+        let stats = Measurement { fps: 40.0, seconds: 30.0, frames: 1200, p99_ms: 30.0,
+            start_mono_ns: 0, end_mono_ns: 30000000000, first_frame: 5, last_frame: 1205 }
+        let path = run_benchmark(plan, catalog, paths,
+            { mut _manager, build, opts =>
+                assert opts.profile && !opts.capture && !opts.vvl
+                .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: root.clone() })
+            },
+            { session, mut summary =>
+                summary.results.push(BenchmarkRow { stats, location: "desert_center", motion: "still",
+                    tag: "mock", build: session.build.clone(), session: session.id.clone() })
+                .Ok(())
+            },
+            { mut _manager => stops += 1; .Ok(()) })?
+        assert stops == 4 && path == tmp.join("summary.json")?
+        let summary = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        let rows = summary.get("results")?
+        assert rows.len() == 4 && summary.get("integrity")?.len() == 4
+        let builds = ["stock", "live-v31", "live-v31", "stock"]
+        for i in 0..4u64 {
+            assert rows.at(i)?.get("build")?.as_str() == .Some(builds[i].clone())
+            assert rows.at(i)?.get("fps")?.as_f64() == .Some(40.0)
+        }
+        assert rows.at(1)?.get("activation_rates")?.get("seedOnce")?.as_f64() == .Some(1.0)
+        assert rows.at(0)?.get_view("activation_rates").is_none()
+        let .Err(e) = try run_benchmark(plan, catalog, paths,
+            { mut _manager, _build, _opts => .Ok(SessionInfo { id: "mock" }) },
+            { _session, mut _summary => .Err(runtime_err("interrupted")) },
+            { mut _manager => stops += 1; .Ok(()) }) else { fail runtime_err("Expected interruption") }
+        assert e.message == "interrupted" && stops == 5
+    }
+}
+
+test "cli diff and report dispatch" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
+              LiveCompanionReader, LiveSessionRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let png = tmp.join("shot.png")?
+        visual_save(png, visual_fixture(96, 64, 0xff000000))?
+        let out = tmp.join("visual")?
+        let cmd = parse_command(["diff", png.clone(), png.clone(), "--out", out.clone(), "--label-a", "Before",
+            "--label-b", "After", "--crop-size", "32", "--num-crops", "1"])?
+        let result = std.json.Value.parse(dispatch(cmd)?)?
+        assert result.get("label_a")?.as_str() == .Some("Before")
+        assert result.get("label_b")?.as_str() == .Some("After")
+        assert result.get("crops")?.len() == 1 && result.get("crops")?.at(0)?.get("size")?.as_u64() == .Some(32)
+        assert result == std.json.Value.parse(std.sys.Fs.read_text("$out/comparison.json")?)?
+        let html = tmp.join("offline.html")?
+        assert dispatch(parse_command(["report", tmp.path(), "--out", html.clone()])?)? == html
+        let page = std.sys.Fs.read_text(html)?
+        assert page.contains("data:image/png;base64,") && page.contains("PSNR ∞")
+    }
+}
+
+test "cli analyze dispatch across saved bursts logs and frames" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
+              LiveCompanionReader, LiveSessionRuntime } {
+        provide { std.sys.MemFs } {
+            park_fixture()?
+            std.sys.write_text("/captures/park.done", "ok")?
+            std.sys.write_text("/captures/not-a-profile.ppm.done", "ok")?
+            std.sys.Fs.make_dir_all("/nvr/src")?
+            std.sys.Fs.make_dir_all("/nvr/bridge/shading/src")?
+            let burst = dispatch(parse_command(["analyze", "profile", "/captures", "--tag", "park"])?)?
+            assert burst == dispatch(parse_command(["analyze", "profile", "/captures/park.done"])?)?
+            assert std.json.Value.parse(burst)?.get("frames")?.as_u64() == .Some(2)
+            let scan = dispatch(parse_command(["analyze", "discover", "--src", "/nvr", "--prof-dir", "/captures"])?)?
+            let explicit = dispatch(parse_command(["analyze", "discover", "--src", "/nvr", "park=/captures/park.done"])?)?
+            assert scan == explicit
+            let coverage = std.json.Value.parse(scan)?
+            assert coverage.get("locations")?.get("park")?.get("uncovered_hotspots")?.len() > 0
+            std.sys.write_text("/game.log", "frame=600 seedOnceSkipped=10\n")?
+            let counters = dispatch(parse_command(["analyze", "counters", "--stderr", "/game.log"])?)?
+            assert std.json.Value.parse(counters)?.get("totals")?.get("seedOnceSkipped")?.as_u64() == .Some(10)
+            let tail = dispatch(parse_command(["analyze", "tail", "/captures", "10", "20"])?)?
+            let frames = std.json.Value.parse(tail)?
+            assert frames.get("count")?.as_u64() == .Some(2)
+            assert frames.get("first_frame")?.as_u64() == .Some(11) && frames.get("last_frame")?.as_u64() == .Some(12)
+        }
+    }
+}
+
+test "cli rejected capture cleans up both temporary files" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let ctl = ProfilerControl.new(tmp.path())?
+        let output = tmp.join("bad.png")?
+        scope {
+            let worker = fork { mock_profiler(ctl.prof_dir)? }
+            let profile = try ctl.trigger_profile("test", 24, 3.0)
+            let result = try capture_png(ctl, output)
+            std.tasks.Task.join(move worker)?
+            let _ = profile?
+            let .Err(e) = result else { fail value_err("Expected invalid dimensions") }
+            assert e.message.contains("2560x1440")
+        }
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1 && entries[0].name == "test.done"
+    }
+}
+
+priv fn mock_full_capture(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+    let request = std.path.join(dir, "capture")
+    let deadline = ipc_deadline(3.0)?
+    while !(std.sys.Fs.exists(request) ?? false) { ipc_pause(deadline, "capture", 5000000)? }
+    let path = (std.sys.Fs.read_text(request) ?? fail io_err("Missing capture path")).trim()
+    profiler_unlink(request)?
+    let data = std.bytes.Bytes.with_capacity(2560 * 1440 * 3 + 32)
+    data.push_str("P6\n2560 1440\n255\n")
+    data.push_bytes(Vec.filled<u8>(2560 * 1440 * 3, 42))
+    std.sys.Fs.write(path, data.into_vec()) catch { e => fail io_to_dev(e) }
+    std.sys.write_text("$path.done", "ok") catch { e => fail io_to_dev(e) }
+}
+
+test "cli capture publishes a lossless 1440p PNG and removes PPM and marker" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let ctl = ProfilerControl.new(tmp.path())?
+        let path = tmp.join("frame.png")?
+        scope {
+            let worker = fork { mock_full_capture(ctl.prof_dir)? }
+            let result = try capture_png(ctl, path)
+            std.tasks.Task.join(move worker)?
+            result?
+        }
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1 && entries[0].name == "frame.png"
+        let frame = visual_load(path)?
+        assert frame.w == 2560 && frame.h == 1440
+        assert std.bytes.load_u32_le(frame.pixels, 0) == 0xff2a2a2a
+    }
+}

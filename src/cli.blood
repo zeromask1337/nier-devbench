@@ -1,0 +1,691 @@
+namespace devbench
+
+impl cli.Value for Vec3 {
+    fn kind() -> cli.Kind { .One }
+    fn choices() -> Vec<str> { [] }
+    fn read(move texts: Vec<str>) -> Vec3 fails { cli.ValueError } {
+        let text = texts.pop() ?? ""
+        let parts = text.split(",")
+        let bad = cli.ValueError { text, expected: "three finite numbers X,Y,Z" }
+        if parts.len() != 3 { fail bad }
+        let coords = [0.0f64, 0.0, 0.0]
+        for i in 0..3u64 {
+            let n = std.num.parse_f64(parts[i].trim()) ?? fail bad
+            if !is_finite_f64(n) { fail bad }
+            coords[i] = n
+        }
+        Vec3 { x: coords[0], y: coords[1], z: coords[2] }
+    }
+}
+
+@derive(cli.Command)
+priv enum CameraCommand {
+    Get
+    Unlock
+    /// Lock the current camera pose
+    Lock
+    Set {
+        @cli.Command(value_name: "X,Y,Z") eye: Vec3
+        @cli.Command(value_name: "X,Y,Z") target: Vec3
+        @cli.Command(value_name: "X,Y,Z", default: "0,1,0") up: Vec3
+        fov: Option<f64>
+        @cli.Command(negatable: true) lock: bool = true
+    }
+    Motion {
+        @cli.Command(positional: true, help: "still, orbit360, pan_lr or run_forward") mode: str
+        @cli.Command(alias: "seconds", default: "8") duration: f64
+        @cli.Command(default: "4") radius: f64
+        @cli.Command(default: "1") speed: f64
+        @cli.Command(default: "1") amplitude: f64
+    }
+}
+
+@derive(Copy, cli.Value)
+priv enum SessionAction { Start, Stop, Status }
+
+@derive(cli.Command)
+priv enum AnalysisCommand {
+    /// Analyze a saved profiler burst
+    Profile { @cli.Command(positional: true) path: str, tag: Option<str> }
+    /// Rank uncovered shaders in saved bursts
+    Discover {
+        src: str
+        @cli.Command(conflicts: "profiles") prof_dir: Option<str>
+        @cli.Command(positional: true, value_name: "LOCATION=PATH") profiles: Vec<str>
+    }
+    /// Collect NVR counters from logs
+    Counters { dxvk: Option<str>, stderr: Option<str> }
+    /// Summarize presentations in a monotonic time range
+    Tail {
+        @cli.Command(positional: true) prof_dir: str
+        @cli.Command(positional: true, allow_non_letter_hyphens: true) start_mono_ns: i64
+        @cli.Command(positional: true, allow_non_letter_hyphens: true) end_mono_ns: i64
+    }
+}
+
+@derive(cli.Command)
+priv struct BenchmarkArgs {
+    @cli.Command(value_name: "all|ID,ID,...") locations: str
+    @cli.Command(value_name: "DIR") out: Option<str>
+}
+
+@derive(cli.Command)
+priv struct TimingArgs {
+    @cli.Command(default: "still", help: "Comma-separated motions from still, orbit360, pan_lr, run_forward") motion: str
+    @cli.Command(default: "10") seconds: f64
+}
+
+@derive(cli.Command)
+@cli.Command(name: "devbench", about: "NieR DevBench · renderer benchmark tools")
+priv enum DevCommand {
+    /// Jump to a catalog location and wait for gameplay
+    Warp {
+        @cli.Command(positional: true) location: str
+        @cli.Command(value_name: "X,Y,Z") pos: Option<Vec3>
+    }
+    /// Inspect current companion state
+    State
+    /// Inspect or control the gameplay camera
+    Camera(CameraCommand)
+    /// Manage the isolated game session
+    Session {
+        @cli.Command(positional: true) action: SessionAction
+        @cli.Command(default: "live-v31") build: str
+        profile: bool
+        capture: bool
+        vvl: bool
+    }
+    /// Benchmark a build across locations
+    Sweep { build: str, run: BenchmarkArgs, timing: TimingArgs, profile: bool, capture: bool }
+    /// Interleave A/B/B/A measurement sessions
+    Abba {
+        a: str
+        b: str
+        @cli.Command(default: "2") pairs: u64
+        run: BenchmarkArgs
+        timing: TimingArgs
+    }
+    /// Rank shaders missing NVR coverage
+    Discover { @cli.Command(default: "stock") build: str, run: BenchmarkArgs }
+    /// Run with Vulkan validation enabled
+    Vvl { @cli.Command(default: "live-v31") build: str, run: BenchmarkArgs }
+    /// Build and stage a renderer
+    BuildNvr { src: Option<str>, name: Option<str>, dxvk: bool }
+    /// Run the renderer test suite
+    TestNvr { src: Option<str> }
+    /// Generate an offline HTML report
+    Report { @cli.Command(positional: true) run_dir: str, out: Option<str> }
+    /// Compare screenshots and render 2× crops
+    Diff {
+        @cli.Command(positional: true) png_a: str
+        @cli.Command(positional: true) png_b: str
+        @cli.Command(default: "runs/diff") out: str
+        @cli.Command(default: "Stock") label_a: str
+        @cli.Command(default: "NVR 3.1") label_b: str
+        @cli.Command(default: "320") crop_size: i64
+        @cli.Command(default: "4") num_crops: i64
+    }
+    /// Analyze saved profiles, coverage, counters or frame logs
+    Analyze(AnalysisCommand)
+}
+
+priv fn check_motion(mode: str) fails { DevError } {
+    if std.slice.find_index(MOTIONS, { m => m == mode }).is_none() {
+        fail value_err("Unknown motion '$mode'. Choose still, orbit360, pan_lr or run_forward")
+    }
+}
+
+priv fn check_duration(seconds: f64) fails { DevError } {
+    if !is_finite_f64(seconds) || seconds <= 0.0 || seconds * 1.0e9 >= std.i64.MAX.to_f64() {
+        fail value_err("Expected a positive finite duration")
+    }
+}
+
+priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError } {
+    let tokens = Vec.new<str>()
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if (arg == "--pos" || arg == "--eye" || arg == "--target" || arg == "--up") &&
+            i + 1 < args.len() && args[i + 1].contains(",") {
+            tokens.push("$arg=${args[i + 1]}")
+            i += 2
+        } else {
+            tokens.push(arg.clone())
+            i += 1
+        }
+    }
+    let cmd = cli.parse<DevCommand>(tokens)?
+    match cmd {
+        .Camera(.Motion { mode, duration, radius, speed, amplitude }) => {
+            check_motion(mode)?
+            check_duration(duration)?
+            for n in [radius, speed, amplitude] {
+                if !is_finite_f64(n) { fail value_err("Expected a finite number") }
+            }
+        },
+        .Camera(.Set { fov: .Some(fov), .. }) if !is_finite_f64(fov) => fail value_err("Expected a finite FOV"),
+        .Abba { pairs: 0, .. } => fail value_err("Expected at least one pair"),
+        .Sweep { timing, .. } | .Abba { timing, .. } => {
+            check_duration(timing.seconds)?
+            for mode in timing.motion.split(",") { check_motion(mode)? }
+        },
+        .Analyze(.Discover { profiles, prof_dir, .. }) => {
+            if profiles.is_empty() && prof_dir.is_none() { fail value_err("Expected LOCATION=PATH or --prof-dir DIR") }
+            for item in profiles {
+                let split = item.find("=") ?? 0
+                if split == 0 || split + 1 == item.len() { fail value_err("Expected LOCATION=PATH") }
+            }
+        },
+        .Diff { crop_size, num_crops, .. } if crop_size < 1 || num_crops < 0 =>
+            fail value_err("Expected a positive crop size and nonnegative crop count"),
+        _ => (),
+    }
+    cmd
+}
+
+priv fn add_burst(mut profiles: Map<str, Vec<CoverageProfile>>, location: str, move burst: CoverageProfile) {
+    if profiles.index_of_str_opt(location) is .Some(i) {
+        let groups = profiles.values_view_mut()
+        groups[i].push(move burst)
+    } else {
+        profiles.insert(location.clone(), [move burst])
+    }
+}
+
+priv fn analyze_saved(cmd: AnalysisCommand) -> str needs { std.sys.Fs } fails { DevError } {
+    match cmd {
+        .Profile { path, tag } => analyze_profile_json(load_profile(path, tag)?)?,
+        .Counters { dxvk, stderr } => collect_counters_json(dxvk, stderr, Map.new())?,
+        .Tail { prof_dir, start_mono_ns, end_mono_ns } => {
+            let rows = tail_frames(prof_dir, start_mono_ns, end_mono_ns)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("count", rows.len())
+            if !rows.is_empty() {
+                let last = rows[rows.len() - 1]
+                w.field_i64("first_frame", rows[0].frame)
+                w.field_i64("last_frame", last.frame)
+                w.field_i64("first_mono_ns", rows[0].mono_ns)
+                w.field_i64("last_mono_ns", last.mono_ns)
+            }
+            w.end_object()
+            w.finish()
+        },
+        .Discover { src, profiles, prof_dir } => {
+            let groups = Map.new<str, Vec<CoverageProfile>>()
+            if prof_dir is .Some(dir) {
+                let entries = std.sys.Fs.list(dir) catch { e => fail io_to_dev(e) }
+                let names = Vec.new<str>()
+                for entry in entries {
+                    if entry.name.ends_with(".done") && !entry.name.ends_with(".ppm.done") {
+                        names.push(entry.name.clone())
+                    }
+                }
+                names.sort()
+                for name in names {
+                    let tag = name.strip_suffix(".done") ?? name.clone()
+                    add_burst(mut groups, tag, .Path { path: std.path.join(dir, name) })
+                }
+            }
+            for item in profiles {
+                let i = item.find("=") ?? fail value_err("Expected LOCATION=PATH")
+                add_burst(mut groups, item[0..i].clone(), .Path { path: item[i + 1..item.len()].clone() })
+            }
+            analyze_coverage_json(groups, NvrCoverageCatalog.scan(src)?)?
+        },
+    }
+}
+
+priv layer LiveCompanionReader: CompanionReader needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    fn available() -> bool { true }
+    fn state(port: u64) -> CompanionState fails { DevError } {
+        let s = CompanionClient.new(.Some(port.to_i64()))?.state()?
+        let fps = (s.get("fps") ?? .Null).as_f64() ?? 60.0
+        CompanionState {
+            in_gameplay: ipc_truth(s.get("in_gameplay") ?? .Null),
+            is_loading: ipc_truth(s.get("is_loading") ?? .Null),
+            is_fading: ipc_truth(s.get("is_fading") ?? .Null),
+            in_title: ipc_truth(s.get("in_title") ?? .Null),
+            title_state: (s.get("title_state") ?? .Null).as_i64() ?? -1,
+            frame: (s.get("frame") ?? .Null).as_u64(),
+            fps: std.num.clamp(fps, 0.0, 120.0).to_u64(),
+        }
+    }
+}
+
+priv fn pose_vector(pose: std.json.Value, key: str) -> Vec3 fails { DevError } {
+    for name in [key.clone(), "camera_$key"] {
+        if pose.get_view(name) is .Some(v) && !v.is_null() {
+            if location_vector(pose, name)? is .Some(vec) { return vec }
+        }
+    }
+    if key == "up" { return Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    fail value_err("Missing camera $key")
+}
+
+priv fn camera_command(client: CompanionClient, cmd: CameraCommand) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    match cmd {
+        .Get => client.camera_get()?,
+        .Unlock => client.camera_unlock()?,
+        .Set { eye, target, up, fov, lock } => client.camera_set(eye, target, up, fov, lock)?,
+        .Motion { mode, duration, radius, speed, amplitude } => client.camera_motion(mode, duration, radius, speed, amplitude)?,
+        .Lock => {
+            let pose = client.camera_get()?
+            let fov = (pose.get("fov") ?? pose.get("camera_fov") ?? .Null).as_f64()
+            client.camera_set(pose_vector(pose, "eye")?, pose_vector(pose, "target")?, pose_vector(pose, "up")?, fov)?
+        },
+    }
+}
+
+priv fn warp_location(client: CompanionClient, spec: LocationSpec, pos: Option<Vec3> = .None)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let phase = spec.phase_group.is_some() && spec.subphase.is_some()
+    if !phase && spec.transporter_id == .None { fail value_err("${spec.id} has no catalog phase or transporter") }
+    let cur = client.state()?
+    let same = (cur.get("phase_group") ?? .Null).as_i64() == spec.phase_group &&
+        (cur.get("subphase") ?? .Null).as_str() == spec.subphase
+    let dest = if pos.is_some() { pos } else { spec.player_pos }
+    if spec.transporter_id != .None {
+        if !same && spec.phase_group is .Some(group) && spec.subphase is .Some(sub) {
+            let _ = client.warp(group, sub)?
+        }
+        return client.warp_to(.None, .None, dest, spec.transporter_id)?
+    }
+    if same && ipc_truth(cur.get("in_gameplay") ?? .Null) { return cur }
+    client.warp_to(spec.phase_group, spec.subphase, dest)?
+}
+
+priv fn capture_png(layer_ctl: ProfilerControl, path: str)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let (ppm, done) = layer_ctl.request_capture_ppm()?
+    defer profiler_unlink(done)?
+    defer profiler_unlink(ppm)?
+    let (width, height) = ppm_dimensions(ppm)?
+    if width != FRAME_WIDTH || height != FRAME_HEIGHT { fail value_err("Expected a 2560x1440 capture, got ${width}x$height") }
+    let _ = ppm_to_png(ppm, path)?
+}
+
+@derive(Copy, std.Json)
+priv struct Measurement {
+    fps: f64
+    seconds: f64
+    frames: u64
+    p99_ms: f64
+    start_mono_ns: i64
+    end_mono_ns: i64
+    first_frame: u64
+    last_frame: u64
+}
+
+priv fn measurement(rows: Vec<FrameRow>, start: i64, end: i64) -> Measurement fails { DevError } {
+    let dt = Vec.new<f64>()
+    let first = 0u64
+    let count = 0u64
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.mono_ns < start { continue }
+        if row.mono_ns > end { break }
+        if (row.result != 0 && row.result != 1000001003) || row.swap_w != 2560 || row.swap_h != 1440 || row.frame < 0 {
+            fail runtime_err("Failed present or non-1440p swapchain")
+        }
+        // The first interval spans the warmup boundary.
+        if count == 0 { first = i } else {
+            if row.dt_ms <= 0.0 || !is_finite_f64(row.dt_ms) { fail runtime_err("Invalid present timestamps") }
+            dt.push(row.dt_ms)
+        }
+        count += 1
+    }
+    if count < 2 { fail runtime_err("Insufficient frames") }
+    let last = rows[first + count - 1]
+    let duration = (last.mono_ns - rows[first].mono_ns).to_f64() / 1.0e9
+    if duration <= 0.0 { fail runtime_err("Invalid present timestamps") }
+    dt.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    Measurement {
+        fps: dt.len().to_f64() / duration, seconds: duration, frames: dt.len(),
+        p99_ms: dt[dt.len() - dt.len() / 100 - 1], start_mono_ns: start, end_mono_ns: end,
+        first_frame: rows[first].frame.to_u64(), last_frame: last.frame.to_u64(),
+    }
+}
+
+priv fn measure(client: CompanionClient, ctl: ProfilerControl, mode: str, seconds: f64) -> Measurement
+    needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { DevError } {
+    let _ = client.camera_motion(mode, seconds)?
+    let start = std.sys.Clock.now().to_i64()
+    std.sys.Clock.sleep(std.time.nanos((seconds * 1.0e9).to_u64()))
+    let end = std.sys.Clock.now().to_i64()
+    // Presents flush in batches. Require a record beyond the end of the sample.
+    loop {
+        let now = std.sys.Clock.now().to_i64()
+        let rows = tail_frames(ctl.prof_dir, start, now)?
+        if !rows.is_empty() && rows[rows.len() - 1].mono_ns > end { return measurement(rows, start, end)? }
+        if now - end >= 3000000000 { fail timeout_err("No complete presentation log for the measurement window") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv struct BenchmarkPlan {
+    command: str
+    builds: Vec<str>
+    repeats: u64 = 1
+    locations: Vec<str>
+    motions: Vec<str> = ["still"]
+    seconds: f64 = 10.0
+    profile: bool = false
+    capture: bool = false
+    out: str
+}
+
+@derive(std.Json)
+priv struct BenchmarkRow {
+    @std.Json(flatten) stats: Measurement
+    location: str
+    motion: str
+    tag: str
+    build: str
+    session: str
+    @std.Json(omit_empty) profile: Option<ProfileAnalysis> = .None
+    @std.Json(omit_empty) capture: Option<str> = .None
+    @std.Json(omit_empty) counters: Option<Map<str, u64>> = .None
+    @std.Json(omit_empty) sampled_frames: Option<Map<str, Vec<u64>>> = .None
+    @std.Json(omit_empty) activation_rates: Option<Map<str, f64>> = .None
+    @std.Json(omit_empty) fallback_rates: Option<Map<str, f64>> = .None
+}
+
+@derive(std.Json)
+priv struct GateEvidence {
+    @std.Json(omit_empty) tag: Option<str> = .None
+    @std.Json(omit_empty) profile: Option<str> = .None
+    attempts: Vec<GateAttempt>
+}
+
+@derive(std.Json)
+priv struct IntegrityCheck { session: str, protected_paths: str = "verified" }
+
+@derive(std.Json)
+priv struct RunSummary {
+    command: str
+    results: Vec<BenchmarkRow> = []
+    gpu_guard: Vec<GateEvidence> = []
+    integrity: Vec<IntegrityCheck> = []
+    @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
+    @std.Json(omit_empty) vvl_errors: Option<u64> = .None
+    @std.Json(omit_empty) discover: Option<CoverageAnalysis> = .None
+}
+
+priv struct WindowContext {
+    client: CompanionClient
+    ctl: ProfilerControl
+    prefix: str
+    build: str
+    session: str
+}
+
+priv fn prepare_camera(client: CompanionClient, spec: LocationSpec, settle_frames: i64)
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let eye = spec.camera_eye ?? fail value_err("Missing camera eye")
+    let target = spec.camera_target ?? fail value_err("Missing camera target")
+    let up = spec.camera_up ?? fail value_err("Missing camera up")
+    let _ = client.camera_set(eye, target, up, spec.camera_fov)?
+    let _ = client.wait_ready(30.0, settle_frames)?
+}
+
+priv fn prepare_sample(client: CompanionClient, spec: LocationSpec)
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let pos = spec.player_pos ?? fail value_err("Missing player position")
+    let state = client.state()?
+    let cur = location_vector(state, "player_pos") ?? .None
+    if cur.is_none() || vec3_dist(cur ?? pos, pos) > 0.75 {
+        let _ = client.teleport(pos.x, pos.y, pos.z, spec.player_rot_y)?
+    }
+    prepare_camera(client, spec, 12)?
+}
+
+priv fn run_window(ctx: WindowContext, gate: GpuGate, plan: BenchmarkPlan, spec: LocationSpec, mode: str,
+                   mut summary: RunSummary)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    let tag = "${ctx.prefix}_${spec.id}_$mode"
+    let window = gate.run_window() { =>
+        prepare_sample(ctx.client, spec)?
+        measure(ctx.client, ctx.ctl, mode, plan.seconds)?
+    }?
+    if !window.ok { fail runtime_err("GPU gate rejected $tag: ${window.evidence(tag)}") }
+    let stats = window.result ?? fail runtime_err("Missing measurement for $tag")
+    summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: move window.attempts })
+    let row = BenchmarkRow { stats, location: spec.id.clone(), motion: mode.clone(), tag: tag.clone(),
+        build: ctx.build.clone(), session: ctx.session.clone() }
+    // Profiling and readback each get a fresh pose outside the FPS sample.
+    if plan.profile {
+        let burst = gate.run_window() { =>
+            prepare_sample(ctx.client, spec)?
+            let _ = ctx.client.camera_motion(mode, plan.seconds)?
+            ctx.ctl.trigger_profile(tag)?
+        }?
+        if !burst.ok { fail runtime_err("GPU gate rejected profile $tag: ${burst.evidence(tag, true)}") }
+        let path = burst.result ?? fail runtime_err("Missing profile path for $tag")
+        summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
+        let profile = analyze_profile(load_profile(path, .None)?)?
+        if !profile.valid { fail runtime_err("Incomplete GPU profile $tag in ${ctx.ctl.prof_dir}") }
+        row.profile = .Some(move profile)
+    }
+    if plan.capture {
+        prepare_sample(ctx.client, spec)?
+        let _ = ctx.client.camera_motion("still")?
+        let name = "$tag.png"
+        capture_png(ctx.ctl, std.path.join(plan.out, name))?
+        row.capture = .Some(move name)
+    }
+    summary.results.push(move row)
+}
+
+priv fn session_device(session: SessionInfo) -> GpuDevice needs { std.sys.Fs } fails { DevError } {
+    let device = GpuDevice {}
+    for pid in [session.pid, session.gamescope_pid] {
+        if pid is .Some(n) && n > 0 { device.ignore_pids.push(n.to_i64()) }
+    }
+    for role in ["gs", "game"] {
+        for pid in scope_members(scope_name(session.id, role)?)? { device.ignore_pids.push(pid.to_i64()) }
+    }
+    device
+}
+
+priv fn live_windows(session: SessionInfo, plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, mut summary: RunSummary)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process, HostBridge, NvmlWorker, std.tasks.Tasks }
+    fails { DevError } {
+    let index = summary.integrity.len()
+    let ctx = WindowContext {
+        client: CompanionClient.new(.Some(session.ipc_port.to_i64()))?,
+        ctl: ProfilerControl.new(session.prof_dir)?,
+        prefix: if index < 10 { "0$index" } else { "$index" },
+        build: session.build.clone(), session: session.id.clone(),
+    }
+    if plan.command == "vvl" {
+        for id in plan.locations {
+            let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
+            let _ = ctx.client.camera_unlock()?
+            let _ = warp_location(ctx.client, spec)?
+            prepare_camera(ctx.client, spec, 6)?
+            let stats = measure(ctx.client, ctx.ctl, "still", 4.0)?
+            summary.results.push(BenchmarkRow { stats, location: id.clone(), motion: "still",
+                tag: "${ctx.prefix}_${id}_vvl", build: ctx.build.clone(), session: ctx.session.clone() })
+        }
+    } else {
+        let device = session_device(session)?
+        provide { LiveGpuProbe(move device) } {
+            let gate = GpuGate.new()?
+            for id in plan.locations {
+                let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
+                let _ = ctx.client.camera_unlock()?
+                let _ = warp_location(ctx.client, spec)?
+                for mode in plan.motions { run_window(ctx, gate, plan, spec, mode, mut summary)? }
+            }
+        }
+    }
+}
+
+priv fn existing_log(path: str) -> Option<str> needs { std.sys.Fs } fails { DevError } {
+    if std.sys.Fs.exists(path) catch { e => fail io_to_dev(e) } { .Some(path.clone()) } else { .None }
+}
+
+priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
+    needs { std.sys.Fs } fails { DevError } {
+    let proton = existing_log(std.path.join(session.log_dir, "steam-524220.log"))?
+    let game = existing_log(std.path.join(session.log_dir, "game.log"))?
+    if session.build != "stock" {
+        let dxvk = existing_log(std.path.join(session.log_dir, "NieRAutomata_d3d11.log"))?
+        let ranges = Map.new<str, (u64, u64)>()
+        for i in first..summary.results.len() {
+            let row = summary.results[i]
+            ranges.insert(row.tag.clone(), (row.stats.first_frame, row.stats.last_frame))
+        }
+        let stderr = if proton.is_some() { proton.clone() } else { game.clone() }
+        let report = collect_counters(dxvk, stderr, ranges)?
+        for i in first..summary.results.len() {
+            let c = report.locations.lookup(summary.results[i].tag) ?? fail runtime_err("Missing window counters")
+            summary.results[i].counters = .Some(move c.counters)
+            summary.results[i].sampled_frames = .Some(move c.sampled_frames)
+            summary.results[i].activation_rates = .Some(move c.activation_rates)
+            summary.results[i].fallback_rates = .Some(move c.fallback_rates)
+        }
+        summary.session_counters.insert(session.id.clone(), move report.totals)
+    }
+    if summary.command == "vvl" {
+        let errors = 0u64
+        for log in [proton, game] {
+            if log is .Some(path) {
+                let bytes = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+                for line in std.text.from_utf8_lossy(bytes).lines() {
+                    if line.contains("Validation Error") || line.contains("VUID-") { errors += 1 }
+                }
+            }
+        }
+        summary.vvl_errors = .Some(errors)
+    }
+}
+
+// A started session must be stopped even when sampling fails. Keep the
+// session operations injectable so offline runs can verify cleanup and logs.
+@inline
+priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths,
+    start: (mut SessionManager, str, StartOptions) -> Result<SessionInfo, DevError>,
+    collect: (SessionInfo, mut RunSummary) -> Result<(), DevError>,
+    stop: (mut SessionManager) -> Result<(), DevError>)
+    -> str needs { std.sys.Fs } fails { DevError } {
+    for id in plan.locations {
+        let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
+        if !spec.verified { fail value_err("Cannot benchmark unverified location $id") }
+    }
+    std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
+    let summary = RunSummary { command: plan.command.clone() }
+    let manager = SessionManager { paths: paths.clone() }
+    let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl" }
+    for _ in 0..plan.repeats {
+        for build in plan.builds {
+            let first = summary.results.len()
+            let session = start(mut manager, build, opts)?
+            let collected = collect(session, mut summary)
+            stop(mut manager)?
+            collected?
+            summary.integrity.push(IntegrityCheck { session: session.id.clone() })
+            session_logs(session, first, mut summary)?
+        }
+    }
+    if plan.command == "discover" {
+        let profiles = Map.new<str, Vec<CoverageProfile>>()
+        for row in summary.results {
+            if row.profile is .Some(profile) {
+                add_burst(mut profiles, row.location, .Shaders { rows: profile.shaders.clone() })
+            }
+        }
+        summary.discover = .Some(analyze_coverage(profiles, NvrCoverageCatalog.scan(DEFAULT_SOURCE)?)?)
+    }
+    let path = std.path.join(plan.out, "summary.json")
+    let json = std.json.format_pretty(std.json.encode(summary)) catch { e => fail json_to_dev(e) }
+    std.sys.write_text(path, "$json\n") catch { e => fail io_to_dev(e) }
+    path
+}
+
+priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: RunnerPaths)
+    -> BenchmarkPlan needs { std.sys.Clock } fails { DevError } {
+    let (name, args, builds): (str, BenchmarkArgs, Vec<str>) = match cmd {
+        .Sweep { run, build, .. } => ("sweep", run.clone(), [build.clone()]),
+        .Abba { run, a, b, .. } => ("abba", run.clone(), [a.clone(), b.clone(), b.clone(), a.clone()]),
+        .Discover { run, build } => ("discover", run.clone(), [build.clone()]),
+        .Vvl { run, build } => ("vvl", run.clone(), [build.clone()]),
+        _ => fail value_err("Expected a benchmark command"),
+    }
+    let ids = if args.locations == "all" { catalog.keys() } else { args.locations.split(",") }
+    let plan = BenchmarkPlan {
+        command: name.clone(), builds, locations: ids,
+        out: args.out ?? "${paths.state_root}/runs/$name-${std.time.wall_ns()}",
+        profile: name == "discover",
+    }
+    if cmd is .Sweep { profile, capture, .. } {
+        plan.profile = profile
+        plan.capture = capture
+    }
+    if cmd is .Abba { pairs, .. } { plan.repeats = pairs }
+    match cmd {
+        .Sweep { timing, .. } | .Abba { timing, .. } => {
+            plan.motions = timing.motion.split(",")
+            plan.seconds = timing.seconds
+        },
+        _ => (),
+    }
+    plan
+}
+
+priv fn cli_paths() -> RunnerPaths needs { std.sys.Fs } {
+    let paths = RunnerPaths {}
+    if (try std.path.parent(catalog_path())) is .Ok(config) {
+        paths.project = std.path.parent(config) ?? paths.project.clone()
+    }
+    paths
+}
+
+priv fn dispatch(cmd: DevCommand) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
+            SessionRuntime, NvmlWorker, std.tasks.Tasks } fails { DevError } {
+    match cmd {
+        .State => CompanionClient.new()?.state()?.encode(),
+        .Camera(action) => camera_command(CompanionClient.new()?, action)?.encode(),
+        .Warp { location, pos } => warp_location(CompanionClient.new()?, get_location(location)?, pos)?.encode(),
+        .Session { action, build, profile, capture, vvl } => {
+            let manager = SessionManager { paths: cli_paths() }
+            match action {
+                .Start => std.json.encode(manager.start(build, StartOptions { profile, capture, vvl })?),
+                .Stop => std.json.encode(manager.stop()?),
+                .Status => std.json.encode(manager.status()?),
+            }
+        },
+        .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } => {
+            let catalog = load_locations()?
+            let paths = cli_paths()
+            let plan = benchmark_plan(cmd, catalog, paths)?
+            run_benchmark(plan, catalog, paths,
+                { mut manager, build, opts => try manager.start(build, opts) },
+                { session, mut summary => try live_windows(session, plan, catalog, mut summary) },
+                { mut manager => try stop_benchmark(mut manager) })?
+        },
+        .BuildNvr { src, name, dxvk } => {
+            let tag = name.clone() ?? ""
+            if tag.is_empty() {
+                let now = std.time.local(std.sys.Clock.wall()) catch { e => fail io_to_dev(e) }
+                tag = std.time.format_civil(now, "nvr-%Y%m%d-%H%M%S")
+            }
+            build_nvr(src.clone() ?? DEFAULT_SOURCE, tag, dxvk, cli_paths())?
+        },
+        .TestNvr { src } => test_nvr(src.clone() ?? DEFAULT_SOURCE, cli_paths())?,
+        .Report { run_dir, out } => generate_html_report(run_dir, out)?,
+        .Diff { png_a, png_b, out, label_a, label_b, crop_size, num_crops } =>
+            comparison_to_json(compare_images(png_a, png_b, out, ComparisonOptions {
+                label_a: label_a.clone(), label_b: label_b.clone(), crop_size, num_crops,
+            })?),
+        .Analyze(action) => analyze_saved(action)?,
+    }
+}
+
+priv fn stop_benchmark(mut manager: SessionManager) needs { std.sys.Fs, HostBridge, SessionRuntime } fails { DevError } {
+    let _ = manager.stop()?
+}

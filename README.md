@@ -4,6 +4,8 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 
 ## Architecture
 
+- **Native Blood CLI & Core Engine (`package.blood`, `src/*.blood`, `c/host_bridge.c`, `bin/devbench`):**
+  The entire DevBench CLI, IPC client, location registry, GPU guard, isolated session runner, NVR build/test ops, GPU burst analyzer, shader coverage auditor, NVR counter parser, 2560×1440 visual diff/heatmap renderer, and self-contained HTML scorecard generator are implemented in **Blood** (`blood 0.0.23`), compiling to a single 3.8 MiB native binary (`bin/devbench`) linking only `libc.so.6` (with dynamic `dlopen` bridges for `libnvidia-ml.so.1`, `libX11.so.6`, and `libXtst.so.6`). The original Python implementation (`devbench/`) is preserved for side-by-side parity testing and reproducible benchmarking (`python3 -m devbench`).
 - **Pillar 1 — Companion IPC DLL (`companion/src/dllmain.cpp`, `companion/src/offsets.hpp`, `docs/re-offsets.md`):**
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 21 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
 - **Pillar 2 — Persistent Isolated Runner & GPU Guard (`devbench/runner.py`, `devbench/gpu_guard.py`, `devbench/locations.py`, `devbench/nvr_ops.py`):**
@@ -21,10 +23,13 @@ All 10 iconic zones are live-verified on real hardware (GTX 980 Ti, 2560×1440 H
 ## Quick Start
 
 ```bash
-# Build native companion DLL + Vulkan profiler layer
+# Build native companion DLL + Vulkan profiler layer + Blood CLI binary (bin/devbench)
 ./build.sh
 
-# Run offline unit tests
+# Run Blood typecheck, lints, and native unit tests (88 tests)
+blood check && blood lint && blood test --release
+
+# Run Python reference & hardware integration tests
 python3 -m unittest discover -s tests -v
 
 # Interactive single-session control

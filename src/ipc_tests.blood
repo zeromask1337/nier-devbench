@@ -150,7 +150,7 @@ priv fn serve_companion(listener: std.os.Fd) -> Vec<std.json.Value>
 }
 
 priv fn exercise_companion(client: CompanionClient) needs { std.os.Libc, std.sys.Clock } fails { DevError } {
-    let ping = client.ping()?
+    let ping = companion_ping(client)?
     assert (ping.get("ok") ?? .Null).as_bool() == .Some(true)
     let ready = client.wait_ready(2.0, 1)?
     assert (ready.get("in_gameplay") ?? .Null).as_bool() == .Some(true)
