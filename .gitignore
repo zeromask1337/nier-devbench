@@ -1,0 +1,17 @@
+# Local build, run, capture, and sandbox artifacts
+build/
+dist/
+runs/
+cache/
+.venv/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.dll
+*.exe
+*.png
+*.csv
+*.log
+*.xz
+*.zip
