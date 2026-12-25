@@ -1,0 +1,143 @@
+namespace devbench
+
+pub struct DevError {
+    pub kind: str
+    pub message: str
+}
+
+impl std.Eq for DevError {
+    fn eq(a: DevError, b: DevError) -> bool {
+        a.kind == b.kind && a.message == b.message
+    }
+}
+
+impl std.Show for DevError {
+    fn show(e: DevError, mut s: str) {
+        if !e.kind.is_empty() {
+            s.push(e.kind)
+            s.push(": ")
+        }
+        s.push(e.message)
+    }
+}
+
+pub fn err(kind: str, message: str) -> DevError {
+    DevError { kind: kind.clone(), message: message.clone() }
+}
+
+pub fn value_err(message: str) -> DevError {
+    DevError { kind: "ValueError", message: message.clone() }
+}
+
+pub fn runtime_err(message: str) -> DevError {
+    DevError { kind: "RuntimeError", message: message.clone() }
+}
+
+pub fn timeout_err(message: str) -> DevError {
+    DevError { kind: "TimeoutError", message: message.clone() }
+}
+
+pub fn io_err(message: str) -> DevError {
+    DevError { kind: "IoError", message: message.clone() }
+}
+
+pub fn io_to_dev(e: std.sys.IoError) -> DevError {
+    DevError { kind: "IoError", message: std.text.show(e) }
+}
+
+pub fn json_to_dev(e: std.json.Bad) -> DevError {
+    DevError { kind: "ValueError", message: std.text.show(e) }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn vec3_dist(a: Vec3, b: Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+pub fn is_finite_f64(v: f64) -> bool {
+    !std.f64.is_nan(v) && !std.f64.is_infinite(v)
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_ascii_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn is_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64u64 {
+        if !is_ascii_hex(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn fmt_f64(v: f64, decimals: u64) -> str {
+    if !is_finite_f64(v) {
+        return "0"
+    }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scale = std.f64.pow(10.0, decimals.to_f64())
+    let scaled = std.f64.round(av * scale).to_u64()
+    if decimals == 0 {
+        let sign = if neg && scaled > 0 { "-" } else { "" }
+        return "$sign${scaled}"
+    }
+    let div = scale.to_u64()
+    let whole = scaled / div
+    let frac = scaled % div
+    let frac_s = std.text.show(frac)
+    let out = std.bytes.Bytes.with_capacity(32)
+    if neg && scaled > 0 {
+        out.push_byte('-')
+    }
+    out.push_u64(whole)
+    out.push_byte('.')
+    let pad = if decimals > frac_s.len() { decimals - frac_s.len() } else { 0 }
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(frac_s)
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}

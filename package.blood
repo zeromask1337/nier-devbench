@@ -1,0 +1,16 @@
+Package {
+    name: "devbench"
+    entry: "devbench.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "devbench_*",
+        ]
+        linux: Link {
+            c_sources: ["c/host_bridge.c"]
+            libs: ["dl"]
+        }
+    }
+}

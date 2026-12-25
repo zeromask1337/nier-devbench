@@ -1,0 +1,16 @@
+namespace devbench
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(std.bytes.of_str("devbench skeleton\n")) catch { std.sys.IoError { .. } => {} }
+        0u8
+    }
+}
+
+test "skeleton_common" {
+    assert is_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !is_hex64("short")
+    assert fmt_f64(12.345, 2) == "12.35"
+    assert fmt_f64(-0.5, 2) == "-0.50"
+    assert to_lower_ascii("AbC_12") == "abc_12"
+}

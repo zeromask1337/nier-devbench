@@ -1,0 +1,151 @@
+namespace devbench
+
+@repr(C) @derive(Copy)
+pub struct HostStat {
+    pub exists: i32
+    pub is_file: i32
+    pub is_dir: i32
+    pub is_symlink: i32
+    pub size: u64
+    pub mtime_ns: i64
+    pub dev: u64
+    pub ino: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct HostNvmlSample {
+    pub mono_ns: i64
+    pub gpu_pct: u32
+    pub mem_busy_pct: u32
+    pub vram_mib: u64
+    pub core_mhz: u32
+    pub mem_mhz: u32
+    pub temp_c: u32
+    pub power_mw: u32
+    pub pstate: u32
+    pub throttle_mask: u64
+    pub probe_ns: i64
+}
+
+@repr(C) @derive(Copy)
+pub struct HostX11Focus {
+    pub valid: i32
+    pub wid: u64
+    pub pid: u64
+    pub width: u32
+    pub height: u32
+    pub is_nier_class: i32
+}
+
+extern service HostBridge {
+    fn getuid() -> i32 = "devbench_getuid"
+    fn flock_open(path: std.ffi.CStr, shared: i32, nonblocking: i32) -> i32 = "devbench_flock_open"
+    fn close_fd(fd: i32) -> i32 = "devbench_close_fd"
+    fn link(oldpath: std.ffi.CStr, newpath: std.ffi.CStr) -> i32 = "devbench_link"
+    fn symlink(target: std.ffi.CStr, linkpath: std.ffi.CStr) -> i32 = "devbench_symlink"
+    fn lstat(path: std.ffi.CStr, mut out: HostStat) -> i32 = "devbench_lstat"
+    fn realpath(path: std.ffi.CStr, @ptr mut buf: [u8], cap: std.ffi.CSize, mut out_len: std.ffi.CSize) -> i32 = "devbench_realpath"
+    fn samefile(a: std.ffi.CStr, b: std.ffi.CStr) -> i32 = "devbench_samefile"
+    fn pipe(@ptr mut fds: [i32]) -> i32 = "devbench_pipe"
+    fn poll_read(fd: i32, timeout_ms: i32, @ptr mut buf: [u8], cap: std.ffi.CSize) -> i64 = "devbench_poll_read"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "devbench_chmod"
+    fn utime_ns(path: std.ffi.CStr, mtime_ns: i64) -> i32 = "devbench_utime_ns"
+    fn monotonic_ns() -> i64 = "devbench_monotonic_ns"
+    fn realtime_ns() -> i64 = "devbench_realtime_ns"
+    fn sleep_ms(ms: u64) = "devbench_sleep_ms"
+    fn nvml_open(index: u32) -> u64 = "devbench_nvml_open"
+    fn nvml_read(handle: u64, mut out: HostNvmlSample) -> i32 = "devbench_nvml_read"
+    fn nvml_close(handle: u64) = "devbench_nvml_close"
+    fn x11_probe_display(display_name: std.ffi.CStr) -> i32 = "devbench_x11_probe_display"
+    fn x11_open(display_name: std.ffi.CStr) -> u64 = "devbench_x11_open"
+    fn x11_close(handle: u64) = "devbench_x11_close"
+    fn x11_query_focus(handle: u64, mut out: HostX11Focus) -> i32 = "devbench_x11_query_focus"
+    fn x11_grab(handle: u64) -> i32 = "devbench_x11_grab"
+    fn x11_ungrab_sync(handle: u64) -> i32 = "devbench_x11_ungrab_sync"
+    fn x11_key_event(handle: u64, key_name: std.ffi.CStr, down: i32) -> i32 = "devbench_x11_key_event"
+}
+
+pub fn host_stat(path: str) -> HostStat needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        let out = HostStat { exists: 0, is_file: 0, is_dir: 0, is_symlink: 0, size: 0, mtime_ns: 0, dev: 0, ino: 0 }
+        let rc = HostBridge.lstat(cs, mut out)
+        if rc != 0 {
+            fail io_err("lstat failed for $path")
+        }
+        out
+    }
+}
+
+pub fn host_realpath(path: str) -> str needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        let buf = Vec.filled<u8>(4096, 0u8)
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = HostBridge.realpath(cs, mut buf, std.ffi.CSize.from_u64(4096), mut out_len)
+        if rc != 0 {
+            fail io_err("realpath failed for $path")
+        }
+        let n = out_len.to_u64()
+        let res = std.bytes.Bytes.with_capacity(n)
+        res.push_bytes(buf.view_of()[0..n])
+        res.to_str() catch { std.Malformed { .. } => fail value_err("Non-UTF8 path") }
+    }
+}
+
+pub fn host_samefile(a: str, b: str) -> bool needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let ca = std.ffi.CStr.from_str(a) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        let cb = std.ffi.CStr.from_str(b) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        HostBridge.samefile(ca, cb) != 0
+    }
+}
+
+pub fn host_link(oldpath: str, newpath: str) needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let ca = std.ffi.CStr.from_str(oldpath) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        let cb = std.ffi.CStr.from_str(newpath) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        if HostBridge.link(ca, cb) != 0 {
+            fail io_err("link failed: $oldpath -> $newpath")
+        }
+    }
+}
+
+pub fn host_symlink(target: str, linkpath: str) needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let ca = std.ffi.CStr.from_str(target) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        let cb = std.ffi.CStr.from_str(linkpath) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        if HostBridge.symlink(ca, cb) != 0 {
+            fail io_err("symlink failed: $target -> $linkpath")
+        }
+    }
+}
+
+pub fn host_flock_open(path: str, shared: bool, nonblocking: bool) -> i32 needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        let fd = HostBridge.flock_open(cs, if shared { 1 } else { 0 }, if nonblocking { 1 } else { 0 })
+        if fd < 0 {
+            fail io_err("Failed to acquire lock $path")
+        }
+        fd
+    }
+}
+
+pub fn host_chmod(path: str, mode: u32) needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        if HostBridge.chmod(cs, mode) != 0 {
+            fail io_err("chmod failed for $path")
+        }
+    }
+}
+
+pub fn host_utime_ns(path: str, mtime_ns: i64) needs { HostBridge } fails { DevError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail value_err("NUL in path") }
+        if HostBridge.utime_ns(cs, mtime_ns) != 0 {
+            fail io_err("utime failed for $path")
+        }
+    }
+}
