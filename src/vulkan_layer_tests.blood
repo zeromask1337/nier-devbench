@@ -1,111 +1,6 @@
-"""Offline burst fixtures plus an opt-in real Vulkan/SyncVal stress test."""
-import json
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-import unittest
+namespace devbench
 
-from devbench.profiler import (AO, BLOOM, BUCKETS, EFFECTS, MOTION, SKIN,
-                               analyze_profile, classify_pass, load_profile, read_frames)
-
-
-class ProfileTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.meta = dict(first_frame=11, frames=2, period_ns=1000, missing=0, pid=123, queries=10)
-        self.audit = dict(draws_8x=13, sample_shading_draws=1, offenders=["a"*64])
-        for kind, obj in (("meta", self.meta), ("audit", self.audit)):
-            (self.root/f"park.{kind}.json").write_text(json.dumps(obj))
-        (self.root/"frames-123.csv").write_text(
-            "frame,mono_ns,dt_ms,present_ms,swap_w,swap_h\n"
-            "10,0,0,1.0,2560,1440\n11,10,5.25,1.0,2560,1440\n12,20,5.75,1.0,2560,1440\n13,")
-        (self.root/"park.events.csv").write_text(
-            "event,frame,op,parent,start_tick,end_tick,bits,available,gpu_us,w,h,format,samples,draws,x,y,z,barriers\n"
-            "1,11,render,0,250,24,8,1,30,2560,1440,122,8,3,0,0,0,0\n"
-            "3,11,draw,1,251,15,8,1,20,0,0,0,0,1,0,0,0,0\n"
-            "5,11,barrier,0,26,28,8,1,2,0,0,0,0,0,0,0,0,1\n"
-            "7,11,dispatch,0,30,36,8,1,6,0,0,0,0,0,40,40,1,0\n"
-            "9,12,render,0,100,140,8,1,40,2560,1440,122,8,20,0,0,0,0\n")
-        motion = "7713bf84f7d4e1ad" + "0"*48
-        (self.root/"park.shaders.csv").write_text(
-            "event,frame,pipeline,vs_sha,fs_sha,cs_sha,fs_fnv,draws,dispatches\n"
-            f"1,11,1,,{motion},,0000000000000001,1,0\n"
-            f"1,11,2,,{'a'*64},,,2,0\n3,11,1,,{motion},,,1,0\n"
-            f"7,11,3,,,{'b'*64},,0,1\n9,12,4,,{'c'*64},,,20,0\n")
-
-    def test_read(self):
-        data = load_profile(self.root/"park.done")
-        self.assertEqual(data["meta"], self.meta)
-        self.assertEqual(data["audit"], self.audit)
-        self.assertEqual(data["shaders"][0]["fs_fnv"], "0000000000000001")
-        self.assertEqual([x["dt_ms"] for x in data["frames"]], [5.25, 5.75])
-        self.assertEqual(len(read_frames(self.root/"frames-123.csv")), 3)
-
-    def test_passes_gaps_wrap_draws_and_percentiles(self):
-        result = analyze_profile(self.root, "park")
-        self.assertTrue(result["valid"])
-        self.assertFalse(result["sample_shading_ok"])
-        self.assertEqual(result["barriers_per_frame"], .5)
-        self.assertEqual(result["gpu_ms"], .041)
-        self.assertAlmostEqual(result["non_r32_gpu_ms"], .026)
-        self.assertEqual(set(result["passes"]), set(BUCKETS))
-        self.assertEqual(result["passes"][MOTION]["mean_us"], 10)
-        self.assertEqual(result["passes"][EFFECTS]["mean_us"], 5)
-        self.assertEqual(result["passes"]["Gaps"]["mean_us"], 2)
-        self.assertEqual(result["passes"]["C2"]["median_us"], 3)
-        self.assertEqual(result["passes"]["R26"]["p95_us"], 38)
-        self.assertEqual(result["passes"]["R26"]["p99_us"], 39.6)
-        self.assertEqual(sum(r["gpu_us"] for r in result["shaders"]), 76)
-        json.dumps(result, allow_nan=False)
-
-    def test_nested_draw_not_required(self):
-        data = load_profile(self.root, "park")
-        data["events"].pop(1)
-        data["meta"]["queries"] -= 2
-        result = analyze_profile(data)
-        self.assertEqual(result["passes"][MOTION]["mean_us"], 5)
-        self.assertEqual(result["passes"][EFFECTS]["mean_us"], 10)
-        self.assertEqual(result["shaders"][0]["attribution"], "estimated")
-
-    def test_bad_or_incomplete_timing_is_not_a_pass(self):
-        for key in ("missing", "skipped", "result", "queries", "requested_frames"):
-            data = load_profile(self.root, "park")
-            data["meta"][key] = 1
-            self.assertFalse(analyze_profile(data)["valid"], key)
-        data = load_profile(self.root, "park")
-        data["events"][0]["available"] = 0
-        self.assertFalse(analyze_profile(data)["valid"])
-
-    def test_pass_shapes_and_signatures(self):
-        def render(fmt, **kwargs):
-            return dict(op="render", format=fmt, w=2560, h=1440, draws=1, **kwargs)
-        for event, previous, expected in (
-            (render(0, depth_format=129), None, "R07"),
-            (render(100, resolve=2), "R07", "R08/DR"),
-            (dict(op="render", format=0, w=2048, h=2048, depth_format=126, draws=500), None, "R09"),
-            (render(37, samples=1), "R09", "R10"), (render(37, samples=8), "R10", "R11"),
-            (dict(op="resolve", x=16), None, "X1"), (render(9), "C2", AO),
-            (render(122, colors=2), AO, SKIN), (render(122), "R26", "R27"),
-            (render(122), "R27", "R29"), (render(122), "R29", EFFECTS),
-            (dict(op="render", format=122, w=160, h=90, draws=1), EFFECTS, BLOOM),
-            (render(122), BLOOM, "R50"), (render(44, samples=1), "R50", "R53"),
-            (dict(op="dispatch", x=80, y=48, z=1), None, "C1"),
-            (dict(op="dispatch", x=80, y=80, z=1), None, "C2"),
-            (dict(op="dispatch", x=40, y=40, z=1), None, "C2"),
-            (dict(op="fill"), None, "Other"),
-        ):
-            self.assertEqual(classify_pass(event, previous=previous), expected, event)
-        self.assertEqual(classify_pass(render(122), [dict(fs_match="probe_reader", draws=1)]), "R26")
-        self.assertEqual(classify_pass(dict(op="dispatch_indirect"),
-            [dict(cs_sha="dd5056e91c4218f5"+"f"*48, dispatches=1)]), "C1")
-
-
-# Small native workload with no game, Steam, or NVR dependency. Opt in on a
-# Vulkan 1.4 X11 system with validation installed and a built profiler.
-WORKLOAD = r"""
+priv const VULKAN_WORKLOAD_CPP: str = r#"
 #define VK_USE_PLATFORM_XLIB_KHR
 #include <vulkan/vulkan.h>
 #include <cassert>
@@ -266,48 +161,80 @@ int main(){
     vkDestroySurfaceKHR(i,surface,nullptr);vkDestroyInstance(i,nullptr);
     XDestroyWindow(display,window);XCloseDisplay(display);
 }
-"""
+"#
 
-
-@unittest.skipUnless(os.getenv("DEVBENCH_TEST_VULKAN") == "1", "opt-in Vulkan hardware test")
-class NativeTest(unittest.TestCase):
-    def test_persistent_session(self):
-        import hashlib
-        base = Path("/home/flippy/.cache/na-render.r0A5gU24")
-        layers = Path(__file__).resolve().parents[1]/"layers"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            subprocess.run(["g++", "-std=c++20", "-x", "c++", "-", "-o", "workload",
-                            f"-I{base}/dev/usr/include", "-lvulkan", "-lX11"],
-                           input=WORKLOAD, cwd=root, text=True, check=True)
-            for name, stage, source in (
-                ("compute", "comp", "layout(local_size_x=1) in; void main(){}"),
-                ("vs", "vert", "void main(){gl_Position=vec4((gl_VertexIndex==1?3:-1),(gl_VertexIndex==2?3:-1),0,1);}"),
-                ("fs", "frag", "layout(location=0) out vec4 c; void main(){c=vec4(gl_SampleID>=0?1:0,0,0,1);}"),
-            ):
-                subprocess.run(["glslangValidator", "--stdin", "-S", stage, "-V", "-o", name+".spv"],
-                               input="#version 450\n"+source+"\n", cwd=root, text=True, check=True)
-            env = dict(os.environ, VK_ADD_LAYER_PATH=f"{layers}:{base}/validate/vvl",
-                       VK_INSTANCE_LAYERS="VK_LAYER_LOCAL_nier_devbench:VK_LAYER_KHRONOS_validation",
-                       VK_LAYER_VALIDATE_SYNC="1", DEVBENCH_PROF_ANY_PROCESS="1",
-                       DEVBENCH_PROF_DIR=tmp, DEVBENCH_CAPTURE_ENABLE="1", XDG_CACHE_HOME=tmp,
-                       __GL_SHADER_DISK_CACHE="0")
-            run = subprocess.run(["./workload"], env=env, cwd=root, capture_output=True, timeout=60, text=True)
-            logs = run.stdout + run.stderr
-            self.assertEqual(run.returncode, 0, logs)
-            self.assertNotRegex(logs, r"VUID-|SYNC-HAZARD|Validation Error|ERROR", logs)
-            self.assertTrue((root/"image.ppm.done").exists())
-            self.assertEqual((root/"image.ppm").read_bytes(), b"P6\n64 64\n255\n"+b"\xff\0\0"*4096)
-            digest = hashlib.sha256((root/"compute.spv").read_bytes()).hexdigest()
-            for i in range(21):
-                done = root/f"zone{i}.done"
-                self.assertTrue(done.exists())
-                result = analyze_profile(done)
-                self.assertTrue(result["valid"], result["meta"])
-                self.assertEqual(result["meta"]["queries"], 16 + (i % 2)*4)
-                self.assertEqual(result["barriers_per_frame"], 2)
-                self.assertEqual([s["cs_sha"] for s in result["shaders"] if s["cs_sha"]], [digest, digest])
-                fs = hashlib.sha256((root/"fs.spv").read_bytes()).hexdigest()
-                self.assertEqual(result["audit"]["offenders"], [fs])
-                self.assertEqual(result["audit"]["draws_8x"], 2)
-                self.assertEqual(result["audit"]["sample_shading_draws"], 2)
+test "vulkan layer persistent 21-burst session capture and SyncVal (opt-in DEVBENCH_TEST_VULKAN=1)" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("DEVBENCH_TEST_VULKAN") ?? "") != "1" { return }
+        let root_paths = cli_paths()
+        let base = "/home/flippy/.cache/na-render.r0A5gU24"
+        let layers = std.path.join(root_paths.project, "layers")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tmp = dir.path()
+        std.sys.write_text(dir.join("workload.cpp")?, VULKAN_WORKLOAD_CPP)?
+        let build = std.sys.command("g++")
+        build.cwd = tmp.clone()
+        build.args = ["-std=c++20", "workload.cpp", "-o", "workload", "-I$base/dev/usr/include", "-lvulkan", "-lX11"]
+        let _ = std.sys.Process.run(build)?
+        let shaders = [
+            ("compute", "comp", "layout(local_size_x=1) in; void main(){}"),
+            ("vs", "vert", "void main(){gl_Position=vec4((gl_VertexIndex==1?3:-1),(gl_VertexIndex==2?3:-1),0,1);}"),
+            ("fs", "frag", "layout(location=0) out vec4 c; void main(){c=vec4(gl_SampleID>=0?1:0,0,0,1);}"),
+        ]
+        for sh in shaders {
+            let src_path = dir.join("${sh.0}.glsl")?
+            std.sys.write_text(src_path, "#version 450\n${sh.2}\n")?
+            let spv = std.sys.command("glslangValidator")
+            spv.cwd = tmp.clone()
+            spv.args = ["-S", sh.1.clone(), "-V", "-o", "${sh.0}.spv", src_path]
+            let _ = std.sys.Process.run(spv)?
+        }
+        let env = Map.new<str, str>()
+        for pair in std.sys.Env.vars() { env.insert(pair.0.clone(), pair.1.clone()) }
+        env.insert("VK_ADD_LAYER_PATH", "$layers:$base/validate/vvl")
+        env.insert("VK_INSTANCE_LAYERS", "VK_LAYER_LOCAL_nier_devbench:VK_LAYER_KHRONOS_validation")
+        env.insert("VK_LAYER_VALIDATE_SYNC", "1")
+        env.insert("DEVBENCH_PROF_ANY_PROCESS", "1")
+        env.insert("DEVBENCH_PROF_DIR", tmp.clone())
+        env.insert("DEVBENCH_CAPTURE_ENABLE", "1")
+        env.insert("XDG_CACHE_HOME", tmp.clone())
+        env.insert("__GL_SHADER_DISK_CACHE", "0")
+        let env_list = Vec.new<str>()
+        env.for_each { k, v => env_list.push("$k=$v") }
+        let run = std.sys.command("./workload")
+        run.cwd = tmp.clone()
+        run.env = .Some(move env_list)
+        run.timeout_ns = 60_000_000_000
+        let out = std.sys.Process.run_status(run)?
+        let logs = "${out.stdout}\n${out.stderr}"
+        assert out.status == .Code { code: 0 }
+        assert !logs.contains("VUID-") && !logs.contains("SYNC-HAZARD") && !logs.contains("Validation Error") && !logs.contains("ERROR")
+        assert std.sys.Fs.exists(dir.join("image.ppm.done")?)?
+        let ppm = std.sys.Fs.read(dir.join("image.ppm")?)?
+        let expected_ppm = std.bytes.Bytes.with_capacity(13 + 4096 * 3)
+        expected_ppm.push_str("P6\n64 64\n255\n")
+        for _ in 0..4096u64 { expected_ppm.push_bytes([255u8, 0, 0]) }
+        assert ppm == std.bytes.Bytes.into_vec(move expected_ppm)
+        let compute_sha = digest_file(dir.join("compute.spv")?)?
+        let fs_sha = digest_file(dir.join("fs.spv")?)?
+        for i in 0..21u64 {
+            let done = dir.join("zone$i.done")?
+            assert std.sys.Fs.exists(done)?
+            let result = analyze_profile(load_profile(done, .None)?)?
+            assert result.valid
+            assert result.meta.get("queries")?.as_u64() == .Some(16 + (i % 2) * 4)
+            assert result.barriers_per_frame == 2.0
+            let cs_hits = Vec.new<str>()
+            for s in result.shaders {
+                if s.cs_sha is .Some(cs) && !cs.is_empty() { cs_hits.push(cs.clone()) }
+            }
+            assert cs_hits.len() == 2 && cs_hits[0] == compute_sha && cs_hits[1] == compute_sha
+            let offenders = result.audit.get("offenders")?
+            assert offenders.is_array() && offenders.len() == 1
+            assert offenders.at(0)?.as_str() == .Some(fs_sha.clone())
+            assert result.audit.get("draws_8x")?.as_u64() == .Some(2)
+            assert result.audit.get("sample_shading_draws")?.as_u64() == .Some(2)
+        }
+    }
+}

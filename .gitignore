@@ -1,5 +1,6 @@
 # Local build, run, capture, and sandbox artifacts
 .blood/
+bin/devbench
 build/
 dist/
 runs/

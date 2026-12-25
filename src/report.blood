@@ -507,10 +507,24 @@ priv fn report_audit(doc: std.json.Value, relative: str) -> str {
     out
 }
 
+priv enum GalleryFigure {
+    Unavailable { filename: str }
+    Image { path: str, caption: str }
+}
+
+priv struct GalleryGroup {
+    title: str
+    warning: str
+    mae: str
+    delta: str
+    psnr: str
+    figures: Vec<GalleryFigure>
+}
+
 priv struct ReportGallery {
     root: str
     embedded: Set<str>
-    html: str
+    groups: Vec<GalleryGroup>
 }
 
 priv fn report_png(root: str, folder: str, filename: str) -> Option<str> needs { HostBridge } {
@@ -523,22 +537,21 @@ priv fn report_png(root: str, folder: str, filename: str) -> Option<str> needs {
     .Some(path)
 }
 
-priv fn ReportGallery.add(mut g: ReportGallery, folder: str, comp: std.json.Value) needs { std.sys.Fs, HostBridge } fails { DevError } {
+priv fn ReportGallery.add(mut g: ReportGallery, folder: str, comp: std.json.Value) needs { HostBridge } {
     if !comp.is_object() { return }
     let title = report_escape(report_get(comp, "location", report_name(folder)))
     let crops = report_field(comp, "crops")
-    let figures = ""
+    let figures = Vec.new<GalleryFigure>()
     let n = if crops.is_array() { crops.len() } else { 0u64 }
     for i in 0..=n {
         let item = if i == 0 { report_field(comp, "comparison_strip") } else { crops.at(i - 1) ?? .Null }
         let file = if item.is_object() { report_get(item, "path", "") } else { item.as_str() ?? "" }
         if file.is_empty() { continue }
         let .Some(path) = report_png(g.root, folder, file) else {
-            figures.push("<p>Unavailable image · ${report_escape(file)}</p>")
+            figures.push(.Unavailable { filename: report_escape(file) })
             continue
         }
         if !g.embedded.insert(path.clone()) { continue }
-        let data = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_to_dev(e) }
         let name = report_name(path)
         let label = name[0..name.len() - 4].clone().replace("_", " ")
         if item.get_view("x").is_some() && item.get_view("y").is_some() {
@@ -546,19 +559,14 @@ priv fn ReportGallery.add(mut g: ReportGallery, folder: str, comp: std.json.Valu
             let y = report_get(item, "y", "")
             label.push(" · 2× at ($x, $y)")
         }
-        let caption = report_escape(label)
-        figures.push("<figure><figcaption>$caption</figcaption><img loading=\"lazy\" alt=\"$title $caption\" src=\"data:image/png;base64,")
-        std.enc.push_base64(mut figures, data, data.len(), .Standard)
-        figures.push("\"></figure>")
+        figures.push(.Image { path, caption: report_escape(label) })
     }
     if figures.is_empty() && n != 0 { return }
     let warning = if report_field(comp, "resolution_ok").as_bool() == .Some(false) { " · Unexpected resolution" } else { "" }
     let mae = report_fmt(report_number(comp, "mae_rgb"), 4, "")
     let delta = report_escape(report_get(comp, "max_delta", "—"))
     let psnr = if report_number(comp, "rmse_rgb") == .Some(0.0) { "∞" } else { report_fmt(report_number(comp, "psnr_db"), 2, " dB") }
-    g.html.push("<details open><summary>$title$warning <b>MAE $mae</b><b>Max delta $delta</b><b>PSNR $psnr</b></summary>")
-    g.html.push(figures)
-    g.html.push("</details>")
+    g.groups.push(GalleryGroup { title, warning, mae, delta, psnr, figures })
 }
 
 priv struct ReportRun {
@@ -577,7 +585,7 @@ priv fn report_count(value: std.json.Value) -> Option<u64> {
     value.as_u64()
 }
 
-priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) needs { HostBridge } fails { DevError } {
     if !doc.is_object() && !doc.is_array() { return }
     let folder = std.path.parent(path) ?? "."
     let name = report_name(path)
@@ -592,12 +600,12 @@ priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) ne
         }
         run.summary = summary.finish()
     }
-    if doc.get_view("mae_rgb").is_some() { run.gallery.add(folder, doc)? }
+    if doc.get_view("mae_rgb").is_some() { run.gallery.add(folder, doc) }
     if doc.get_view("visual") is .Some(visual) {
         if visual is .List { items } {
-            for i in 0..items.len() { run.gallery.add(folder, items.get(i))? }
+            for i in 0..items.len() { run.gallery.add(folder, items.get(i)) }
         } else {
-            run.gallery.add(folder, visual)?
+            run.gallery.add(folder, visual)
         }
     }
     let coverage: view std.json.Value = doc.get_view("discover") ?? doc
@@ -736,7 +744,37 @@ img:active{width:auto;max-width:none;cursor:zoom-out}pre{white-space:pre-wrap;ov
 @media(max-width:600px){main{padding:22px 12px}section,article,footer{padding:14px}}
 "#
 
-priv fn report_page(mut run: ReportRun) -> str {
+priv fn report_write(file: std.sys.AtomicFile, text: str) needs { std.sys.Fs } fails { DevError } {
+    if text.is_empty() { return }
+    file.write_all(std.bytes.of_str(text)) catch { e => fail io_to_dev(e) }
+}
+
+priv fn report_stream_gallery(file: std.sys.AtomicFile, gallery: ReportGallery) needs { std.sys.Fs } fails { DevError } {
+    if gallery.groups.is_empty() {
+        report_write(file, REPORT_EMPTY)?
+        return
+    }
+    let b64 = ""
+    for group in gallery.groups {
+        report_write(file, "<details open><summary>${group.title}${group.warning} <b>MAE ${group.mae}</b><b>Max delta ${group.delta}</b><b>PSNR ${group.psnr}</b></summary>")?
+        for fig in group.figures {
+            match fig {
+                .Unavailable { filename } => report_write(file, "<p>Unavailable image · $filename</p>")?,
+                .Image { path, caption } => {
+                    let data = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_to_dev(e) }
+                    report_write(file, "<figure><figcaption>$caption</figcaption><img loading=\"lazy\" alt=\"${group.title} $caption\" src=\"data:image/png;base64,")?
+                    b64.clear()
+                    std.enc.push_base64(mut b64, data, data.len(), .Standard)
+                    report_write(file, b64)?
+                    report_write(file, "\"></figure>")?
+                },
+            }
+        }
+        report_write(file, "</details>")?
+    }
+}
+
+priv fn report_write_page(file: std.sys.AtomicFile, mut run: ReportRun) needs { std.sys.Fs } fails { DevError } {
     let builds = report_prepare(mut run.rows)
     let name = report_escape(report_name(run.gallery.root))
     let zones = Set.new<str>()
@@ -746,33 +784,32 @@ priv fn report_page(mut run: ReportRun) -> str {
     let titles = ["$baseline vs $candidate · FPS", "GPU pass breakdown · µs per frame", "NVR activation rates",
                   "Uncovered Zone-Specific Shader Hotspots", "Visual Diff · 2× nearest neighbor"]
     let ids = ["fps", "gpu", "activation", "shaders", "visual"]
-    let page = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
-    page.push("<title>NieR DevBench · $name</title><style>$REPORT_STYLE</style></head>\n")
-    page.push("<body><main><header><div><small>NIER / DEVBENCH</small><h1>Renderer benchmark</h1></div>\n")
-    page.push("<span>$name · ${zones.len()} locations</span></header>\n<div class=\"cards\">")
-    page.push(report_cards(run, builds))
-    page.push("</div>\n<nav>")
+    let head = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+    head.push("<title>NieR DevBench · $name</title><style>$REPORT_STYLE</style></head>\n")
+    head.push("<body><main><header><div><small>NIER / DEVBENCH</small><h1>Renderer benchmark</h1></div>\n")
+    head.push("<span>$name · ${zones.len()} locations</span></header>\n<div class=\"cards\">")
+    head.push(report_cards(run, builds))
+    head.push("</div>\n<nav>")
     for i in 0..5u64 {
         let parts = titles[i].split(" · ")
-        page.push("<a href=\"#${ids[i]}\">${parts[0]}</a>")
+        head.push("<a href=\"#${ids[i]}\">${parts[0]}</a>")
     }
-    page.push("<a href=\"#audit\">Integrity audit</a></nav>")
+    head.push("<a href=\"#audit\">Integrity audit</a></nav>")
+    report_write(file, head)?
     for i in 0..5u64 {
-        page.push("<section id=\"${ids[i]}\"><h2><em>0${i + 1}</em>${titles[i]}</h2>")
+        report_write(file, "<section id=\"${ids[i]}\"><h2><em>0${i + 1}</em>${titles[i]}</h2>")?
         match i {
-            0 => page.push(report_chart(run.rows, builds, false)),
-            1 => page.push(report_chart(run.rows, builds, true)),
-            2 => page.push(report_matrix(run.rows)),
-            3 => page.push(report_hotspots(mut run.shaders)),
-            _ => page.push(if run.gallery.html.is_empty() { REPORT_EMPTY } else { run.gallery.html }),
+            0 => report_write(file, report_chart(run.rows, builds, false))?,
+            1 => report_write(file, report_chart(run.rows, builds, true))?,
+            2 => report_write(file, report_matrix(run.rows))?,
+            3 => report_write(file, report_hotspots(mut run.shaders))?,
+            _ => report_stream_gallery(file, run.gallery)?,
         }
-        page.push("</section>")
+        report_write(file, "</section>")?
     }
-    page.push("\n<footer id=\"audit\"><h2><em>06</em>Environment &amp; integrity audit</h2>\n")
-    page.push("<p class=\"empty\">GPU clocks · P0 residency · throttle checks · protected paths</p>\n")
-    page.push(if run.audits.is_empty() { REPORT_EMPTY } else { run.audits })
-    page.push("</footer></main></body></html>")
-    page
+    report_write(file, "\n<footer id=\"audit\"><h2><em>06</em>Environment &amp; integrity audit</h2>\n<p class=\"empty\">GPU clocks · P0 residency · throttle checks · protected paths</p>\n")?
+    report_write(file, if run.audits.is_empty() { REPORT_EMPTY } else { run.audits })?
+    report_write(file, "</footer></main></body></html>")?
 }
 
 priv fn report_files(dir: str, mut paths: Vec<str>) needs { std.sys.Fs, HostBridge } fails { DevError } {
@@ -798,7 +835,7 @@ priv fn generate_html_report(run_dir: str, out_html: Option<str>) -> str needs {
     paths.sort()
     let run = ReportRun {
         rows: [], shaders: [], audits: "", errors: .None, discovery: false, summary: .Null,
-        gallery: ReportGallery { root, html: "", embedded: Set.new<str>() },
+        gallery: ReportGallery { root, groups: [], embedded: Set.new<str>() },
     }
     for path in paths {
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_to_dev(e) }
@@ -807,6 +844,12 @@ priv fn generate_html_report(run_dir: str, out_html: Option<str>) -> str needs {
     }
     let parent = std.path.parent(out) ?? ""
     if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) catch { e => fail io_to_dev(e) } }
-    std.sys.write_text(out, report_page(mut run)) catch { e => fail io_to_dev(e) }
+    let file = std.sys.AtomicFile.create(out, 0o644) catch { e => fail io_to_dev(e) }
+    let wrote = try report_write_page(file, mut run)
+    if wrote is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move file) catch { e => fail io_to_dev(e) }
     out
 }

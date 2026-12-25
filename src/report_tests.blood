@@ -36,7 +36,7 @@ test "report analysis profile and discovery output" {
 }
 
 test "report cards charts activation hotspots escaping and embedded crops" {
-    provide { std.sys.Host, HostBridge } {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let summary = r#"{

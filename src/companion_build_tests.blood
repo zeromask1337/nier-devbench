@@ -1,0 +1,113 @@
+namespace devbench
+
+priv fn companion_which(program: str, extra_dir: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !extra_dir.is_empty() && (std.sys.Fs.exists("$extra_dir/$program") ?? false) { return true }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if !dir.is_empty() && (std.sys.Fs.exists("$dir/$program") ?? false) { return true }
+    }
+    false
+}
+
+priv fn companion_readobj(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { DevError } {
+    let cmd = std.sys.command("llvm-readobj")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.args.push(std.path.join(root, "companion/build/xinput1_4.dll"))
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail io_err("llvm-readobj io failed"),
+        std.sys.Nonzero { output } => fail runtime_err("llvm-readobj failed: ${output.stderr}"),
+    }
+    out.stdout
+}
+
+test "companion x64 DLL build, NX sections, XInput ordinals, and standalone imports" {
+    provide { std.sys.Host } {
+        let root = cli_paths().project
+        let dev = std.sys.Env.var("DEV") ?? "/home/flippy/.cache/na-render.r0A5gU24/dev"
+        if !companion_which("x86_64-w64-mingw32-g++", "$dev/usr/bin") || !companion_which("llvm-readobj", "") {
+            return
+        }
+        let build = std.sys.command(std.path.join(root, "companion/build.sh"))
+        build.cwd = root.clone()
+        build.timeout_ns = 120_000_000_000
+        let out = std.sys.Process.run_status(build)?
+        let combined = "${out.stdout}\n${out.stderr}"
+        let lower = to_lower_ascii(combined)
+        assert out.status == .Code { code: 0 }
+        assert !lower.contains("warning:") && !lower.contains("error:")
+
+        // 1. x64 DLL, NX-compat, zero RWX sections
+        let headers = companion_readobj(root, ["--file-headers", "--sections"])?
+        assert headers.contains("Machine: IMAGE_FILE_MACHINE_AMD64")
+        assert headers.contains("IMAGE_FILE_DLL ")
+        assert headers.contains("IMAGE_DLL_CHARACTERISTICS_NX_COMPAT")
+        let parts = headers.split("Section {")
+        assert parts.len() > 1
+        for i in 1..parts.len() {
+            let chunk = parts[i]
+            let end = chunk.find("\n  }") ?? chunk.len()
+            let sec = chunk[0..end]
+            if sec.contains("IMAGE_SCN_MEM_EXECUTE") {
+                assert !sec.contains("IMAGE_SCN_MEM_WRITE")
+            }
+        }
+
+        // 2. Exact XInput ordinals & unique RVAs
+        let exports = companion_readobj(root, ["--coff-exports"])?
+        let blocks = exports.split("Export {")
+        assert blocks.len() > 1
+        let live = Map.new<u64, str>()
+        let rvas = Set.new<str>()
+        for i in 1..blocks.len() {
+            let block = blocks[i]
+            let ord = 0u64
+            let has_ord = false
+            let name = ""
+            let rva = ""
+            for line in block.lines() {
+                let t = line.trim()
+                if t.starts_with("Ordinal: ") {
+                    ord = std.num.parse_u64(t[9..t.len()].trim())?
+                    has_ord = true
+                } else if t.starts_with("Name:") {
+                    name = t[5..t.len()].trim()
+                } else if t.starts_with("RVA: ") {
+                    rva = t[5..t.len()].trim()
+                }
+            }
+            assert has_ord && !rva.is_empty()
+            if rva != "0x0" {
+                live.insert(ord, move name)
+                let _ = rvas.insert(move rva)
+            }
+        }
+        assert live.len() == 7 && rvas.len() == 7
+        assert live.get(2)? == "XInputGetState"
+        assert live.get(3)? == "XInputSetState"
+        assert live.get(4)? == "XInputGetCapabilities"
+        assert live.get(5)? == "XInputEnable"
+        assert live.get(7)? == "XInputGetBatteryInformation"
+        assert live.get(8)? == "XInputGetKeystroke"
+        assert live.get(10)? == "XInputGetAudioDeviceIds"
+
+        // 3. Standalone Win32 imports only (no libstdc++/libgcc/libwinpthread/xinput)
+        let imports = companion_readobj(root, ["--coff-imports"])?
+        let libs = Set.new<str>()
+        for line in imports.lines() {
+            let t = line.trim()
+            if t.starts_with("Name: ") {
+                let name = to_lower_ascii(t[6..t.len()].trim())
+                if !name.is_empty() { let _ = libs.insert(move name) }
+            }
+        }
+        assert libs.contains("kernel32.dll")
+        assert libs.contains("ws2_32.dll")
+        for lib in libs.items_view() {
+            assert !lib.starts_with("xinput")
+            assert !lib.starts_with("libstdc++")
+            assert !lib.starts_with("libgcc")
+            assert !lib.starts_with("libwinpthread")
+        }
+    }
+}

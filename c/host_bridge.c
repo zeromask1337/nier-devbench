@@ -98,7 +98,16 @@ int32_t devbench_samefile(const char *a, const char *b) {
 
 int32_t devbench_pipe(int32_t *out_fds) {
     int fds[2];
-    if (pipe(fds) != 0) return -1;
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+    /* Keep the read end FD_CLOEXEC; allow only the write end to be inherited by Gamescope (-R fd). */
+    int flags = fcntl(fds[1], F_GETFD);
+    if (flags < 0 || fcntl(fds[1], F_SETFD, flags & ~FD_CLOEXEC) != 0) {
+        int saved = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = saved;
+        return -1;
+    }
     out_fds[0] = fds[0];
     out_fds[1] = fds[1];
     return 0;
@@ -151,6 +160,12 @@ void devbench_sleep_ms(uint64_t ms) {
 
 /* ---- Dynamic NVML bridge (libnvidia-ml.so.1) ---- */
 
+#define LOAD_SYM(dst, lib_handle, sym_name)            \
+    do {                                               \
+        void *_raw_sym = dlsym((lib_handle), (sym_name)); \
+        memcpy(&(dst), &_raw_sym, sizeof(dst));        \
+    } while (0)
+
 typedef struct {
     void *lib;
     void *device;
@@ -181,9 +196,12 @@ typedef struct {
 uint64_t devbench_nvml_open(uint32_t index) {
     void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) return 0;
-    int (*init_v2)(void) = dlsym(lib, "nvmlInit_v2");
-    int (*shutdown)(void) = dlsym(lib, "nvmlShutdown");
-    int (*get_handle)(uint32_t, void **) = dlsym(lib, "nvmlDeviceGetHandleByIndex_v2");
+    int (*init_v2)(void) = NULL;
+    int (*shutdown)(void) = NULL;
+    int (*get_handle)(uint32_t, void **) = NULL;
+    LOAD_SYM(init_v2, lib, "nvmlInit_v2");
+    LOAD_SYM(shutdown, lib, "nvmlShutdown");
+    LOAD_SYM(get_handle, lib, "nvmlDeviceGetHandleByIndex_v2");
     if (!init_v2 || !shutdown || !get_handle) {
         dlclose(lib);
         return 0;
@@ -207,13 +225,13 @@ uint64_t devbench_nvml_open(uint32_t index) {
     ctx->lib = lib;
     ctx->device = device;
     ctx->shutdown = shutdown;
-    ctx->get_util = dlsym(lib, "nvmlDeviceGetUtilizationRates");
-    ctx->get_mem = dlsym(lib, "nvmlDeviceGetMemoryInfo");
-    ctx->get_clock = dlsym(lib, "nvmlDeviceGetClockInfo");
-    ctx->get_temp = dlsym(lib, "nvmlDeviceGetTemperature");
-    ctx->get_power = dlsym(lib, "nvmlDeviceGetPowerUsage");
-    ctx->get_pstate = dlsym(lib, "nvmlDeviceGetPerformanceState");
-    ctx->get_throttle = dlsym(lib, "nvmlDeviceGetCurrentClocksThrottleReasons");
+    LOAD_SYM(ctx->get_util, lib, "nvmlDeviceGetUtilizationRates");
+    LOAD_SYM(ctx->get_mem, lib, "nvmlDeviceGetMemoryInfo");
+    LOAD_SYM(ctx->get_clock, lib, "nvmlDeviceGetClockInfo");
+    LOAD_SYM(ctx->get_temp, lib, "nvmlDeviceGetTemperature");
+    LOAD_SYM(ctx->get_power, lib, "nvmlDeviceGetPowerUsage");
+    LOAD_SYM(ctx->get_pstate, lib, "nvmlDeviceGetPerformanceState");
+    LOAD_SYM(ctx->get_throttle, lib, "nvmlDeviceGetCurrentClocksThrottleReasons");
     if (!ctx->get_util || !ctx->get_mem || !ctx->get_clock || !ctx->get_temp ||
         !ctx->get_power || !ctx->get_pstate || !ctx->get_throttle) {
         shutdown();
@@ -289,8 +307,10 @@ typedef struct {
 int32_t devbench_x11_probe_display(const char *display_name) {
     void *x11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
     if (!x11) return 0;
-    void *(*open_d)(const char *) = dlsym(x11, "XOpenDisplay");
-    int (*close_d)(void *) = dlsym(x11, "XCloseDisplay");
+    void *(*open_d)(const char *) = NULL;
+    int (*close_d)(void *) = NULL;
+    LOAD_SYM(open_d, x11, "XOpenDisplay");
+    LOAD_SYM(close_d, x11, "XCloseDisplay");
     if (!open_d || !close_d) {
         dlclose(x11);
         return 0;
@@ -313,7 +333,8 @@ uint64_t devbench_x11_open(const char *display_name) {
         if (xtst) dlclose(xtst);
         return 0;
     }
-    void *(*set_err)(int (*)(void *, void *)) = dlsym(x11, "XSetErrorHandler");
+    void *(*set_err)(int (*)(void *, void *)) = NULL;
+    LOAD_SYM(set_err, x11, "XSetErrorHandler");
     if (set_err) set_err(x11_ignore_error);
     DevbenchX11 *ctx = calloc(1, sizeof(DevbenchX11));
     if (!ctx) {
@@ -323,20 +344,20 @@ uint64_t devbench_x11_open(const char *display_name) {
     }
     ctx->x11 = x11;
     ctx->xtst = xtst;
-    ctx->open_display = dlsym(x11, "XOpenDisplay");
-    ctx->close_display = dlsym(x11, "XCloseDisplay");
-    ctx->default_root = dlsym(x11, "XDefaultRootWindow");
-    ctx->intern_atom = dlsym(x11, "XInternAtom");
-    ctx->get_prop = dlsym(x11, "XGetWindowProperty");
-    ctx->xfree = dlsym(x11, "XFree");
-    ctx->get_input_focus = dlsym(x11, "XGetInputFocus");
-    ctx->get_geometry = dlsym(x11, "XGetGeometry");
-    ctx->string_to_keysym = dlsym(x11, "XStringToKeysym");
-    ctx->keysym_to_keycode = dlsym(x11, "XKeysymToKeycode");
-    ctx->grab_server = dlsym(x11, "XGrabServer");
-    ctx->ungrab_server = dlsym(x11, "XUngrabServer");
-    ctx->xsync = dlsym(x11, "XSync");
-    ctx->fake_key = dlsym(xtst, "XTestFakeKeyEvent");
+    LOAD_SYM(ctx->open_display, x11, "XOpenDisplay");
+    LOAD_SYM(ctx->close_display, x11, "XCloseDisplay");
+    LOAD_SYM(ctx->default_root, x11, "XDefaultRootWindow");
+    LOAD_SYM(ctx->intern_atom, x11, "XInternAtom");
+    LOAD_SYM(ctx->get_prop, x11, "XGetWindowProperty");
+    LOAD_SYM(ctx->xfree, x11, "XFree");
+    LOAD_SYM(ctx->get_input_focus, x11, "XGetInputFocus");
+    LOAD_SYM(ctx->get_geometry, x11, "XGetGeometry");
+    LOAD_SYM(ctx->string_to_keysym, x11, "XStringToKeysym");
+    LOAD_SYM(ctx->keysym_to_keycode, x11, "XKeysymToKeycode");
+    LOAD_SYM(ctx->grab_server, x11, "XGrabServer");
+    LOAD_SYM(ctx->ungrab_server, x11, "XUngrabServer");
+    LOAD_SYM(ctx->xsync, x11, "XSync");
+    LOAD_SYM(ctx->fake_key, xtst, "XTestFakeKeyEvent");
     if (!ctx->open_display || !ctx->close_display || !ctx->default_root || !ctx->intern_atom ||
         !ctx->get_prop || !ctx->xfree || !ctx->get_input_focus || !ctx->get_geometry ||
         !ctx->string_to_keysym || !ctx->keysym_to_keycode || !ctx->grab_server ||

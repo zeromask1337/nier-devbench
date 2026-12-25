@@ -359,14 +359,19 @@ priv struct ComparisonOptions {
 }
 
 priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, opts: ComparisonOptions)
-    -> ComparisonResult needs { std.sys.Fs } fails { DevError } {
+    -> ComparisonResult needs { std.sys.Fs, std.tasks.Tasks } fails { DevError } {
     let crop_size = opts.crop_size
     let num_crops = opts.num_crops
     if crop_size < 1 || num_crops < 0 {
         fail value_err("crop_size must be positive and num_crops nonnegative")
     }
-    let a = visual_load(img_a_path)?
-    let b = visual_load(img_b_path)?
+    let (a, b) = scope {
+        let ta = fork { try visual_load(img_a_path) }
+        let tb = fork { try visual_load(img_b_path) }
+        let fa = std.tasks.Task.join_ok(move ta)
+        let fb = std.tasks.Task.join_ok(move tb)
+        (fa?, fb?)
+    }
     if a.w != b.w || a.h != b.h {
         fail value_err("Image dimensions differ: (${a.w}, ${a.h}) vs (${b.w}, ${b.h})")
     }
@@ -383,15 +388,20 @@ priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, opts: Com
     let heat = image.Image { w: a.w, h: a.h, pixels: Vec.filled<u8>(w * h * 4, 0) }
     visual_delta(a.pixels, b.pixels, mut peak, mut heat.pixels, mut r)
     let height = std.num.max(1u64, std.f64.round_ties_even(640.0 * h.to_f64() / w.to_f64()).to_u64())
-    visual_strip(std.path.join(out_dir, r.comparison_strip), a, b, heat, r, 640, height, .None)?
     let side = std.num.min(crop_size.to_u64(), std.num.min(w, h))
     let points = visual_regions(peak, w, h, side, num_crops.to_u64())
+    let jobs = Vec.with_capacity<(str, u64, u64, Option<(u64, u64)>)>(points.len() + 1)
+    jobs.push((std.path.join(out_dir, r.comparison_strip), 640, height, .None))
     for point in points {
         let i = r.crops.len() + 1
         let name = if i < 10 { "crop_0$i.png" } else { "crop_$i.png" }
-        visual_strip(std.path.join(out_dir, name), a, b, heat, r, side * 2, side * 2, .Some(point))?
+        jobs.push((std.path.join(out_dir, name), side * 2, side * 2, .Some(point)))
         r.crops.push(ComparisonCrop { path: name, x: point.0.to_u32(), y: point.1.to_u32(), size: side.to_u32() })
     }
+    let results = std.tasks.par_map(jobs, { job =>
+        try visual_strip(job.0, a, b, heat, r, job.1, job.2, job.3)
+    })
+    for res in move results { res? }
     std.sys.write_text(std.path.join(out_dir, "comparison.json"), "${comparison_to_json(r)}\n") catch { e => fail io_to_dev(e) }
     r
 }

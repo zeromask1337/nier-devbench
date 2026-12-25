@@ -9,7 +9,7 @@ priv fn visual_fixture(w: u32, h: u32, color: u32) -> image.Image {
 }
 
 test "visual identical full frame and null PSNR" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("a.png")?
@@ -39,7 +39,7 @@ priv fn verify_visual_crop(strip: image.Image, crop: ComparisonCrop, a: [u8], b:
 }
 
 test "visual known delta and exact nearest neighbor crops" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let a = visual_fixture(FRAME_WIDTH, FRAME_HEIGHT, 0xff64280a)
@@ -78,7 +78,7 @@ test "visual known delta and exact nearest neighbor crops" {
 }
 
 test "visual thresholds ROI and validation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let ap = dir.join("a.png")?
@@ -104,7 +104,7 @@ test "visual thresholds ROI and validation" {
 }
 
 test "visual P6 comments and lossless RGB PNG roundtrip" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("frame.ppm")?
@@ -151,7 +151,7 @@ test "visual Lanczos RGB rounding matches Pillow" {
 }
 
 test "visual dimensions with long comments and RGB comparison ignores alpha" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("long.ppm")?
