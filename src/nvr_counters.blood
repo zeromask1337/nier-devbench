@@ -1,0 +1,479 @@
+namespace devbench
+
+@derive(std.Json)
+pub struct CounterSnapshot {
+    pub frame: u64
+    pub counters: Map<str, u64>
+    pub inferred: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CounterLog {
+    pub totals: Map<str, u64>
+    pub snapshots: Vec<CounterSnapshot>
+}
+
+@derive(std.Json)
+pub struct CounterLocation {
+    pub counters: Map<str, u64>
+    pub sampled_frames: Map<str, Vec<u64>>
+    pub activation_rates: Map<str, f64>
+    pub fallback_rates: Map<str, f64>
+}
+
+@derive(std.Json)
+pub struct CounterReport {
+    pub totals: Map<str, u64>
+    pub snapshots: Vec<CounterSnapshot>
+    pub locations: Map<str, CounterLocation>
+    pub activation_rates: Map<str, f64>
+    pub fallback_rates: Map<str, f64>
+}
+
+priv fn counter_group(s: str) -> str {
+    for pair in [
+        ("UI distortion ", "distortion"), ("shadow filter ", "shadowFilter"),
+        ("cascade-strip ", "cascadeStrip"), ("compact fog ", "compactFog"),
+        ("keep-layout ", "keepLayout"), ("resolve stats ", "resolve"),
+        ("cascade ", "cascade"), ("post ", "post"), ("depth ", "depth"), ("particles ", "particles"),
+        ("bilateral ", "bilateral"), ("velocity ", "velocity"), ("contour ", "contour"),
+        ("volume ", "volume"), ("coverage ", "coverage"), ("bloomOpt ", "bloomOpt"),
+        ("distance ", "distance"), ("filter ", "filter"), ("twin ", "twin"), ("wind ", "wind"), ("r26 ", "r26"),
+    ] {
+        if s.starts_with(pair.0) { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn report_line(s: str) -> bool {
+    for token in ["aoV3", "bloomOpt ", "coverage programs", "UI distortion ", "shadow filter ",
+        "cascade ", "cascade-strip ", "ao=", "post ", "volume ", "contour ", "bilateral ",
+        "velocity ", "particles ", "depth frames"] {
+        if s.starts_with(token) { return true }
+    }
+    false
+}
+
+priv fn upper_initial(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn counter_name(group: str, key: view str) -> str {
+    if key == "m_nierFrame" { return "frame" }
+    let parts = std.bytes.Bytes.with_capacity(key.len())
+    let upper = false
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b == '_' || b == '.' || b == '-' { upper = true; continue }
+        parts.push_byte(if upper { upper_initial(b) } else { b })
+        upper = false
+    }
+    let name = parts.to_str() ?? key.to_owned()
+    if group.is_empty() || name.starts_with(group) || name == "frame" || name == "motionDiscard" ||
+        name == "projectedShadowDraws" || name == "contourFast" { return name }
+    let full = group.clone()
+    if !name.is_empty() {
+        full.push_byte(upper_initial(name.byte(0)) & 127)
+        full.push(name[1..name.len()])
+    }
+    full
+}
+
+priv fn counter_number(s: str, start: u64, end: u64, mask: bool) -> u64 {
+    let pos = start
+    let hex = mask
+    if end >= start + 2 && s.byte(start) == '0' && (s.byte(start + 1) == 'x' || s.byte(start + 1) == 'X') {
+        hex = true
+        pos += 2
+    }
+    for i in pos..end { if is_ascii_alpha(s.byte(i)) { hex = true; break } }
+    std.num.parse_u64_radix(s[pos..end], if hex { 16 } else { 10 }) ?? 0
+}
+
+priv fn positional(line: str, tokens: [str], names: [str], mut values: Map<str, u64>) -> bool {
+    let at = line.find(tokens[0]) ?? line.len()
+    if at == line.len() { return false }
+    let nums = [0u64; 5]
+    for i in 0..names.len() {
+        if !line[at..line.len()].starts_with(tokens[i]) { return false }
+        let start = at + tokens[i].len()
+        at = decimal_end(line, start)
+        if at == start { return false }
+        nums[i] = counter_number(line, start, at, false)
+    }
+    if tokens.len() > names.len() && !line[at..line.len()].starts_with(tokens[names.len()]) { return false }
+    for i in 0..names.len() { values.insert_str_view(names[i], nums[i]) }
+    true
+}
+
+priv fn positional_report(line: str, mut values: Map<str, u64>) -> bool {
+    if positional(line, ["NVR probe writers ", " readers ", " variants ", " attenuation ", " fallbacks "],
+        ["probeWriters", "probeReaders", "probeVariants", "probeAttenuation", "probeFallbacks"], mut values) { return true }
+    if positional(line, ["NieR compute changed ", ", fallback "], ["computeChanged", "computeFallback"], mut values) { return true }
+    if positional(line, ["NieR per-pixel shading: ", " pipelines changed, ", " fallbacks"],
+        ["perPixelChanged", "perPixelFallbacks"], mut values) { return true }
+    if positional(line, ["NVR R26 mask ", " active"], ["r26Mask"], mut values) {
+        values.insert("r26Active", 1)
+        return true
+    }
+    if positional(line, ["NVR R26 mask ", " rejected"], ["r26Mask"], mut values) {
+        values.insert("r26Rejected", 1)
+        return true
+    }
+    positional(line, ["NVR probe reader prepared, ", " paired pipelines"], ["probeReaderPipelines"], mut values) ||
+        positional(line, ["NVR probe writer prepared, ", " paired pipelines"], ["probeWriterPipelines"], mut values)
+}
+
+priv fn standalone(line: str) -> bool {
+    let i = 0u64
+    while i < line.len() {
+        let eq = line.find_byte_in(i, line.len(), '=')
+        if eq == line.len() { break }
+        let end = eq
+        while end > 0 && scan_space(line.byte(end - 1)) { end -= 1 }
+        let start = end
+        while start > 0 && scan_word(line.byte(start - 1)) { start -= 1 }
+        for token in ["c2Coarse", "shadowSlice", "shadowSeamless", "seedOnce", "seedExt", "windQuery",
+            "windReject", "cascade", "aoV3", "joinRel", "r26", "post", "motionDiscard", "bloomOpt", "clearFolds"] {
+            if end - start >= token.len() && line[start..start + token.len()].eq_fold(token) { return true }
+        }
+        if start >= 5 && end - start >= 5 && line.is_char_boundary(start - 5) &&
+            line[start - 5..start + 5].eq_fold("wind frame") { return true }
+        i = eq + 1
+    }
+    false
+}
+
+priv fn prefix_pos(line: str, tokens: [str], whitespace: bool) -> Option<u64> {
+    let best = line.len()
+    let pos = 0u64
+    for token in tokens {
+        let at = 0u64
+        while at < best {
+            let start = line.find_from(token, at) ?? line.len()
+            if start >= best { break }
+            let end = start + token.len()
+            if (start == 0 || !scan_word(line.byte(start - 1))) &&
+                (!whitespace || (end < line.len() && scan_space(line.byte(end)))) {
+                best = start
+                pos = skip_space(line, end)
+                break
+            }
+            at = end
+        }
+    }
+    if best == line.len() { .None } else { .Some(pos) }
+}
+
+priv fn frame_number(s: str) -> Option<u64> {
+    let i = 0u64
+    while i + 5 < s.len() {
+        if i == 0 || !scan_word(s.byte(i - 1)) {
+            let start = if s.byte(i) == 'f' && s[i..s.len()].starts_with("frame ") { i + 6 }
+                else if s.byte(i) == 't' && s[i..s.len()].starts_with("twin ") { i + 5 } else { 0u64 }
+            if start != 0 {
+                let end = decimal_end(s, start)
+                if end > start && (end == s.len() || !scan_word(s.byte(end))) {
+                    return .Some(counter_number(s, start, end, false))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn post_pair(name: str) -> bool {
+    let start = if name.starts_with("post") { 4u64 } else { 0u64 }
+    name.len() > start + 1 && (name.byte(start) == 'r' || name.byte(start) == 'R') &&
+        decimal_end(name, start + 1) == name.len()
+}
+
+priv fn counter_pair(mut out: Map<str, u64>, move name: str, v: [u64; 3], count: u64) {
+    if name == "depthIndexed" && count == 3 {
+        out.insert("depthRigid", v[0])
+        out.insert("depthInstanced", v[1])
+        out.insert("depthSkinned", v[2])
+        out.insert(move name, v[0] + v[1] + v[2])
+    } else if name == "redirected" && count == 3 {
+        out.insert("redirectedCommit", v[0])
+        out.insert("redirectedAccept", v[1])
+        out.insert("redirectedStart", v[2])
+    } else if name == "shadows" && count == 2 {
+        out.insert("shadowDirect", v[0])
+        out.insert("shadowDraws", v[1])
+    } else if count == 2 && post_pair(name) {
+        let tag = if name.starts_with("r") { "postR${name[1..name.len()]}" } else { move name }
+        out.insert("${tag}Draws", v[0])
+        out.insert("${tag}Fallback", v[1])
+    } else {
+        out.insert(move name, v[0])
+    }
+}
+
+priv fn read_pairs(s: str, group: str, mut values: Map<str, u64>) {
+    let i = 0u64
+    while i < s.len() {
+        let eq = s.find_byte_in(i, s.len(), '=')
+        if eq == s.len() { break }
+        let end = eq
+        while end > 0 && scan_space(s.byte(end - 1)) { end -= 1 }
+        let start = end
+        while start > 0 {
+            let b = s.byte(start - 1)
+            if !scan_word(b) && b != '.' && b != '-' { break }
+            start -= 1
+        }
+        i = eq + 1
+        if start == end { continue }
+        let pos = skip_space(s, i)
+        let digits = pos
+        if pos + 2 <= s.len() && s.byte(pos) == '0' && (s.byte(pos + 1) == 'x' || s.byte(pos + 1) == 'X') { digits += 2 }
+        let stop = digits
+        while stop < s.len() && is_ascii_hex(s.byte(stop)) { stop += 1 }
+        if stop == digits || (stop < s.len() && scan_word(s.byte(stop))) { continue }
+        let name = counter_name(group, s[start..end])
+        let nums = [0u64; 3]
+        let mask = name == "aoV3RejectMask"
+        nums[0] = counter_number(s, pos, stop, mask)
+        let count = 1u64
+        while stop < s.len() && s.byte(stop) == '/' {
+            let next = decimal_end(s, stop + 1)
+            if next == stop + 1 || (next < s.len() && scan_word(s.byte(next))) { break }
+            if count < 3 { nums[count] = counter_number(s, stop + 1, next, mask) }
+            count += 1
+            stop = next
+        }
+        counter_pair(mut values, move name, nums, count)
+        i = stop
+    }
+}
+
+priv fn parse_counter_line(line: str, mut values: Map<str, u64>) -> bool {
+    if positional_report(line, mut values) { return false }
+    let start = if prefix_pos(line, ["NVR", "NieR"], true) is .Some(pos) { pos } else {
+        if !standalone(line) { return false }
+        prefix_pos(line, ["info:", "warn:", "debug:"], false) ?? 0
+    }
+    let text: view str = line[start..line.len()]
+    if frame_number(text) is .Some(frame) { values.insert("frame", frame) }
+    read_pairs(text, counter_group(text), mut values)
+    report_line(text)
+}
+
+priv struct CounterPoint {
+    values: Map<str, u64> = Map.new()
+    inferred: Set<str> = Set.new()
+}
+
+priv struct CounterTimeline {
+    totals: Map<str, u64> = Map.new()
+    points: Map<u64, CounterPoint> = Map.new()
+}
+
+priv fn overlay(mut dest: Map<str, u64>, values: Map<str, u64>) {
+    for i in 0..values.len() { dest.insert_str_view(values.keys_view()[i], values.values_view()[i]) }
+}
+
+priv fn CounterTimeline.record(mut log: CounterTimeline, frame: u64, values: Map<str, u64>, inferred: bool) {
+    let i = log.points.ensure(frame, CounterPoint {})
+    let points = log.points.values_view_mut()
+    overlay(mut points[i].values, values)
+    if inferred {
+        for key in values.keys_view() { let _ = points[i].inferred.insert_str_view(key) }
+    }
+}
+
+// Reset the pending renderer report and inferred cadences at each log boundary.
+priv fn CounterTimeline.parse(mut log: CounterTimeline, source: str) {
+    let pending = Map.new<str, u64>()
+    let values = Map.new<str, u64>()
+    let last = 0u64
+    let wind = 0u64
+    let seed = 0u64
+    for line in source.lines_views() {
+        values.clear()
+        let report = parse_counter_line(line, mut values)
+        if values.is_empty() { continue }
+        let frame = values.shift_remove("frame")
+        overlay(mut log.totals, values)
+        if report && frame.is_none() {
+            overlay(mut pending, values)
+            if values.lookup("depthFrames") is .Some(end) {
+                log.record(end, pending, false)
+                pending.clear()
+            }
+            continue
+        }
+        let implicit = frame.is_none()
+        if frame is .Some(f) { last = std.num.max(last, f) }
+        else if values.lookup("shadowSliceFrames") is .Some(f) { frame = .Some(f) }
+        else if values.lookup("c2CoarseDispatches") is .Some(f) { frame = .Some(f) }
+        else if values.contains("windQueryIssued") {
+            wind = std.num.max(wind + 600, last / 600 * 600)
+            frame = .Some(wind)
+        } else if values.contains("seedOnceSkipped") {
+            seed = std.num.max(seed + 600, last / 600 * 600)
+            frame = .Some(seed)
+        }
+        if frame is .Some(f) { log.record(f, values, implicit) }
+    }
+}
+
+priv fn CounterTimeline.finish(move log: CounterTimeline) -> CounterLog {
+    let snapshots = Vec.with_capacity<CounterSnapshot>(log.points.len())
+    let entries = log.points.into_entries()
+    for entry in move entries {
+        let inferred = entry.1.inferred.items()
+        inferred.sort()
+        snapshots.push(CounterSnapshot { frame: entry.0, counters: move entry.1.values, inferred })
+    }
+    snapshots.sort_by_key { snap => snap.frame }
+    CounterLog { totals: move log.totals, snapshots }
+}
+
+pub fn parse_counters(source: str) -> CounterLog {
+    let log = CounterTimeline {}
+    log.parse(source)
+    log.finish()
+}
+
+pub fn parse_counters_json(source: str) -> str { std.json.encode(parse_counters(source)) }
+
+priv fn counter_gauge(key: str) -> bool {
+    key.ends_with("Mask") || key.ends_with("Mode") || key.ends_with("Role") ||
+        key.ends_with("Active") || key.ends_with("Dispatch") || key == "motionDiscard" ||
+        key == "ao" || key == "contourFast" || key == "drFast" || key == "r26Rejected"
+}
+
+priv fn counter_change(key: str, before: u64, after: u64) -> u64 {
+    if after < before || counter_gauge(key) { after } else { after - before }
+}
+
+pub fn counter_delta(before: Map<str, u64>, after: Map<str, u64>) -> Map<str, u64> {
+    let changes = Map.with_capacity<str, u64>(after.len())
+    for i in 0..after.len() {
+        let key = after.keys_view()[i]
+        changes.insert_str_view(key, counter_change(key, before.lookup(key) ?? 0, after.values_view()[i]))
+    }
+    changes
+}
+
+priv fn counter_ratio(mut rates: Map<str, f64>, feature: str, hits: u64, denominator: u64) {
+    if denominator != 0 {
+        rates.insert_str_view(feature, std.num.min(1.0, hits.to_f64() / denominator.to_f64()))
+    }
+}
+
+priv const PAIRED_COUNTERS: [(str, str, str); 11] = [
+    ("c2Coarse", "c2CoarseDispatches", "c2CoarseFallbacks"),
+    ("coverage", "coveragePrograms", "coverageFallback"),
+    ("distortion", "distortionPrograms", "distortionFallback"),
+    ("particles", "particlesPrograms", "particlesFailures"),
+    ("depth", "depthPrograms", "depthFailures"),
+    ("perPixel", "perPixelChanged", "perPixelFallbacks"),
+    ("compute", "computeChanged", "computeFallback"),
+    ("postR13", "postR13Draws", "postR13Fallback"),
+    ("postR14", "postR14Draws", "postR14Fallback"),
+    ("postR16", "postR16Draws", "postR16Fallback"),
+    ("postR50", "postR50Draws", "postR50Fallback"),
+]
+
+pub fn activation_rates(c: Map<str, u64>) -> Map<str, f64> {
+    let rates = Map.new<str, f64>()
+    for pair in PAIRED_COUNTERS {
+        if c.lookup(pair.1) is .Some(hits) && c.lookup(pair.2) is .Some(fallback) {
+            counter_ratio(mut rates, pair.0, hits, hits + fallback)
+        }
+    }
+    for ratio in [
+        ("shadowSeamless", "shadowSeamlessHits", "shadowDirect"),
+        ("windQuery", "windIndirectUsed", "windQueryIssued"),
+        ("joinRel", "joinRelJoined", "joinRelHeld"),
+        ("shadowSlice", "shadowSliceC2Hits", "shadowSliceFrames"),
+        ("shadowSliceC3", "shadowSliceC3Hits", "shadowSliceFrames"),
+    ] {
+        if c.lookup(ratio.1) is .Some(hits) { counter_ratio(mut rates, ratio.0, hits, c.lookup(ratio.2) ?? 0) }
+    }
+    if c.lookup("cascadeC4Draws") is .Some(hits) {
+        counter_ratio(mut rates, "cascadeC4", hits, hits + (c.lookup("cascadeSafe9Draws") ?? 0) + (c.lookup("cascadeBaseDraws") ?? 0))
+    }
+    let ao = (c.lookup("aoV3Lin4Hits") ?? 0) + (c.lookup("aoV3R16FullHits") ?? 0)
+    counter_ratio(mut rates, "aoV3", ao, ao + (c.lookup("aoV3Fallbacks") ?? 0))
+    for flag in [("seedOnce", "seedOnceSkipped"), ("seedExt", "seedExtHits"), ("bloomOpt", "bloomOptPrograms"),
+        ("motionDiscard", "motionDiscard"), ("r26", "r26Active")] {
+        if c.lookup(flag.1) is .Some(v) { rates.insert_str_view(flag.0, if v == 0 { 0.0 } else { 1.0 }) }
+    }
+    rates
+}
+
+priv fn paired_fallbacks(active: Map<str, f64>) -> Map<str, f64> {
+    let rates = Map.new<str, f64>()
+    for pair in PAIRED_COUNTERS {
+        if active.lookup(pair.0) is .Some(v) { rates.insert_str_view(pair.0, 1.0 - v) }
+    }
+    if active.lookup("aoV3") is .Some(v) { rates.insert("aoV3", 1.0 - v) }
+    rates
+}
+
+priv fn counter_window(snapshots: [CounterSnapshot], start: u64, end: u64) -> CounterLocation {
+    let values = Map.new<str, u64>()
+    let bounds = Map.new<str, Vec<u64>>()
+    let last = Map.new<str, (u64, u64)>()
+    for snap in snapshots {
+        if snap.frame < start { continue }
+        if snap.frame > end { break }
+        for i in 0..snap.counters.len() {
+            let key = snap.counters.keys_view()[i]
+            let value = snap.counters.values_view()[i]
+            let prior = last.lookup(key)
+            // Only a window starting at zero has an implicit baseline.
+            if prior.is_some() || start == 0 {
+                let (previous, baseline) = prior ?? (0u64, 0u64)
+                let delta = counter_change(key, previous, value)
+                let sum = if counter_gauge(key) { delta } else { (values.lookup(key) ?? 0) + delta }
+                values.insert_str_view(key, sum)
+                if bounds.index_of_str_opt(key) is .Some(j) {
+                    let ranges = bounds.values_view_mut()
+                    ranges[j][1] = snap.frame
+                } else {
+                    bounds.insert_str_view(key, [baseline, snap.frame])
+                }
+            }
+            last.insert_str_view(key, (value, snap.frame))
+        }
+    }
+    let active = activation_rates(values)
+    let fallback = paired_fallbacks(active)
+    CounterLocation { counters: move values, sampled_frames: move bounds, activation_rates: move active, fallback_rates: move fallback }
+}
+
+pub fn collect_counters(dxvk_log: Option<str>, stderr_log: Option<str>, locations: Map<str, (u64, u64)>)
+    -> CounterReport needs { std.sys.Fs } fails { DevError } {
+    let log = CounterTimeline {}
+    if dxvk_log is .Some(path) {
+        let bytes = std.sys.Fs.read(path) catch { _ => fail io_err("Cannot read $path") }
+        log.parse(std.text.from_utf8_lossy(bytes))
+    }
+    if stderr_log is .Some(path) {
+        let bytes = std.sys.Fs.read(path) catch { _ => fail io_err("Cannot read $path") }
+        log.parse(std.text.from_utf8_lossy(bytes))
+    }
+    let doc = log.finish()
+    let zones = Map.with_capacity<str, CounterLocation>(locations.len())
+    for i in 0..locations.len() {
+        let name = locations.keys_view()[i]
+        let (start, end) = locations.values_view()[i]
+        if end <= start { fail value_err("Empty frame range for $name") }
+        zones.insert_str_view(name, counter_window(doc.snapshots, start, end))
+    }
+    let active = activation_rates(doc.totals)
+    let fallback = paired_fallbacks(active)
+    CounterReport { totals: move doc.totals, snapshots: move doc.snapshots, locations: move zones,
+        activation_rates: move active, fallback_rates: move fallback }
+}
+
+pub fn collect_counters_json(dxvk_log: Option<str>, stderr_log: Option<str>, locations: Map<str, (u64, u64)>)
+    -> str needs { std.sys.Fs } fails { DevError } {
+    std.json.encode(collect_counters(dxvk_log, stderr_log, locations)?)
+}

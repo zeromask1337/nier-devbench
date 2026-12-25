@@ -1,0 +1,746 @@
+namespace devbench
+
+pub const AO: str = "R12-R16_AO"
+pub const SKIN: str = "R17-R25_Skin"
+pub const MOTION: str = "R32_Motion"
+pub const EFFECTS: str = "R32_Effects"
+pub const BLOOM: str = "R34-R49_Bloom"
+pub const BUCKETS: [str; 21] = [
+    "R07", "R08/DR", "R09", "R10", "R11", "X1", "C1", "C2", AO, SKIN,
+    "R26", "R27", "R29", MOTION, EFFECTS, BLOOM, "R50", "R53", "Barriers", "Gaps", "Other",
+]
+
+// Sorted unique prefixes in the pinned input and output programs.
+pub const SIGNATURES: [(str, str); 19] = [
+    ("08d956739516948b", "C2"),
+    ("18ffda2fe450b7c6", "R50"),
+    ("1a8b62f77edaf12a", "R12-R16_AO"),
+    ("2952dda34e38a08c", "R10"),
+    ("2ffe48ef18902d8b", "C2"),
+    ("31c2b4b694a5b7e0", "R12-R16_AO"),
+    ("3840c96c2e5566c0", "R12-R16_AO"),
+    ("40b17179e6dffc32", "R11"),
+    ("4e3982d0c3fbefbc", "R07"),
+    ("4eb59fc8159f01e0", "R34-R49_Bloom"),
+    ("667b293724a978aa", "C2"),
+    ("7713bf84f7d4e1ad", "R32_Motion"),
+    ("80db319b9ae3a997", "R10"),
+    ("8315bb9ae1e13d7a", "R09"),
+    ("91e538ddbc11b9a8", "R50"),
+    ("da9a75f911df0312", "R09"),
+    ("dd5056e91c4218f5", "C1"),
+    ("df04fc17f8153ed2", "C1"),
+    ("ec66121ba2e038f2", "R12-R16_AO"),
+]
+
+priv fn signature_hint(sha: str) -> str {
+    if sha.len() < 16 || !sha.is_char_boundary(16) { return "" }
+    let prefix: view str = sha[0..16]
+    let lo = 0u64
+    let hi = SIGNATURES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(prefix, SIGNATURES[mid].0) {
+            .Less => hi = mid,
+            .Greater => lo = mid + 1,
+            .Equal => { return SIGNATURES[mid].1.clone() },
+        }
+    }
+    ""
+}
+
+priv fn profile_uint(s: str) -> u64 fails { DevError } {
+    if s.is_empty() { return 0 }
+    std.num.parse_u64(s) catch { _ => fail value_err("Invalid integer '$s'") }
+}
+
+priv fn profile_int(s: str) -> i64 fails { DevError } {
+    if s.is_empty() { return 0 }
+    std.num.parse_i64(s) catch { _ => fail value_err("Invalid integer '$s'") }
+}
+
+priv fn profile_float(s: str) -> f64 fails { DevError } {
+    if s.is_empty() { return 0.0 }
+    let v = std.num.parse_f64(s) catch { _ => fail value_err("Invalid float '$s'") }
+    if !is_finite_f64(v) { fail value_err("Non-finite timing '$s'") }
+    v
+}
+
+@derive(std.Json)
+pub struct ProfileFrame {
+    pub frame: u64 = 0
+    pub mono_ns: u64 = 0
+    pub dt_ms: f64 = 0.0
+    pub present_ms: f64 = 0.0
+    pub result: i64 = 0
+    pub indexed: u64 = 0
+    pub draws: u64 = 0
+    pub dispatches: u64 = 0
+    pub passes: u64 = 0
+    pub pipelines: u64 = 0
+    pub swap_w: u64 = 0
+    pub swap_h: u64 = 0
+}
+
+priv fn ProfileFrame.parse(keys: [view str], cells: [view str]) -> ProfileFrame fails { DevError } {
+    let row = ProfileFrame {}
+    for i in 0..keys.len() {
+        let value: view str = cells[i]
+        match keys[i] {
+            "frame" => row.frame = profile_uint(value)?,
+            "mono_ns" => row.mono_ns = profile_uint(value)?,
+            "dt_ms" => row.dt_ms = profile_float(value)?,
+            "present_ms" => row.present_ms = profile_float(value)?,
+            "result" => row.result = profile_int(value)?,
+            "indexed" => row.indexed = profile_uint(value)?,
+            "draws" => row.draws = profile_uint(value)?,
+            "dispatches" => row.dispatches = profile_uint(value)?,
+            "passes" => row.passes = profile_uint(value)?,
+            "pipelines" => row.pipelines = profile_uint(value)?,
+            "swap_w" => row.swap_w = profile_uint(value)?,
+            "swap_h" => row.swap_h = profile_uint(value)?,
+            _ => { let _ = profile_uint(value)? },
+        }
+    }
+    row
+}
+
+@derive(std.Json)
+pub struct ProfileEvent {
+    pub event: u64 = 0
+    pub frame: u64 = 0
+    pub op: str = ""
+    pub parent: u64 = 0
+    @std.Json(omit_empty) pub start_tick: Option<u64> = .None
+    pub end_tick: u64 = 0
+    pub bits: u64 = 64
+    pub available: u64 = 1
+    pub gpu_us: f64 = 0.0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub format: u64 = 0
+    pub samples: u64 = 0
+    pub resolve: u64 = 0
+    pub colors: u64 = 1
+    pub depth_format: u64 = 0
+    pub depth_samples: u64 = 0
+    pub load: u64 = 0
+    pub store: u64 = 0
+    pub draws: u64 = 0
+    pub indexed: u64 = 0
+    pub vertices: u64 = 0
+    pub indices: u64 = 0
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub z: u64 = 0
+    @std.Json(omit_empty) pub barriers: Option<u64> = .None
+    pub color_w: u64 = 0
+    pub color_h: u64 = 0
+    pub clears: u64 = 0
+}
+
+priv fn ProfileEvent.parse(keys: [view str], cells: [view str]) -> ProfileEvent fails { DevError } {
+    let row = ProfileEvent {}
+    for i in 0..keys.len() {
+        let value: view str = cells[i]
+        match keys[i] {
+            "event" => row.event = profile_uint(value)?,
+            "frame" => row.frame = profile_uint(value)?,
+            "op" => row.op = value.to_owned(),
+            "parent" => row.parent = profile_uint(value)?,
+            "start_tick" => row.start_tick = .Some(profile_uint(value)?),
+            "end_tick" => row.end_tick = profile_uint(value)?,
+            "bits" => row.bits = profile_uint(value)?,
+            "available" => row.available = profile_uint(value)?,
+            "gpu_us" => row.gpu_us = profile_float(value)?,
+            "w" => row.w = profile_uint(value)?,
+            "h" => row.h = profile_uint(value)?,
+            "format" => row.format = profile_uint(value)?,
+            "samples" => row.samples = profile_uint(value)?,
+            "resolve" => row.resolve = profile_uint(value)?,
+            "colors" => row.colors = profile_uint(value)?,
+            "depth_format" => row.depth_format = profile_uint(value)?,
+            "depth_samples" => row.depth_samples = profile_uint(value)?,
+            "load" => row.load = profile_uint(value)?,
+            "store" => row.store = profile_uint(value)?,
+            "draws" => row.draws = profile_uint(value)?,
+            "indexed" => row.indexed = profile_uint(value)?,
+            "vertices" => row.vertices = profile_uint(value)?,
+            "indices" => row.indices = profile_uint(value)?,
+            "x" => row.x = profile_uint(value)?,
+            "y" => row.y = profile_uint(value)?,
+            "z" => row.z = profile_uint(value)?,
+            "barriers" => row.barriers = .Some(profile_uint(value)?),
+            "color_w" => row.color_w = profile_uint(value)?,
+            "color_h" => row.color_h = profile_uint(value)?,
+            "clears" => row.clears = profile_uint(value)?,
+            _ => { let _ = profile_uint(value)? },
+        }
+    }
+    row
+}
+
+@derive(std.Json)
+pub struct ShaderUse {
+    @std.Json(omit_empty) pub event: Option<u64> = .None
+    @std.Json(omit_empty) pub frame: Option<u64> = .None
+    pub pipeline: u64 = 0
+    @std.Json(omit_empty) pub vs_sha: Option<str> = .None
+    @std.Json(omit_empty) pub fs_sha: Option<str> = .None
+    @std.Json(omit_empty) pub cs_sha: Option<str> = .None
+    @std.Json(omit_empty) pub vs_bytes: Option<u64> = .None
+    @std.Json(omit_empty) pub fs_bytes: Option<u64> = .None
+    @std.Json(omit_empty) pub cs_bytes: Option<u64> = .None
+    @std.Json(omit_empty) pub vs_fnv: Option<str> = .None
+    @std.Json(omit_empty) pub fs_fnv: Option<str> = .None
+    @std.Json(omit_empty) pub cs_fnv: Option<str> = .None
+    @std.Json(omit_empty) pub vs_match: Option<str> = .None
+    @std.Json(omit_empty) pub fs_match: Option<str> = .None
+    @std.Json(omit_empty) pub cs_match: Option<str> = .None
+    @std.Json(omit_empty) pub raster_samples: Option<u64> = .None
+    @std.Json(omit_empty) pub sample_shading: Option<u64> = .None
+    @std.Json(omit_empty) pub min_sample_shading: Option<f64> = .None
+    @std.Json(omit_empty) pub has_sample_rate_spirv: Option<u64> = .None
+    pub draws: u64 = 0
+    pub indexed: u64 = 0
+    pub vertices: u64 = 0
+    pub indices: u64 = 0
+    pub dispatches: u64 = 0
+    @std.Json(omit_empty) pub first_draw: Option<u64> = .None
+    pub gpu_us: f64 = 0.0
+    pub pass_tag: str = "Other"
+    pub attribution: str = ""
+    // Pre-attributed single-stage input is also accepted by coverage analysis.
+    @std.Json(omit_empty) pub sha256: Option<str> = .None
+    @std.Json(omit_empty) pub stage: str = ""
+    @std.Json(omit_empty) pub fnv: str = ""
+    @std.Json(omit_empty) pub matcher: str = ""
+    @std.Json(omit_empty) pub estimated: Option<bool> = .None
+}
+
+priv fn ShaderUse.parse(keys: [view str], cells: [view str]) -> ShaderUse fails { DevError } {
+    let row = ShaderUse {}
+    for i in 0..keys.len() {
+        let value: view str = cells[i]
+        match keys[i] {
+            "event" => row.event = .Some(profile_uint(value)?),
+            "frame" => row.frame = .Some(profile_uint(value)?),
+            "pipeline" => row.pipeline = profile_uint(value)?,
+            "vs_sha" => row.vs_sha = .Some(value.to_owned()),
+            "fs_sha" => row.fs_sha = .Some(value.to_owned()),
+            "cs_sha" => row.cs_sha = .Some(value.to_owned()),
+            "vs_bytes" => row.vs_bytes = .Some(profile_uint(value)?),
+            "fs_bytes" => row.fs_bytes = .Some(profile_uint(value)?),
+            "cs_bytes" => row.cs_bytes = .Some(profile_uint(value)?),
+            "vs_fnv" => row.vs_fnv = .Some(value.to_owned()),
+            "fs_fnv" => row.fs_fnv = .Some(value.to_owned()),
+            "cs_fnv" => row.cs_fnv = .Some(value.to_owned()),
+            "vs_match" => row.vs_match = .Some(value.to_owned()),
+            "fs_match" => row.fs_match = .Some(value.to_owned()),
+            "cs_match" => row.cs_match = .Some(value.to_owned()),
+            "raster_samples" => row.raster_samples = .Some(profile_uint(value)?),
+            "sample_shading" => row.sample_shading = .Some(profile_uint(value)?),
+            "min_sample_shading" => row.min_sample_shading = .Some(profile_float(value)?),
+            "has_sample_rate_spirv" => row.has_sample_rate_spirv = .Some(profile_uint(value)?),
+            "draws" => row.draws = profile_uint(value)?,
+            "indexed" => row.indexed = profile_uint(value)?,
+            "vertices" => row.vertices = profile_uint(value)?,
+            "indices" => row.indices = profile_uint(value)?,
+            "dispatches" => row.dispatches = profile_uint(value)?,
+            "first_draw" => row.first_draw = .Some(profile_uint(value)?),
+            _ => { let _ = profile_uint(value)? },
+        }
+    }
+    row
+}
+
+@derive(std.Json)
+pub struct ProfileData {
+    pub meta: Map<str, std.json.Value>
+    pub audit: Map<str, std.json.Value>
+    pub events: Vec<ProfileEvent>
+    pub shaders: Vec<ShaderUse>
+    pub frames: Vec<ProfileFrame> = []
+}
+
+priv fn profile_field(obj: Map<str, std.json.Value>, key: str) -> Option<u64> {
+    if obj.get_view(key) is .Some(v) {
+        match v {
+            .Number(n) => { return .Some(profile_uint(n.text) ?? std.u64.MAX) },
+            .Bool(b) => { return .Some(if b { 1 } else { 0 }) },
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn profile_text(path: str) -> str needs { std.sys.Fs } fails { DevError } {
+    std.sys.Fs.read_text(path) catch { _ => fail io_err("Cannot read $path") }
+}
+
+priv fn profile_object(path: str) -> Map<str, std.json.Value> needs { std.sys.Fs } fails { DevError } {
+    let source = profile_text(path)?
+    std.json.decode<Map<str, std.json.Value>>(source) catch { _ => fail value_err("Invalid JSON in $path") }
+}
+
+// Layer CSV fields are scalar. Borrow their bytes until a string is retained by a row.
+priv fn csv_cells(line: view str) -> Vec<view str> {
+    let cells = Vec.with_capacity<view str>(32)
+    let start = 0u64
+    while start <= line.len() {
+        if start < line.len() && line.byte(start) == '"' {
+            // Quoted hashes and numbers are emitted by some CSV exporters.
+            let stop = line.find_byte_in(start + 1, line.len(), '"')
+            let cell: view str = line[start + 1..stop]
+            cells.push(cell)
+            start = stop + 2
+        } else {
+            let stop = line.find_byte_in(start, line.len(), ',')
+            let cell: view str = line[start..stop]
+            cells.push(cell)
+            start = stop + 1
+        }
+    }
+    cells
+}
+
+priv struct BurstRows {
+    frames: Vec<ProfileFrame> = []
+    events: Vec<ProfileEvent> = []
+    shaders: Vec<ShaderUse> = []
+}
+
+priv fn profile_csv(path: str, kind: str, first: u64, count: Option<u64>) -> BurstRows needs { std.sys.Fs } fails { DevError } {
+    let source = profile_text(path)?
+    let lines = source.lines_views()
+    let rows = BurstRows {}
+    if lines.is_empty() { return rows }
+    let live = kind == "frames"
+    let capacity = std.num.min(lines.len() - 1, count ?? lines.len())
+    match kind {
+        "events" => rows.events.reserve(capacity),
+        "shaders" => rows.shaders.reserve(capacity),
+        _ => rows.frames.reserve(capacity),
+    }
+    let keys = csv_cells(lines[0])
+    let frame_col = keys.len()
+    for i in 0..keys.len() {
+        if keys[i] == "frame" { frame_col = i }
+    }
+    if live && frame_col == keys.len() { fail value_err("Missing frame column in $path") }
+    for i in 1..lines.len() {
+        if live && i + 1 == lines.len() && !source.ends_with("\n") { break }
+        if lines[i].is_empty() { continue }
+        let cells = csv_cells(lines[i])
+        if live && frame_col < cells.len() {
+            let frame = profile_uint(cells[frame_col])?
+            if frame < first { continue }
+            if count is .Some(n) && frame - first >= n { break }
+        }
+        if cells.len() != keys.len() { fail value_err("Incomplete row in $path") }
+        match kind {
+            "events" => rows.events.push(ProfileEvent.parse(keys, cells)?),
+            "shaders" => rows.shaders.push(ShaderUse.parse(keys, cells)?),
+            _ => rows.frames.push(ProfileFrame.parse(keys, cells)?),
+        }
+    }
+    rows
+}
+
+pub fn read_frames(path: str, first_frame: u64, count: Option<u64>) -> Vec<ProfileFrame>
+    needs { std.sys.Fs } fails { DevError } {
+    profile_csv(path, "frames", first_frame, count)?.frames
+}
+
+pub fn load_profile(path: str, tag: Option<str>) -> ProfileData needs { std.sys.Fs } fails { DevError } {
+    let base = if tag is .Some(name) { std.path.join(path, name) } else {
+        let stem = path.strip_suffix(".done") ?? path.clone()
+        stem.strip_suffix(".meta.json") ?? stem.clone()
+    }
+    let meta = profile_object("$base.meta.json")?
+    let events = profile_csv("$base.events.csv", "events", 0, .None)?.events
+    let shaders = profile_csv("$base.shaders.csv", "shaders", 0, .None)?.shaders
+    let root = std.path.parent(base) ?? "."
+    let frames = Vec.new<ProfileFrame>()
+    if profile_field(meta, "pid") is .Some(pid) {
+        let csv = std.path.join(root, "frames-$pid.csv")
+        if (std.sys.Fs.exists(csv) catch { _ => fail io_err("Cannot stat $csv") }) {
+            frames = read_frames(csv, profile_field(meta, "first_frame") ?? 0, profile_field(meta, "frames"))?
+        }
+    }
+    ProfileData { meta, events, shaders, frames, audit: profile_object("$base.audit.json")? }
+}
+
+priv fn shader_signature(s: ShaderUse) -> str {
+    if s.fs_match is .Some(m) && m == "probe_reader" { return "R26" }
+    if s.fs_sha is .Some(sha) && !sha.is_empty() { return signature_hint(sha) }
+    if s.cs_sha is .Some(sha) { return signature_hint(sha) }
+    ""
+}
+
+priv fn motion_draw(s: ShaderUse) -> bool {
+    shader_signature(s) == MOTION || (s.first_draw == .Some(0) && s.vertices == 4 &&
+        s.vs_sha is .Some(sha) && sha.starts_with("47b85acb649db203"))
+}
+
+priv fn stock_pass(n: u64) -> str {
+    if n >= 12 && n <= 16 { return AO }
+    if n >= 17 && n <= 25 { return SKIN }
+    if n >= 34 && n <= 49 { return BLOOM }
+    match n {
+        7 => "R07", 8 => "R08/DR", 9 => "R09", 10 => "R10", 11 => "R11",
+        26 => "R26", 27 => "R27", 29 => "R29", 32 => EFFECTS, 50 => "R50", 53 => "R53",
+        _ => "Other",
+    }
+}
+
+pub fn classify_pass(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u64),
+    previous: str, ordinal: u64) -> str {
+    let fmt = e.format
+    let full = e.w == extent.0 && e.h == extent.1
+    if e.op == "barrier" { return "Barriers" }
+    if e.op == "resolve" {
+        if fmt == 37 || e.x == 16 { return "X1" }
+        if fmt == 100 { return "R08/DR" }
+        if fmt == 122 && previous == SKIN { return SKIN }
+        return "Other"
+    }
+    if e.op == "gap" { return "Gaps" }
+    let priority = [MOTION, "R26", "R07", "R09", "R10", "R11", AO, "R50", BLOOM, "C1", "C2"]
+    let best = priority.len()
+    for s in shaders {
+        if s.draws == 0 && s.dispatches == 0 { continue }
+        let hint = shader_signature(s)
+        if hint.is_empty() { continue }
+        for i in 0..best {
+            if priority[i] == hint { best = i; break }
+        }
+    }
+    if best < priority.len() { return priority[best].clone() }
+    if e.op.starts_with("dispatch") {
+        for dims in [(32u64, 30u64, "C1"), (32u64, 18u64, "C2"), (64u64, 36u64, "C2")] {
+            if e.z == 1 && e.x == (extent.0 + dims.0 - 1) / dims.0 && e.y == (extent.1 + dims.1 - 1) / dims.1 {
+                return dims.2.clone()
+            }
+        }
+        return "Other"
+    }
+    if e.op != "render" || (e.draws == 0 && e.resolve == 0) { return "Other" }
+    if e.w == 2048 && e.h == 2048 && (e.depth_format == 126 || fmt == 0 || fmt == 100) { return "R09" }
+    if full && (fmt == 100 || (fmt == 0 && e.depth_format == 129)) {
+        return if e.draws > 1 || (e.depth_format == 129 && e.resolve == 0) { "R07" } else { "R08/DR" }
+    }
+    if fmt == 37 && full && (previous == "R09" || previous == "R10" || e.samples > 1) {
+        return if previous == "R10" || (e.samples > 1 && e.draws == 0) { "R11" } else { "R10" }
+    }
+    let r32 = previous == MOTION || previous == EFFECTS
+    if fmt == 9 && !r32 && previous != BLOOM && previous != "R50" { return AO }
+    if fmt == 122 {
+        if (r32 || previous == BLOOM) && !full { return BLOOM }
+        if previous == BLOOM && full { return "R50" }
+        if (previous == "C2" || previous == AO || previous == SKIN) && (e.colors > 1 || !full || e.draws <= 10) { return SKIN }
+        if full && e.draws > 10 && !r32 && previous != "R26" && previous != "R27" && previous != "R29" && previous != "R50" { return "R26" }
+        if previous == "R26" { return "R27" }
+        if previous == "R27" { return "R29" }
+        if full && previous == "R29" {
+            for s in shaders { if motion_draw(s) { return MOTION } }
+        }
+        if full && (previous == "R29" || r32) { return EFFECTS }
+    }
+    if full && (fmt == 37 || fmt == 43 || fmt == 44 || fmt == 50 || fmt == 64) && e.samples == 1 { return "R53" }
+    stock_pass(ordinal)
+}
+@derive(std.Json)
+pub struct ProfileSample {
+    pub frame: u64
+    pub passes_us: Map<str, f64>
+    pub barriers: u64
+    pub gpu_ms: f64
+    pub non_r32_gpu_ms: f64
+}
+
+@derive(std.Json)
+pub struct ProfileAnalysis {
+    pub meta: Map<str, std.json.Value>
+    pub audit: Map<str, std.json.Value>
+    pub frames: u64
+    pub per_frame: Vec<ProfileSample>
+    pub shaders: Vec<ShaderUse>
+    pub passes: Map<str, Map<str, f64>>
+    pub gpu_ms: f64
+    pub non_r32_gpu_ms: f64
+    pub whole_frame: Map<str, f64>
+    pub non_r32: Map<str, f64>
+    pub barriers_per_frame: f64
+    pub missing: Option<u64>
+    pub zero_residual_ticks: bool
+    pub valid: bool
+    pub sample_shading_ok: bool
+}
+
+priv fn percentile(values: [f64], p: f64) -> f64 {
+    let pos = (values.len() - 1).to_f64() * p
+    let lo = pos.to_u64()
+    values[lo] + (values[std.f64.ceil(pos).to_u64()] - values[lo]) * (pos - lo.to_f64())
+}
+
+priv fn profile_stats(mut values: Vec<f64>, unit: str) -> Map<str, f64> {
+    let result = Map.with_capacity<str, f64>(4)
+    if values.is_empty() { return result }
+    values.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let sum = 0.0
+    let correction = 0.0
+    for v in values {
+        let next = sum + v
+        correction += if sum >= v { (sum - next) + v } else { (v - next) + sum }
+        sum = next
+    }
+    let n = values.len()
+    result.insert("mean_$unit", (sum + correction) / n.to_f64())
+    result.insert("median_$unit", (values[(n - 1) / 2] + values[n / 2]) / 2.0)
+    result.insert("p95_$unit", percentile(values, 0.95))
+    result.insert("p99_$unit", percentile(values, 0.99))
+    result
+}
+
+// Sign-extend the low bits of the modular difference, including the 64-bit case.
+@overflow(wrap)
+priv fn tick_delta(tick: u64, anchor: u64, bits: u64) -> i64 {
+    if bits == 0 { return 0 }
+    let shift = 64u64 - bits
+    ((tick - anchor) << shift).to_i64() >> shift.to_i64()
+}
+
+@derive(Copy)
+priv struct GpuSpan { start: f64, end: f64, main: bool }
+
+priv fn gpu_gaps(mut spans: Vec<GpuSpan>) -> f64 {
+    if spans.is_empty() { return 0.0 }
+    let first = std.f64.MAX
+    let any_main = false
+    for span in spans {
+        if span.main {
+            any_main = true
+            first = std.num.min(first, span.start)
+        }
+    }
+    if any_main { spans.retain { s => s.main || s.start >= first - 1000.0 } }
+    spans.sort_by { a, b =>
+        if a.start < b.start { Ordering.Less } else if a.start > b.start { Ordering.Greater } else { Ordering.Equal }
+    }
+    let end = spans[0].start
+    let gaps = 0.0
+    for span in spans {
+        let gap = span.start - end
+        if gap > 0.0 && gap <= 1500.0 { gaps += gap }
+        end = std.num.max(end, span.end)
+    }
+    gaps
+}
+
+@derive(Copy)
+priv struct MeasuredDraw { us: f64 = 0.0, count: u64 = 0 }
+
+priv struct ProfileIndex {
+    uses: Map<u64, Vec<view ShaderUse>>
+    children: Map<u64, Vec<view ProfileEvent>>
+    work: Map<u64, Vec<view ProfileEvent>>
+}
+
+priv struct Programs {
+    ids: Map<(str, u64, str), u64> = Map.new()
+    rows: Vec<ShaderUse> = []
+}
+
+priv fn Programs.add(mut programs: Programs, s: ShaderUse, tag: view str, method: str, us: f64) {
+    let key = (tag.to_owned(), s.pipeline, method.clone())
+    let i = programs.ids.lookup(key) ?? programs.rows.len()
+    if i == programs.rows.len() {
+        programs.ids.insert(move key, i)
+        let row = s.clone()
+        row.event = .None
+        row.frame = .None
+        row.first_draw = .None
+        row.pass_tag = tag.to_owned()
+        row.attribution = method.clone()
+        row.gpu_us = us
+        programs.rows.push(move row)
+    } else {
+        programs.rows[i].gpu_us += us
+        programs.rows[i].draws += s.draws
+        programs.rows[i].dispatches += s.dispatches
+        programs.rows[i].indexed += s.indexed
+        programs.rows[i].vertices += s.vertices
+        programs.rows[i].indices += s.indices
+    }
+}
+
+priv fn pass_add(mut times: Map<str, f64>, tag: view str, us: f64) {
+    let i = times.ensure_str(tag, 0.0)
+    let values = times.values_view_mut()
+    values[i] += us
+}
+
+priv fn attribute_scope(index: ProfileIndex, e: ProfileEvent, uses: [view ShaderUse], tag: str,
+    mut times: Map<str, f64>, mut programs: Programs) {
+    let measured = Map.new<u64, MeasuredDraw>()
+    if index.children.get_view(e.event) is .Some(children) {
+        for child in children.view_of() {
+            if child.available == 0 { continue }
+            if index.uses.get_view(child.event) is .Some(rows) {
+                for row in rows.view_of() {
+                    let i = measured.ensure(row.pipeline, MeasuredDraw {})
+                    let values = measured.values_view_mut()
+                    values[i].us += child.gpu_us
+                    values[i].count += row.draws
+                }
+            }
+        }
+    }
+    let total = 0.0
+    for m in measured.values_view() { total += m.us }
+    let remaining = 0u64
+    let all = 0u64
+    let active = 0u64
+    for s in uses {
+        let n = s.draws + s.dispatches
+        if n == 0 { continue }
+        active += 1
+        all += n
+        let m = measured.lookup(s.pipeline) ?? MeasuredDraw {}
+        if n > m.count { remaining += n - m.count }
+    }
+    if active == 0 { pass_add(mut times, tag, e.gpu_us); return }
+    let denominator = if remaining > 0 { remaining } else { all }
+    let effects = EFFECTS
+    for s in uses {
+        let n = s.draws + s.dispatches
+        if n == 0 { continue }
+        let m = measured.lookup(s.pipeline) ?? MeasuredDraw {}
+        let weight = if remaining == 0 { n } else { n - std.num.min(n, m.count) }
+        let cost = if total > e.gpu_us { m.us * e.gpu_us / total } else {
+            m.us + (e.gpu_us - total) * weight.to_f64() / denominator.to_f64()
+        }
+        let method = if m.count == n { "draw" } else if active == 1 { "scope" } else { "estimated" }
+        let label: view str = if tag == MOTION && !motion_draw(s) { effects } else { tag }
+        pass_add(mut times, label, cost)
+        programs.add(s, label, method, cost)
+    }
+}
+priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: u64,
+    screen: (u64, u64), period: f64, stock: bool, mut programs: Programs) -> ProfileSample fails { DevError } {
+    let scene = screen
+    for e in events {
+        if e.op == "render" && e.depth_format == 129 && e.depth_samples > 1 &&
+            (e.format == 0 || e.format == 100) && e.w != 0 {
+            scene = (e.w, e.h)
+            break
+        }
+    }
+    let times = Map.with_capacity<str, f64>(BUCKETS.len())
+    for name in BUCKETS { times.insert(name.clone(), 0.0) }
+    let spans = Vec.with_capacity<GpuSpan>(events.len())
+    let anchor = if events.len() == 0 { 0u64 } else { events[0].start_tick ?? 0 }
+    let ordinal = 0u64
+    let previous = ""
+    let barriers = 0u64
+    let empty = Vec.new<view ShaderUse>()
+    for e in events {
+        if stock && e.op == "render" { ordinal += 1 }
+        let uses = if index.uses.get_view(e.event) is .Some(rows) { rows.view_of() } else { empty.view_of() }
+        let tag = classify_pass(e, uses, scene, previous, ordinal)
+        if tag != "Other" && tag != "Barriers" && tag != "Gaps" { previous = tag.clone() }
+        barriers += e.barriers ?? (if e.op == "barrier" { 1 } else { 0 })
+        if e.start_tick is .Some(tick) {
+            if e.bits > 64 { fail value_err("Invalid timestamp width") }
+            let start = tick_delta(tick, anchor, e.bits).to_f64() * period / 1000.0
+            spans.push(GpuSpan { start, end: start + e.gpu_us, main: e.op == "render" || e.op == "dispatch" })
+        }
+        attribute_scope(index, e, uses, tag, mut times, mut programs)
+    }
+    pass_add(mut times, "Gaps", gpu_gaps(mut spans))
+    let whole = 0.0
+    for v in times.values_view() { whole += v }
+    let non = whole - (times.lookup(MOTION) ?? 0.0) - (times.lookup(EFFECTS) ?? 0.0)
+    ProfileSample { frame, passes_us: move times, barriers, gpu_ms: whole / 1000.0,
+        non_r32_gpu_ms: std.num.max(0.0, non) / 1000.0 }
+}
+
+pub fn analyze_profile(data: ProfileData) -> ProfileAnalysis fails { DevError } {
+    let count = profile_field(data.meta, "frames") ?? 0
+    if count == 0 || count == std.u64.MAX { fail value_err("Burst contains no frames") }
+    let missing = profile_field(data.meta, "missing")
+    let valid = missing == .Some(0) && (profile_field(data.meta, "result") ?? 0) == 0 &&
+        (profile_field(data.meta, "skipped") ?? 0) == 0 && (profile_field(data.meta, "requested_frames") ?? count) == count &&
+        (profile_field(data.meta, "queries") ?? data.events.len() * 2) == data.events.len() * 2
+    let index = ProfileIndex {
+        uses: Map.with_capacity(std.num.min(data.events.len(), data.shaders.len())),
+        children: Map.new(), work: Map.with_capacity(std.num.min(count, data.events.len())),
+    }
+    let minimum = std.u64.MAX
+    for s in data.shaders {
+        let use_row: view ShaderUse = s
+        index.uses.push_entry(s.event ?? 0, use_row)
+    }
+    for e in data.events {
+        let ev: view ProfileEvent = e
+        if e.available == 0 { valid = false }
+        if e.parent != 0 {
+            index.children.push_entry(e.parent, ev)
+        } else if e.available != 0 {
+            index.work.push_entry(e.frame, ev)
+            minimum = std.num.min(minimum, e.frame)
+        }
+    }
+    let first = profile_field(data.meta, "first_frame") ?? (if minimum == std.u64.MAX { 0 } else { minimum })
+    let stock = (profile_field(data.meta, "stock_order") ?? 0) != 0
+    if first > std.u64.MAX - count { fail value_err("Invalid frame range") }
+    let period = if data.meta.get_view("period_ns") is .Some(v) && v is .Number(n) {
+        profile_float(n.text)?
+    } else {
+        for event in data.events {
+            if event.start_tick.is_some() && event.parent == 0 && event.available != 0 { fail value_err("Missing period_ns") }
+        }
+        0.0
+    }
+    let screens = Map.new<u64, (u64, u64)>()
+    for f in data.frames { screens.insert(f.frame, (f.swap_w, f.swap_h)) }
+    let programs = Programs {}
+    let samples = Vec.with_capacity<ProfileSample>(count)
+    let gpu = Vec.with_capacity<f64>(count)
+    let non = Vec.with_capacity<f64>(count)
+    let barriers = 0u64
+    let empty = Vec.new<view ProfileEvent>()
+    for frame in first..first + count {
+        let events = if index.work.get_view(frame) is .Some(rows) { rows.view_of() } else { empty.view_of() }
+        if events.len() == 0 { valid = false }
+        let screen = screens.lookup(frame) ?? (2560u64, 1440u64)
+        let sample = analyze_sample(index, events, frame, screen, period, stock, mut programs)?
+        gpu.push(sample.gpu_ms)
+        non.push(sample.non_r32_gpu_ms)
+        barriers += sample.barriers
+        samples.push(move sample)
+    }
+    let passes = Map.new<str, Map<str, f64>>()
+    let values = Vec.with_capacity<f64>(count)
+    for i in 0..BUCKETS.len() {
+        values.clear()
+        for sample in samples { values.push(sample.passes_us.values_view()[i]) }
+        passes.insert(BUCKETS[i].clone(), profile_stats(mut values, "us"))
+    }
+    let whole_frame = profile_stats(mut gpu, "ms")
+    let non_r32 = profile_stats(mut non, "ms")
+    let sample_shading_ok = valid && profile_field(data.audit, "sample_shading_draws") == .Some(0) &&
+        (profile_field(data.audit, "unknown_draws") ?? 0) == 0
+    ProfileAnalysis {
+        meta: data.meta.clone(), audit: data.audit.clone(), frames: count, per_frame: move samples,
+        shaders: move programs.rows, passes, gpu_ms: whole_frame.lookup("mean_ms") ?? 0.0,
+        non_r32_gpu_ms: non_r32.lookup("mean_ms") ?? 0.0, whole_frame, non_r32,
+        barriers_per_frame: barriers.to_f64() / count.to_f64(), missing,
+        zero_residual_ticks: missing == .Some(0), valid, sample_shading_ok,
+    }
+}
+
+pub fn analyze_profile_json(data: ProfileData) -> str fails { DevError } {
+    std.json.encode(analyze_profile(data)?)
+}

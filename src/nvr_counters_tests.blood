@@ -1,0 +1,136 @@
+namespace devbench
+
+priv const REPORT_FIXTURE: str = r#"
+warn: unrelated frame=100 mode=3
+NVR aoV3Lin4Hits=20 aoV3R16FullHits=15 aoV3Fallbacks=5 aoV3RejectMask=10
+NVR bloomOpt programs=1
+NVR coverage programs=5 fallback=1
+NVR UI distortion programs=3 fallback=0
+NVR shadow filter programs=2 draws=20 fallback=2
+NVR cascade mode=3 cascadeFastDraws=70 cascadeSafe9Draws=20 cascadeBaseDraws=10 cascadeFastFallback=4 cascadeC4Draws=70 draw=2 vertices=1 depth=5
+NVR cascade-strip uploads_ok=3 propagated=2 wiped_img2buf=1
+NVR ao=1 r16=24/6 contourFast=1 fused=18
+NVR post mode=11 r50=2/0 r14=40/0 r13=8/2
+NVR volume programs=2 draws=7 fallback=1 projected_shadow_draws=10
+NVR contour programs=3 draws=50 fallback=1
+NVR bilateral programs=5 draws=40 fallback=1 unverified=9
+NVR velocity programs=3 failures=0 effects=80 fallback=0 motionDiscard=1
+NVR particles programs=3 binds=34 failures=1
+NVR depth frames=3600 programs=14 failures=1 scopes=3600 binds=44000 indexed=10/20/30
+NVR R26 mask 6 active.
+NVR probe writers 10 readers 50 variants 6 attenuation 3 fallbacks 1.
+NieR compute changed 2, fallback 1.
+NieR per-pixel shading: 535 pipelines changed, 3 fallbacks.
+info: NVR graph frame=3600 clearFolds=2 clearMat=3 clearDropped=4 drFast=2 joinRelHeld=60 joinRelJoined=30 joinRelDrained=30
+info: NVR keep-layout hits=44 same=2 delayed=3 single=1
+info: NVR frame 3600 deferred-depth=7 direct-present=10 redirected=4/5/6
+info: NVR shadows=90/100 stencil-reuse=4 partial-resolves=5
+"#
+
+priv const DXVK_FIXTURE: str = r#"
+info: shadowSliceFrames=600 shadowSliceSkippedDraws=200 shadowSliceC2Hits=300 shadowSliceC3Hits=150 shadowSliceR10Patches=50 shadowSliceInvalidations=5 shadowSliceRejectMask=1 shadowSliceImmMask=2
+info: NVR shadowSeamlessHits=570 shadowDirect=600 frame=600
+info: windQueryIssued=500 windQueryCopied=420 windIndirectUsed=400 windRejectRole=1 windRejectMask=2
+info: seedOnceSkipped=500 seedOnceRejectMask=1
+info: NVR seedExtHits=100 frame=600
+info: NVR shadowSeamlessHits=870 shadowDirect=1200 frame=1200
+info: windQueryIssued=1000 windQueryCopied=840 windIndirectUsed=650 windRejectRole=1 windRejectMask=3
+info: seedOnceSkipped=650 seedOnceRejectMask=3
+info: NVR seedExtHits=150 frame=1200
+info: NVR shadowSeamlessHits=895 shadowDirect=1250 frame=1250
+"#
+
+priv const STDERR_FIXTURE: str = r#"
+NVR c2CoarseMode=1 c2CoarseDispatch=1 c2CoarseReaders=20 c2CoarseDispatches=600 c2CoarseFallbacks=1
+NVR c2CoarseMode=1 c2CoarseDispatch=1 c2CoarseReaders=21 c2CoarseDispatches=1200 c2CoarseFallbacks=3
+NVR probe writers 99 readers 20 variants 3 attenuation 4 fallbacks 1.
+"#
+
+test "counters parse renderer and positional reports" {
+    let doc = parse_counters(REPORT_FIXTURE)
+    let values = doc.totals
+    assert !values.contains("mode")
+    for item in [
+        ("depthIndexed", 60u64), ("depthSkinned", 30u64), ("cascadeDepth", 5u64),
+        ("cascadeStripUploadsOk", 3u64), ("cascadeStripWipedImg2buf", 1u64),
+        ("aoV3RejectMask", 16u64), ("r26Mask", 6u64), ("coveragePrograms", 5u64),
+        ("distortionPrograms", 3u64), ("volumeDraws", 7u64), ("shadowFilterPrograms", 2u64),
+        ("contourDraws", 50u64), ("postR16Fallback", 6u64), ("postR14Draws", 40u64),
+        ("postR50Draws", 2u64), ("perPixelChanged", 535u64), ("bilateralUnverified", 9u64),
+        ("projectedShadowDraws", 10u64), ("probeReaders", 50u64), ("keepLayoutHits", 44u64),
+        ("redirectedAccept", 5u64), ("deferredDepth", 7u64), ("shadowDirect", 90u64), ("computeFallback", 1u64),
+    ] { assert values.get(item.0)? == item.1 }
+    let rates = activation_rates(values)
+    assert rates.get("postR13")? == 0.8
+    assert rates.get("cascadeC4")? == 0.7
+    assert rates.get("particles")? == 0.75
+    assert rates.get("aoV3")? == 0.875
+    assert rates.get("joinRel")? == 0.5
+    assert rates.get("motionDiscard")? == 1.0
+    assert doc.snapshots[0].counters.get("depthRigid")? == 10
+    assert doc.snapshots[0].frame == 3600 && doc.snapshots.len() == 1
+    assert std.json.decode<CounterLog>(parse_counters_json(REPORT_FIXTURE))?.totals == values
+}
+
+test "counters merge snapshots without cross-zone interpolation or shutdown leakage" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/NieRAutomata_d3d11.log", DXVK_FIXTURE)?
+        std.sys.write_text("/game.log", STDERR_FIXTURE)?
+        let locations = Map.new<str, (u64, u64)>()
+        locations.insert("Desert", (0, 600))
+        locations.insert("Flooded", (600, 1200))
+        locations.insert("Short", (700, 750))
+        let doc = collect_counters(.Some("/NieRAutomata_d3d11.log"), .Some("/game.log"), locations)?
+        assert doc.totals.get("shadowDirect")? == 1250
+        assert doc.totals.get("probeWriters")? == 99
+        assert doc.locations.get("Desert")?.activation_rates.get("shadowSlice")? == 0.5
+        let delta = doc.locations.get("Flooded")?
+        assert delta.counters.get("seedOnceSkipped")? == 150
+        assert delta.counters.get("seedExtHits")? == 50
+        assert delta.counters.get("seedOnceRejectMask")? == 3
+        assert delta.counters.get("c2CoarseMode")? == 1
+        assert delta.counters.get("c2CoarseFallbacks")? == 2
+        assert std.f64.abs(delta.fallback_rates.get("c2Coarse")? - 2.0 / 602.0) < 1e-12
+        assert delta.activation_rates.get("shadowSeamless")? == 0.5
+        assert delta.activation_rates.get("windQuery")? == 0.5
+        assert delta.sampled_frames.get("c2CoarseDispatches")? == [600, 1200]
+        assert doc.locations.get("Short")?.counters.is_empty()
+        assert !delta.counters.contains("probeWriters")
+        assert !delta.fallback_rates.contains("seedOnce") && !delta.fallback_rates.contains("windQuery")
+        assert doc.snapshots[0].inferred.contains("seedOnceSkipped")
+        assert !doc.snapshots[0].inferred.contains("shadowDirect")
+        let json = collect_counters_json(.Some("/NieRAutomata_d3d11.log"), .Some("/game.log"), locations)?
+        assert std.json.decode<CounterReport>(json)?.totals == doc.totals
+        locations.insert("Empty", (42, 42))
+        assert (try collect_counters(.None, .None, locations)).is_err()
+    }
+}
+
+test "counter deltas preserve resets flags and unframed totals" {
+    let before = Map.new<str, u64>()
+    let after = Map.new<str, u64>()
+    before.insert("hits", 100)
+    after.insert("hits", 3)
+    assert counter_delta(before, after) == after
+    before.insert("featureMask", 2)
+    after.insert("featureMask", 7)
+    assert counter_delta(before, after).get("featureMask")? == 7
+    let doc = parse_counters(r#"NVR probe reader prepared, 11 paired pipelines
+NVR probe writer prepared, 7 paired pipelines
+NVR R26 mask 4 rejected
+NVR graph m_nierFrame=20 clearFolds=10 testMask=0xff
+NVR graph frame=10 clearFolds=5 testMask=abc
+NVR graph frame=30 clearFolds=1 testMask=2
+NVR graph clearFolds=100"#)
+    assert doc.totals.get("probeReaderPipelines")? == 11
+    assert doc.totals.get("probeWriterPipelines")? == 7
+    assert doc.totals.get("r26Rejected")? == 1
+    assert doc.totals.get("clearFolds")? == 100
+    assert doc.snapshots[0].frame == 10
+    assert doc.snapshots[0].counters.get("testMask")? == 2748
+    assert doc.snapshots[1].counters.get("testMask")? == 255
+    let zone = counter_window(doc.snapshots, 5, 30)
+    assert zone.counters.get("clearFolds")? == 6
+    assert zone.counters.get("testMask")? == 2
+    assert zone.sampled_frames.get("clearFolds")? == [10, 30]
+}

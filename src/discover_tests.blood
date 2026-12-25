@@ -1,0 +1,126 @@
+namespace devbench
+
+test "coverage scans complete real NVR source when available" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists(DEFAULT_SOURCE)? {
+            let catalog = NvrCoverageCatalog.scan(DEFAULT_SOURCE)?
+            let literal = Set.new<str>()
+            for sub in ["src", "bridge/shading/src"] {
+                for item in std.fs_ops.walk_dir(std.path.join(DEFAULT_SOURCE, sub))? {
+                    let path = item.path
+                    if !(path.ends_with(".hpp") || path.ends_with(".cpp") || path.ends_with(".inc")) { continue }
+                    let body = std.sys.Fs.read_text(path)?
+                    for token in body.split_views("\"") {
+                        if is_hex64(token) && to_lower_ascii(token.to_owned()) == token {
+                            let _ = literal.insert_str_view(token)
+                        }
+                    }
+                }
+            }
+            assert catalog.entries.len() == literal.len()
+            assert catalog.entries.len() >= 61
+            assert catalog.fingerprints.len() == 535
+            assert catalog.replay_only.len() == 2
+            for sha in catalog.replay_only.items_view() { assert catalog.r#match(sha, "", "").is_none() }
+            for i in 0..catalog.entries.len() {
+                let sha = catalog.entries.keys_view()[i]
+                assert literal.contains(sha)
+                let entry = catalog.entries.values_view()[i]
+                let file = std.path.join(DEFAULT_SOURCE, entry.file)
+                assert std.sys.Fs.read_text(file)?.contains(sha)
+                assert std.json.decode<Map<str, str>>(std.json.encode(entry))?.len() == 4
+            }
+            let .Some(pixel) = catalog.r#match("a".repeat(64), "045a9ae723a390cb", "") else { fail value_err("FNV not found") }
+            assert pixel.file == "bridge/shading/src/shaders.inc"
+            let .Some(probe) = catalog.r#match("f".repeat(64), "", "probe_reader") else { fail value_err("Probe reader not found") }
+            assert probe.pass_hint == "R26"
+            assert catalog.structural.contains("distortion_fs") && catalog.structural.contains("distortion_vs")
+            assert catalog.entries.get("dd5056e91c4218f5226096846b5a318fcfefa0c5483ea2ba048f08626177a93c")?.pass_hint == "C1"
+            assert catalog.entries.get("7713bf84f7d4e1ad1cb1c6ab032c2eb5a5b3e646a728d0c31a1af98b223cd5b2")?.pass_hint == MOTION
+        }
+    }
+}
+
+test "coverage conserves GPU time across stages and ranks repeated zones" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/nvr/src")?
+        std.sys.Fs.make_dir_all("/nvr/bridge/shading/src")?
+        let known = "a".repeat(64)
+        let shared = "b".repeat(64)
+        let rare = "c".repeat(64)
+        let local = "d".repeat(64)
+        std.sys.write_text("/nvr/src/material.hpp", "constexpr auto id=\"$known\";")?
+        std.sys.write_text("/nvr/bridge/shading/src/shaders.inc", "0x0123456789abcdefull,\n")?
+        let catalog = NvrCoverageCatalog.scan("/nvr")?
+        let desert: Vec<ShaderUse> = [
+            ShaderUse { vs_sha: .Some(known), fs_sha: .Some(shared.clone()), gpu_us: 100.0, draws: 10, pass_tag: "R26" },
+            ShaderUse { cs_sha: .Some(rare.clone()), gpu_us: 90.0, dispatches: 4, pass_tag: "C2" },
+            ShaderUse { fs_sha: .Some("f".repeat(64)), fs_fnv: .Some("0123456789abcdef"), gpu_us: 30.0, draws: 2, pass_tag: "R26" },
+        ]
+        let forest: Vec<ShaderUse> = [
+            ShaderUse { fs_sha: .Some(shared.clone()), gpu_us: 25.0, draws: 3, pass_tag: "R26" },
+            ShaderUse { fs_sha: .Some(local.clone()), gpu_us: 50.0, draws: 5, pass_tag: "R27" },
+        ]
+        let profiles = Map.new<str, Vec<CoverageProfile>>()
+        profiles.push_entry("Desert", .Shaders(move desert))
+        profiles.push_entry("Forest", .Shaders(forest.clone()))
+        profiles.push_entry("Forest", .Shaders(move forest))
+        let result = analyze_coverage(profiles, catalog)?
+        assert result.covered_shaders == 2 && result.uncovered_shaders == 3
+        assert result.covered_gpu_us == 80.0 && result.uncovered_gpu_us == 290.0
+        let zone = result.locations.get("Desert")?
+        assert zone.uncovered_gpu_us == 140.0
+        assert zone.uncovered_hotspots[0].sha256 == rare
+        let rows = result.uncovered_hotspots
+        assert rows.len() == 3
+        assert rows[0].sha256 == shared && rows[1].sha256 == local && rows[2].sha256 == rare
+        assert rows[0].draws == 16 && rows[0].zones == ["Desert", "Forest"]
+        assert !rows[0].zone_specific && rows[0].estimated
+        assert rows[0].coverage == "Uncovered"
+        assert rows[2].zone_specific && rows[2].dispatches == 4
+        assert rows[2].coverage == "Uncovered · zone-specific"
+        assert std.json.decode<CoverageAnalysis>(analyze_coverage_json(profiles, catalog)?)?.catalog_fnv64 == 1
+    }
+}
+
+test "coverage matches output names and excludes replay and overlong hashes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/nvr/src/nested")?
+        std.sys.Fs.make_dir_all("/nvr/tests")?
+        std.sys.Fs.make_dir_all("/nvr/bridge/shading/src")?
+        let replay = "B".repeat(64)
+        let output = "C".repeat(64)
+        let normal = "a".repeat(64)
+        std.sys.write_text("/nvr/src/nested/motion.h", "#ifdef NVR_REPLAY\n$replay\n#else\nshadowVS = \"$normal\";\n#endif")?
+        std.sys.write_text("/nvr/bridge/shading/src/r26.json", "\"${normal}f\"")?
+        std.sys.write_text("/nvr/tests/run.sh", "$output  motion_discard.spv\n")?
+        let catalog = NvrCoverageCatalog.scan("/nvr")?
+        assert catalog.entries.len() == 2
+        assert catalog.entries.get(normal)?.pass_hint == "R10"
+        assert catalog.r#match(replay, "", "").is_none()
+        assert catalog.outputs.get(to_lower_ascii(output))?.pass_hint == MOTION
+        let profiles = Map.new<str, Vec<CoverageProfile>>()
+        profiles.push_entry("park", .Shaders([ShaderUse { sha256: .Some("oops") }]))
+        assert (try analyze_coverage(profiles, catalog)).is_err()
+    }
+}
+
+test "coverage accepts paths raw bursts analyses and pre-attributed stages" {
+    provide { std.sys.MemFs } {
+        park_fixture()?
+        let data = load_profile("/captures/park.done", .None)?
+        let result = analyze_profile(data)?
+        let profiles = Map.new<str, Vec<CoverageProfile>>()
+        profiles.push_entry("first", .Path("/captures/park.done"))
+        profiles.push_entry("second", .Burst(move data))
+        profiles.push_entry("third", .Analysis(move result))
+        profiles.push_entry("fourth", .Shaders([ShaderUse {
+            sha256: .Some("A".repeat(64)), stage: "fs", gpu_us: 4.0, estimated: .Some(true),
+        }]))
+        let coverage = analyze_coverage(profiles, NvrCoverageCatalog {})?
+        assert coverage.uncovered_gpu_us == 232.0
+        assert coverage.uncovered_shaders == 4
+        assert coverage.locations.get("fourth")?.uncovered_hotspots[0].zones.len() == 4
+        assert coverage.locations.get("fourth")?.uncovered_hotspots[0].estimated
+    }
+}

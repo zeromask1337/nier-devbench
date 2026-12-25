@@ -1,0 +1,418 @@
+namespace devbench
+
+pub const DEFAULT_SOURCE: str = "/home/flippy/Projects/nier-vulkan-renderer"
+
+@derive(std.Json)
+pub struct CoverageEntry {
+    pub component: str
+    pub optimization_name: str
+    pub file: str
+    pub pass_hint: str
+}
+
+pub struct NvrCoverageCatalog {
+    pub source: str = DEFAULT_SOURCE
+    pub entries: Map<str, CoverageEntry> = Map.new()
+    pub fingerprints: Map<str, CoverageEntry> = Map.new()
+    pub structural: Map<str, CoverageEntry> = Map.new()
+    pub outputs: Map<str, CoverageEntry> = Map.new()
+    pub references: Map<str, Vec<CoverageEntry>> = Map.new()
+    pub replay_only: Set<str> = Set.new()
+}
+
+priv fn normalized_hex(key: view str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(key.len())
+    for i in 0..key.len() { bytes.push_byte(std.text.ascii_lower(key.byte(i))) }
+    bytes.into_str() ?? key.to_owned()
+}
+
+priv fn scan_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+priv fn scan_word(b: u8) -> bool { is_ascii_alnum(b) || b == '_' }
+
+priv fn skip_space(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && scan_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn decimal_end(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && is_ascii_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn motion_name(line: view str) -> str {
+    let pos = 0u64
+    while pos < line.len() {
+        let eq = line.find_byte_in(pos, line.len(), '=')
+        if eq == line.len() { break }
+        pos = eq + 1
+        let quote = skip_space(line, pos)
+        if quote == line.len() || line.byte(quote) != '"' { continue }
+        let end = eq
+        while end > 0 && scan_space(line.byte(end - 1)) { end -= 1 }
+        let start = end
+        while start > 0 && scan_word(line.byte(start - 1)) { start -= 1 }
+        if start < end { return line[start..end].clone() }
+    }
+    "fog composite"
+}
+
+priv fn reader_rank(line: view str) -> str {
+    for i in 0..line.len() {
+        if line.byte(i) != '"' { continue }
+        let comma = skip_space(line, i + 1)
+        if comma == line.len() || line.byte(comma) != ',' { continue }
+        let start = skip_space(line, comma + 1)
+        let end = decimal_end(line, start)
+        if end > start { return " ${line[start..end]}" }
+    }
+    ""
+}
+
+@derive(Copy)
+priv struct CatalogFile { relative: view str, stem: view str }
+
+priv fn coverage_entry(file: CatalogFile, sha: str, line: view str) -> CoverageEntry {
+    let stem = file.stem
+    let (name, hint) = match stem {
+        "material" => ("opaque depth", "R07"),
+        "coverage" => ("shadow cutout", "R09"),
+        "distortion" => ("UI distortion", "R53"),
+        "particles" => ("particle culling", EFFECTS),
+        "ao" => ("AO blur and upsample", AO),
+        "post" => ("depth AO", AO),
+        "contour" => ("contour and LUT reuse", "R50"),
+        "bloom" => ("adaptive bloom", BLOOM),
+        "shaders" => ("per-pixel shading", "R26"),
+        "r26" => ("compact material reader", "R26"),
+        "packing" => ("compact probe reader", "R26"),
+        "scan" => ("short loop", "C2"),
+        "point_words" => ("point light writer", "C1"),
+        "tile_words" => ("tiled probes", "C2"),
+        "compute" => ("compute replacement", "C2"),
+        "motion" => ("screen pass", EFFECTS),
+        _ => (stem.to_owned(), "Other"),
+    }
+    let sig = signature_hint(sha)
+    if !sig.is_empty() { hint = move sig }
+    if stem == "motion" {
+        name = motion_name(line)
+        if name == "shadowVS" { hint = "R10" }
+        if name == "screenVS" { hint = "Other" }
+    }
+    if stem == "compute" && hint == "C1" { name = "point light writer" }
+    if stem == "r26" { name.push(reader_rank(line)) }
+    CoverageEntry { component: if file.relative.starts_with("bridge/") { "nier" } else { "nvr" },
+        optimization_name: move name, file: file.relative.to_owned(), pass_hint: move hint }
+}
+
+priv fn scan_outputs(mut catalog: NvrCoverageCatalog, body: str) {
+    let i = 0u64
+    while i + 64 < body.len() {
+        if !is_ascii_hex(body.byte(i)) { i += 1; continue }
+        let start = i
+        while i < body.len() && is_ascii_hex(body.byte(i)) { i += 1 }
+        if i - start < 64 || i == body.len() || !scan_space(body.byte(i)) { continue }
+        let file = skip_space(body, i)
+        let end = file
+        while end < body.len() && !scan_space(body.byte(end)) { end += 1 }
+        let token = body[file..end].clone()
+        let suffix = to_lower_ascii(token).rfind(".spv") ?? 0
+        if suffix == 0 { continue }
+        let name = token[0..suffix + 4].clone()
+        let hint = if name.contains("motion") { MOTION } else if name.contains("cascade") { "R10" }
+            else if name.contains("bloom") { BLOOM } else if name.contains("tiles") { "C2" } else { "Other" }
+        catalog.outputs.insert(normalized_hex(body[i - 64..i]), CoverageEntry {
+            component: "nvr-output", optimization_name: move name, file: "tests/run.sh", pass_hint: move hint })
+    }
+}
+
+priv fn scan_fingerprints(mut catalog: NvrCoverageCatalog, file: CatalogFile, body: str) {
+    let pos = 0u64
+    while pos + 18 <= body.len() {
+        let i = body.find_byte_in(pos, body.len(), '0')
+        if i + 18 > body.len() { break }
+        pos = i + 1
+        if body.byte(i + 1) != 'x' && body.byte(i + 1) != 'X' { continue }
+        let end = i + 2
+        while end < i + 18 && is_ascii_hex(body.byte(end)) { end += 1 }
+        if end != i + 18 { continue }
+        let tail = end
+        while tail < body.len() && scan_word(body.byte(tail)) { tail += 1 }
+        let suffix = normalized_hex(body[end..tail])
+        if suffix != "" && suffix != "ull" && suffix != "ul" && suffix != "llu" { continue }
+        catalog.fingerprints.insert(normalized_hex(body[i + 2..end]), coverage_entry(file, "", ""))
+        pos = tail
+    }
+}
+
+priv fn scan_source(mut catalog: NvrCoverageCatalog, relative: str, body: str) {
+    let file = std.path.file_name(relative) ?? relative.clone()
+    let stem = file[0..(file.rfind(".") ?? file.len())].clone()
+    let source = CatalogFile { relative, stem }
+    if file == "shaders.inc" { scan_fingerprints(mut catalog, source, body) }
+    if file == "packing.hpp" && body.contains("readers(") {
+        catalog.structural.insert("probe_reader", coverage_entry(source, "", ""))
+    }
+    if file == "distortion.hpp" && body.contains("idOperand") {
+        for stage in ["vs", "fs"] {
+            catalog.structural.insert("distortion_$stage", coverage_entry(source, "", ""))
+        }
+    }
+    let replay = false
+    for line in body.lines_views() {
+        if line.trim_view() == "#ifdef NVR_REPLAY" { replay = true }
+        else if line.starts_with("#endif") || line.starts_with("#else") { replay = false }
+        let i = 0u64
+        while i + 64 <= line.len() {
+            if !is_ascii_hex(line.byte(i)) { i += 1; continue }
+            let start = i
+            while i < line.len() && is_ascii_hex(line.byte(i)) { i += 1 }
+            if i - start != 64 { continue }
+            let sha = normalized_hex(line[start..i])
+            let entry = coverage_entry(source, sha, line)
+            if replay { let _ = catalog.replay_only.insert_str_view(sha) }
+            if !catalog.entries.contains(sha) { catalog.entries.insert_str_view(sha, entry.clone()) }
+            catalog.references.push_entry(move sha, move entry)
+        }
+    }
+}
+
+priv fn catalog_files(source: str, sub: str, mut paths: Vec<str>) needs { std.sys.Fs } fails { DevError } {
+    let root = std.path.join(source, sub)
+    let entries = std.sys.Fs.list(root) catch { _ => fail err("FileNotFoundError", root) }
+    for item in entries {
+        let path = std.path.join(sub, item.name)
+        if item.kind == .Dir { catalog_files(source, path, mut paths)? }
+        else if path.ends_with(".hpp") || path.ends_with(".cpp") || path.ends_with(".h") ||
+            path.ends_with(".inc") || path.ends_with(".json") { paths.push(move path) }
+    }
+}
+
+pub fn NvrCoverageCatalog.scan(source: str) -> NvrCoverageCatalog needs { std.sys.Fs } fails { DevError } {
+    let catalog = NvrCoverageCatalog { source: source.clone() }
+    let run = std.path.join(source, "tests/run.sh")
+    if (std.sys.Fs.exists(run) catch { _ => fail io_err("Cannot stat $run") }) {
+        scan_outputs(mut catalog, profile_text(run)?)
+    }
+    for sub in ["src", "bridge/shading/src"] {
+        let paths = Vec.new<str>()
+        catalog_files(source, sub, mut paths)?
+        paths.sort()
+        for path in paths { scan_source(mut catalog, path, profile_text(std.path.join(source, path))?) }
+    }
+    catalog
+}
+
+pub fn NvrCoverageCatalog.r#match(catalog: NvrCoverageCatalog, sha: str, fnv: str, matcher: str) -> Option<view CoverageEntry> from { catalog } {
+    lookup_shader(catalog, sha.ascii_lower_str(), fnv, matcher)
+}
+
+priv fn lookup_shader(catalog: NvrCoverageCatalog, key: str, fnv: view str, matcher: view str) -> Option<view CoverageEntry> from { catalog } {
+    if !catalog.replay_only.contains(key) && catalog.entries.get_view(key) is .Some(entry) { return .Some(entry) }
+    if catalog.outputs.get_view(key) is .Some(entry) { return .Some(entry) }
+    let fingerprint = normalized_hex(fnv)
+    let start = if fingerprint.starts_with("0x") { 2u64 } else { 0u64 }
+    if catalog.fingerprints.get_view_str(fingerprint[start..fingerprint.len()]) is .Some(entry) { return .Some(entry) }
+    catalog.structural.get_view(matcher)
+}
+
+pub enum CoverageProfile {
+    Path { path: str }
+    Burst { data: ProfileData }
+    Analysis { result: ProfileAnalysis }
+    Shaders { rows: Vec<ShaderUse> }
+}
+
+@derive(std.Json)
+pub struct ShaderHotspot {
+    pub sha256: str
+    pub stage: str
+    pub covered: bool = false
+    pub gpu_us: f64 = 0.0
+    pub draws: u64 = 0
+    pub dispatches: u64 = 0
+    pub estimated: bool = false
+    pub passes: Map<str, f64> = Map.new()
+    pub pass_tag: str = "Other"
+    pub zones: Vec<str> = []
+    pub zone_specific: bool = false
+    pub coverage: str = "Uncovered"
+}
+
+@derive(std.Json)
+pub struct CoverageSummary {
+    pub uncovered_hotspots: Vec<ShaderHotspot> = []
+    pub covered_shaders: u64 = 0
+    pub uncovered_shaders: u64 = 0
+    pub covered_gpu_us: f64 = 0.0
+    pub uncovered_gpu_us: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CoverageAnalysis {
+    pub uncovered_hotspots: Vec<ShaderHotspot>
+    pub covered_shaders: u64
+    pub uncovered_shaders: u64
+    pub covered_gpu_us: f64
+    pub uncovered_gpu_us: f64
+    pub locations: Map<str, CoverageSummary>
+    pub attribution: str = "Draw-weighted scope or measured draw time, divided equally among known stages"
+    pub catalog_sha256: u64
+    pub catalog_fnv64: u64
+}
+
+priv struct CoverageCounts {
+    combined: Map<str, ShaderHotspot> = Map.new()
+    local: Map<str, Map<str, ShaderHotspot>> = Map.new()
+    zones: Map<str, Set<str>> = Map.new()
+}
+
+priv fn accumulate_cost(mut dest: Map<str, ShaderHotspot>, sha: str, stage: view str,
+    row: ShaderUse, cost: f64, covered: bool, estimated: bool) {
+    let i = dest.index_of_str_opt(sha) ?? dest.len()
+    if i == dest.len() {
+        dest.insert_str_view(sha, ShaderHotspot { sha256: sha.clone(), stage: stage.to_owned() })
+    }
+    let items = dest.values_view_mut()
+    items[i].covered = items[i].covered || covered
+    items[i].gpu_us += cost
+    items[i].draws += row.draws
+    items[i].dispatches += row.dispatches
+    items[i].estimated = items[i].estimated || estimated
+    pass_add(mut items[i].passes, row.pass_tag, cost)
+}
+
+@derive(Copy)
+priv struct ShaderStage {
+    digest: view str
+    stage: view str
+    fnv: view str
+    matcher: view str
+}
+
+priv fn stage_cost(mut totals: CoverageCounts, zone: u64, catalog: NvrCoverageCatalog, row: ShaderUse,
+    input: ShaderStage, count: u64) fails { DevError } {
+    let sha = normalized_hex(input.digest)
+    if !is_hex64(sha) { fail value_err("Invalid shader SHA-256 '$sha'") }
+    let i = totals.zones.ensure_str(sha, Set.new())
+    let zones = totals.zones.values_view_mut()
+    let _ = zones[i].insert_str_view(totals.local.keys_view()[zone])
+    let covered = lookup_shader(catalog, sha, input.fnv, input.matcher).is_some()
+    let estimated = if row.sha256.is_some() { row.estimated ?? false } else { count > 1 || row.attribution == "estimated" }
+    let cost = row.gpu_us / count.to_f64()
+    let local = totals.local.values_view_mut()
+    accumulate_cost(mut local[zone], sha, input.stage, row, cost, covered, estimated)
+    accumulate_cost(mut totals.combined, sha, input.stage, row, cost, covered, estimated)
+}
+
+priv fn stage_string(opt: Option<str>) -> view str {
+    if opt is .Some(s) { return s }
+    ""
+}
+
+priv fn profile_costs(mut totals: CoverageCounts, zone: u64, catalog: NvrCoverageCatalog, rows: [ShaderUse]) fails { DevError } {
+    for row in rows {
+        if row.sha256 is .Some(sha) {
+            stage_cost(mut totals, zone, catalog, row, ShaderStage {
+                digest: sha, stage: row.stage, fnv: row.fnv, matcher: row.matcher,
+            }, 1)?
+            continue
+        }
+        let count = 0u64
+        if !stage_string(row.vs_sha).is_empty() { count += 1 }
+        if !stage_string(row.fs_sha).is_empty() { count += 1 }
+        if !stage_string(row.cs_sha).is_empty() { count += 1 }
+        if row.vs_sha is .Some(s) && !s.is_empty() {
+            stage_cost(mut totals, zone, catalog, row, ShaderStage {
+                digest: s, stage: "vs", fnv: stage_string(row.vs_fnv), matcher: stage_string(row.vs_match),
+            }, count)?
+        }
+        if row.fs_sha is .Some(s) && !s.is_empty() {
+            stage_cost(mut totals, zone, catalog, row, ShaderStage {
+                digest: s, stage: "fs", fnv: stage_string(row.fs_fnv), matcher: stage_string(row.fs_match),
+            }, count)?
+        }
+        if row.cs_sha is .Some(s) && !s.is_empty() {
+            stage_cost(mut totals, zone, catalog, row, ShaderStage {
+                digest: s, stage: "cs", fnv: stage_string(row.cs_fnv), matcher: stage_string(row.cs_match),
+            }, count)?
+        }
+    }
+}
+
+priv fn hotspot_order(a: ShaderHotspot, b: ShaderHotspot) -> Ordering {
+    if a.gpu_us > b.gpu_us { return .Less }
+    if a.gpu_us < b.gpu_us { return .Greater }
+    let left = a.draws + a.dispatches
+    let right = b.draws + b.dispatches
+    if left > right { return .Less }
+    if left < right { return .Greater }
+    std.text.cmp(a.sha256, b.sha256)
+}
+
+priv fn coverage_summary(move rows: Map<str, ShaderHotspot>, zones: Map<str, Set<str>>) -> CoverageSummary {
+    let summary = CoverageSummary {}
+    let entries = rows.into_entries()
+    for entry in move entries {
+        let row = move entry.1
+        if row.covered {
+            summary.covered_shaders += 1
+            summary.covered_gpu_us += row.gpu_us
+            continue
+        }
+        summary.uncovered_shaders += 1
+        summary.uncovered_gpu_us += row.gpu_us
+        if zones.get_view(row.sha256) is .Some(found) { row.zones = found.items() }
+        row.zones.sort()
+        row.zone_specific = row.zones.len() == 1
+        if row.zone_specific { row.coverage = "Uncovered · zone-specific" }
+        let best = 0u64
+        let costs = row.passes.values_view()
+        for i in 1..costs.len() { if costs[i] > costs[best] { best = i } }
+        row.pass_tag = row.passes.keys_view()[best].clone()
+        summary.uncovered_hotspots.push(move row)
+    }
+    summary.uncovered_hotspots.sort_by { a, b => hotspot_order(a, b) }
+    summary
+}
+
+pub fn analyze_coverage(profiles: Map<str, Vec<CoverageProfile>>, catalog: NvrCoverageCatalog)
+    -> CoverageAnalysis needs { std.sys.Fs } fails { DevError } {
+    let totals = CoverageCounts {}
+    for i in 0..profiles.len() {
+        totals.local.insert_str_view(profiles.keys_view()[i], Map.new())
+        for profile in profiles.values_view()[i] {
+            match profile {
+                .Path(path) => {
+                    let result = analyze_profile(load_profile(path, .None)?)?
+                    profile_costs(mut totals, i, catalog, result.shaders)?
+                },
+                .Burst(data) => {
+                    let result = analyze_profile(data)?
+                    profile_costs(mut totals, i, catalog, result.shaders)?
+                },
+                .Analysis(result) => profile_costs(mut totals, i, catalog, result.shaders)?,
+                .Shaders(rows) => profile_costs(mut totals, i, catalog, rows)?,
+            }
+        }
+    }
+    let combined = coverage_summary(move totals.combined, totals.zones)
+    let locations = Map.new<str, CoverageSummary>()
+    let local = totals.local.into_entries()
+    for pair in move local {
+        locations.insert(move pair.0, coverage_summary(move pair.1, totals.zones))
+    }
+    CoverageAnalysis {
+        uncovered_hotspots: move combined.uncovered_hotspots, covered_shaders: combined.covered_shaders,
+        uncovered_shaders: combined.uncovered_shaders, covered_gpu_us: combined.covered_gpu_us,
+        uncovered_gpu_us: combined.uncovered_gpu_us, locations, catalog_sha256: catalog.entries.len(),
+        catalog_fnv64: catalog.fingerprints.len(),
+    }
+}
+
+pub fn analyze_coverage_json(profiles: Map<str, Vec<CoverageProfile>>, catalog: NvrCoverageCatalog)
+    -> str needs { std.sys.Fs } fails { DevError } {
+    std.json.encode(analyze_coverage(profiles, catalog)?)
+}
