@@ -67,6 +67,7 @@ priv enum AnalysisCommand {
 priv struct BenchmarkArgs {
     @cli.Command(value_name: "all|ID,ID,...") locations: str
     @cli.Command(value_name: "DIR") out: Option<str>
+    @cli.Command(value_name: "KEY=VAL") opt: Vec<str>
 }
 
 @derive(cli.Command)
@@ -94,6 +95,7 @@ priv enum DevCommand {
         profile: bool
         capture: bool
         vvl: bool
+        @cli.Command(value_name: "KEY=VAL") opt: Vec<str>
     }
     /// Benchmark a build across locations
     Sweep { build: str, run: BenchmarkArgs, timing: TimingArgs, profile: bool, capture: bool }
@@ -104,6 +106,8 @@ priv enum DevCommand {
         @cli.Command(default: "2") pairs: u64
         run: BenchmarkArgs
         timing: TimingArgs
+        @cli.Command(value_name: "KEY=VAL") opt_a: Vec<str>
+        @cli.Command(value_name: "KEY=VAL") opt_b: Vec<str>
     }
     /// Rank shaders missing NVR coverage
     Discover { @cli.Command(default: "stock") build: str, run: BenchmarkArgs }
@@ -365,9 +369,29 @@ priv fn measure(client: CompanionClient, ctl: ProfilerControl, mode: str, second
     }
 }
 
+priv fn add_opt_items(mut out: Map<str, str>, items: Vec<str>) fails { DevError } {
+    for item in items {
+        let eq = item.find("=") ?? fail value_err("Expected KEY=VAL renderer option, got '$item'")
+        let key = item[0..eq].trim().clone()
+        let val = item[eq + 1..item.len()].clone()
+        if !key.starts_with("NIER_") || key.len() <= 5 {
+            fail value_err("Invalid renderer option '$key' (expected NIER_*)")
+        }
+        out.insert(move key, move val)
+    }
+}
+
+priv fn parse_opt_map(base: Vec<str>, extra: Vec<str> = []) -> Map<str, str> fails { DevError } {
+    let out = Map.new<str, str>()
+    add_opt_items(mut out, base)?
+    add_opt_items(mut out, extra)?
+    out
+}
+
 priv struct BenchmarkPlan {
     command: str
     builds: Vec<str>
+    arm_options: Vec<Map<str, str>> = []
     repeats: u64 = 1
     locations: Vec<str>
     motions: Vec<str> = ["still"]
@@ -579,9 +603,11 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
     let summary = RunSummary { command: plan.command.clone() }
     let manager = SessionManager { paths: paths.clone() }
-    let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl" }
     for _ in 0..plan.repeats {
-        for build in plan.builds {
+        for idx in 0..plan.builds.len() {
+            let build = plan.builds[idx]
+            let options = if idx < plan.arm_options.len() { plan.arm_options[idx].clone() } else { Map.new() }
+            let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl", options }
             let first = summary.results.len()
             let session = start(mut manager, build, opts)?
             let collected = collect(session, mut summary)
@@ -608,16 +634,20 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
 
 priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: RunnerPaths)
     -> BenchmarkPlan needs { std.sys.Clock } fails { DevError } {
-    let (name, args, builds): (str, BenchmarkArgs, Vec<str>) = match cmd {
-        .Sweep { run, build, .. } => ("sweep", run.clone(), [build.clone()]),
-        .Abba { run, a, b, .. } => ("abba", run.clone(), [a.clone(), b.clone(), b.clone(), a.clone()]),
-        .Discover { run, build } => ("discover", run.clone(), [build.clone()]),
-        .Vvl { run, build } => ("vvl", run.clone(), [build.clone()]),
+    let (name, args, builds, arm_options): (str, BenchmarkArgs, Vec<str>, Vec<Map<str, str>>) = match cmd {
+        .Sweep { run, build, .. } => ("sweep", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
+        .Abba { run, a, b, opt_a, opt_b, .. } => {
+            let oa = parse_opt_map(run.opt, opt_a)?
+            let ob = parse_opt_map(run.opt, opt_b)?
+            ("abba", run.clone(), [a.clone(), b.clone(), b.clone(), a.clone()], [oa.clone(), ob.clone(), ob, oa])
+        },
+        .Discover { run, build } => ("discover", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
+        .Vvl { run, build } => ("vvl", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
         _ => fail value_err("Expected a benchmark command"),
     }
     let ids = if args.locations == "all" { catalog.keys() } else { args.locations.split(",") }
     let plan = BenchmarkPlan {
-        command: name.clone(), builds, locations: ids,
+        command: name.clone(), builds, arm_options, locations: ids,
         out: args.out ?? "${paths.state_root}/runs/$name-${std.time.wall_ns()}",
         profile: name == "discover",
     }
@@ -651,10 +681,11 @@ priv fn dispatch(cmd: DevCommand) -> str
         .State => CompanionClient.new()?.state()?.encode(),
         .Camera(action) => camera_command(CompanionClient.new()?, action)?.encode(),
         .Warp { location, pos } => warp_location(CompanionClient.new()?, get_location(location)?, pos)?.encode(),
-        .Session { action, build, profile, capture, vvl } => {
+        .Session { action, build, profile, capture, vvl, opt } => {
             let manager = SessionManager { paths: cli_paths() }
+            let options = parse_opt_map(opt)?
             match action {
-                .Start => std.json.encode(manager.start(build, StartOptions { profile, capture, vvl })?),
+                .Start => std.json.encode(manager.start(build, StartOptions { profile, capture, vvl, options })?),
                 .Stop => std.json.encode(manager.stop()?),
                 .Status => std.json.encode(manager.status()?),
             }

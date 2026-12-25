@@ -310,6 +310,13 @@ priv fn proxy_name(path: str) -> str fails { DevError } {
     name
 }
 
+priv fn fsr_needs_menu(options: Map<str, str>) -> bool {
+    if options.get_view("NIER_FSR") is .Some(mode) {
+        return runner_has(["native-aa", "quality", "balanced", "performance", "ultra-performance"], mode)
+    }
+    false
+}
+
 priv fn renderer_key(key: str) -> bool {
     if !key.starts_with("NIER_") || key.len() <= 5 { return false }
     for i in 5..key.len() {
@@ -396,8 +403,10 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
         env.insert("DEVBENCH_IPC_PORT", "${session.ipc_port}")
         env.insert("DEVBENCH_CTRL_LOG", "Z:$logs/companion.log")
         if !stock {
-            // The companion checks the original Steam PE image.
-            env.insert("NIER_FSR_MENU", "0")
+            // Keep the unpatched Steam PE image unless an active FSR preset or explicit NIER_FSR_MENU requests the menu patch.
+            if !opts.options.contains_str("NIER_FSR_MENU") {
+                env.insert("NIER_FSR_MENU", if fsr_needs_menu(opts.options) { "1" } else { "0" })
+            }
             argv.push("bash")
             argv.push("-ec")
             argv.push(r#"cp -- "$1" ./; shift; exec "$@""#)
@@ -1078,7 +1087,7 @@ priv fn new_session(build: str, opts: StartOptions, proxy: Option<str>, paths: R
         vvl: opts.vvl || (opts.syncval ?? false) }
 }
 
-priv fn prepare_work(session: SessionInfo, source: Option<str>, paths: RunnerPaths)
+priv fn prepare_work(session: SessionInfo, source: Option<str>, options: Map<str, str>, paths: RunnerPaths)
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     let work = session.work_dir.clone()
     make_dirs(work)?
@@ -1086,7 +1095,13 @@ priv fn prepare_work(session: SessionInfo, source: Option<str>, paths: RunnerPat
     let _ = checked_run(runner_command(["cp", "--reflink=auto", "--", paths.exe.clone(), "$work/$name"], "", Map.new()))?
     for item in ["data", "steam_api64.dll"] { host_symlink("${paths.game}/$item", "$work/$item")? }
     if source is .Some(src) {
-        copy_runtime(src, "${paths.state_root}/sessions/${session.id}/nvr", .None, .None, paths.live)?
+        let nvr_dir = "${paths.state_root}/sessions/${session.id}/nvr"
+        copy_runtime(src, nvr_dir, .None, .None, paths.live)?
+        if fsr_needs_menu(options) {
+            if options.get_view("NIER_FSR") is .Some(mode) {
+                std.sys.write_text("$nvr_dir/fsr-mode.txt", mode.to_owned()) catch { e => fail io_to_dev(e) }
+            }
+        }
     } else if session.highfps {
         for item in FPS_FILES {
             let leaf = std.path.file_name(item) ?? ""
@@ -1110,7 +1125,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     prepare_prefix(opts.high, paths)?
     session.prefix_ready = true
     save_session(session, paths)?
-    prepare_work(session, source, paths)?
+    prepare_work(session, source, opts.options, paths)?
     let audio = AudioSinkGuard.new(session.id)?
     let started = try SessionRuntime.audio_start(mut audio)
     session.sink_module_id = audio.module_id
