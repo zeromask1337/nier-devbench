@@ -1,5 +1,6 @@
 Package {
     name: "devbench"
+    version: "0.2.0"
     entry: "devbench.main"
     deps: [
         Dep { name: "image", source: .Blood }
