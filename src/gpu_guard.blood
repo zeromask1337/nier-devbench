@@ -1,0 +1,386 @@
+namespace devbench
+
+@derive(Copy, std.Json)
+pub struct NvmlSample {
+    mono_ns: i64 = 0
+    gpu_pct: u32 = 0
+    mem_busy_pct: u32 = 0
+    vram_mib: u64 = 0
+    core_mhz: u32
+    mem_mhz: u32
+    temp_c: u32 = 0
+    power_w: f64 = 0.0
+    pstate: u32
+    throttle_mask: u64
+    probe_ns: i64 = 0
+}
+
+pub linear struct NvmlSampler { priv handle: u64 }
+
+pub fn NvmlSampler.open(index: u32 = 0) -> NvmlSampler needs { HostBridge } fails { DevError } {
+    let handle = HostBridge.nvml_open(index)
+    if handle == 0 { fail runtime_err("NVML initialization failed for GPU $index") }
+    NvmlSampler { handle }
+}
+
+pub fn NvmlSampler.close(move s: NvmlSampler) needs { HostBridge } {
+    let NvmlSampler { handle } = move s
+    HostBridge.nvml_close(handle)
+}
+
+pub fn NvmlSampler.read(s: NvmlSampler) -> NvmlSample needs { HostBridge } fails { DevError } {
+    let raw = empty_nvml()
+    if HostBridge.nvml_read(s.handle, mut raw) != 0 { fail runtime_err("NVML read failed") }
+    decode_nvml(raw)
+}
+
+priv fn empty_nvml() -> HostNvmlSample {
+    HostNvmlSample {
+        mono_ns: 0, gpu_pct: 0, mem_busy_pct: 0, vram_mib: 0, core_mhz: 0, mem_mhz: 0,
+        temp_c: 0, power_mw: 0, pstate: 0, throttle_mask: 0, probe_ns: 0,
+    }
+}
+
+priv fn decode_nvml(raw: HostNvmlSample) -> NvmlSample {
+    NvmlSample {
+        mono_ns: raw.mono_ns, gpu_pct: raw.gpu_pct, mem_busy_pct: raw.mem_busy_pct,
+        vram_mib: raw.vram_mib, core_mhz: raw.core_mhz, mem_mhz: raw.mem_mhz,
+        temp_c: raw.temp_c, power_w: raw.power_mw.to_f64() / 1000.0, pstate: raw.pstate,
+        throttle_mask: raw.throttle_mask, probe_ns: raw.probe_ns,
+    }
+}
+
+@derive(std.Json, std.Eq)
+pub struct PmonEntry { pid: i64, sm: i64, mem: i64, command: str }
+
+priv fn pmon_number(field: str) -> i64 fails { DevError } {
+    std.num.parse_i64(field) ?? fail value_err("Invalid pmon number $field")
+}
+
+// Split only the column separators. Keep the final command and its arguments intact.
+priv fn pmon_fields(line: str, count: u64) -> Vec<str> {
+    let fields = Vec.new<str>()
+    let start = 0u64
+    while start < line.len() {
+        if std.text.is_ascii_space(line.byte(start)) {
+            start += 1
+            continue
+        }
+        let end = start
+        if fields.len() + 1 == count {
+            end = line.len()
+        } else {
+            while end < line.len() && !std.text.is_ascii_space(line.byte(end)) { end += 1 }
+        }
+        fields.push(line[start..end].clone())
+        start = end
+    }
+    fields
+}
+
+pub fn parse_pmon(output: str, ignore_pids: Vec<i64> = [], index: i64 = 0) -> Vec<PmonEntry> fails { DevError } {
+    let columns = Vec.new<str>()
+    let active = Vec.new<PmonEntry>()
+    let seen = false
+    for raw in output.lines() {
+        let line = raw.trim()
+        if line.starts_with("#") {
+            let header = line[1..line.len()].split_whitespace()
+            if header.len() >= 2 && header[0] == "gpu" && header[1] == "pid" { columns = move header }
+            continue
+        }
+        if line.is_empty() { continue }
+        let sm_col = columns.find_index { key => key == "sm" } ?? fail value_err("Missing pmon utilization columns")
+        let mem_col = columns.find_index { key => key == "mem" } ?? fail value_err("Missing pmon utilization columns")
+        let cmd_col = columns.find_index { key => key == "command" } ?? fail value_err("Missing pmon utilization columns")
+        let fields = pmon_fields(line, columns.len())
+        if fields.len() != columns.len() { fail value_err("Invalid pmon row '$line'") }
+        if pmon_number(fields[0])? != index { continue }
+        seen = true
+        if fields[1] == "-" { continue }
+        let pid = pmon_number(fields[1])?
+        let sm = if fields[sm_col] == "-" { 0i64 } else { pmon_number(fields[sm_col])? }
+        let mem = if fields[mem_col] == "-" { 0i64 } else { pmon_number(fields[mem_col])? }
+        if (sm > 0 || mem > 0) && std.slice.find_index(ignore_pids, { p => p == pid }).is_none() {
+            active.push(PmonEntry { pid, sm, mem, command: fields[cmd_col].clone() })
+        }
+    }
+    if !seen { fail value_err("No pmon rows for GPU $index") }
+    active
+}
+
+pub fn sample_pmon(ignore_pids: Vec<i64> = [], index: i64 = 0) -> Vec<PmonEntry>
+    needs { std.sys.Process } fails { DevError } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["pmon", "-c", "1"]
+    cmd.timeout_ns = 8000000000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail runtime_err("nvidia-smi pmon: ${output.stderr}"),
+        e => fail io_to_dev(e),
+    }
+    parse_pmon(output.stdout, ignore_pids, index)?
+}
+
+pub const COMPILERS: [str; 18] = [
+    "cc1plus", "cc1", "clang++", "clang", "rustc", "ld.lld", "ninja", "glslangValidato",
+    "glslangValidator", "x86_64-w64-ming", "lto1", "ld.gold", "g++", "gcc", "ld", "ld.bfd", "glslang", "glslc",
+]
+
+pub fn active_compilers() -> Vec<str> needs { std.sys.Fs } fails { DevError } {
+    let found = Vec.new<str>()
+    let entries = std.sys.Fs.list("/proc") catch { e => fail io_to_dev(e) }
+    for entry in entries {
+        let pid = entry.name
+        let number: Option<u64> = try std.num.parse_u64(pid)
+        if number.is_none() { continue }
+        let text = std.sys.Fs.read_text("/proc/$pid/comm") catch {
+            std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Denied, .. } |
+                std.sys.IoError { kind: .Other { code: 3 }, .. } | std.Malformed { .. } => continue,
+            e => fail io_to_dev(e),
+        }
+        let name = text.trim()
+        if std.slice.find_index(COMPILERS, { s => s == name }).is_some() { found.push("$pid $name") }
+    }
+    found.sort()
+    found
+}
+
+pub fn lock_path() -> str needs { std.sys.Env, HostBridge } {
+    let override = std.sys.Env.var("NVR_BENCH_LOCK") ?? ""
+    if !override.is_empty() { return override }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/${HostBridge.getuid()}"
+    std.path.join(runtime, "nvr-benchmark.lock")
+}
+
+pub linear struct BenchLock { priv fd: i32 }
+
+pub fn BenchLock.open(build: bool = false, path: str = "") -> BenchLock
+    needs { std.sys.Env, HostBridge } fails { DevError } {
+    let target = if path.is_empty() { lock_path() } else { path.clone() }
+    BenchLock { fd: host_flock_open(target, build, true)? }
+}
+
+pub fn BenchLock.close(move lock: BenchLock) needs { HostBridge } {
+    let BenchLock { fd } = move lock
+    let _ = HostBridge.close_fd(fd)
+}
+
+@derive(std.Json)
+pub struct GateSampleReport {
+    ok: bool
+    reasons: Vec<str>
+    sample: NvmlSample
+    competitors: Vec<PmonEntry>
+    compilers: Vec<str>
+    retryable: bool
+}
+
+pub fn validate_sample(sample: NvmlSample, competitors: Vec<PmonEntry> = [], compilers: Vec<str> = [])
+    -> GateSampleReport {
+    let reasons = Vec.new<str>()
+    if sample.pstate != 0 { reasons.push("pstate") }
+    if sample.core_mhz < 1400 { reasons.push("core_mhz") }
+    if sample.mem_mhz < 3500 { reasons.push("mem_mhz") }
+    if sample.throttle_mask != 0 { reasons.push("throttle_mask") }
+    if !competitors.is_empty() { reasons.push("competitors") }
+    if !compilers.is_empty() { reasons.push("compilers") }
+    let retryable = !reasons.is_empty() && compilers.is_empty()
+    for entry in competitors {
+        let parts = entry.command.split_whitespace()
+        if parts.is_empty() { retryable = false; break }
+        match to_lower_ascii(parts[0]) {
+            "hyprland" | "t3code-v2" | "quickshell" | "xwayland" => (),
+            _ => { retryable = false; break },
+        }
+    }
+    GateSampleReport {
+        ok: reasons.is_empty(), reasons, sample, competitors: competitors.clone(),
+        compilers: compilers.clone(), retryable,
+    }
+}
+
+// Fast probes omit pmon so a slow nvidia-smi cannot mask short compiler bursts.
+pub shareable service GpuProbe {
+    fn sample(full: bool) -> GateSampleReport fails { DevError }
+}
+
+// HostBridge also exposes non-shareable resources. Bind just the NVML functions
+// for the shareable probe layer. Only reads run on worker threads.
+pub shareable extern service NvmlWorker {
+    fn open(index: u32) -> u64 = "devbench_nvml_open"
+    fn close(handle: u64) = "devbench_nvml_close"
+    fn read(handle: u64, mut out: HostNvmlSample) -> i32 = "devbench_nvml_read"
+}
+
+pub struct GpuDevice { ignore_pids: Vec<i64> = [], index: u32 = 0 }
+
+priv struct ProbeContext { handle: u64, device: GpuDevice }
+
+priv fn start_gpu(device: GpuDevice) -> ProbeContext needs { NvmlWorker } fails { DevError } {
+    let handle = NvmlWorker.open(device.index)
+    if handle == 0 { fail runtime_err("NVML initialization failed for GPU ${device.index}") }
+    ProbeContext { handle, device: device.clone() }
+}
+
+priv fn stop_gpu(ctx: ProbeContext) needs { NvmlWorker } {
+    NvmlWorker.close(ctx.handle)
+}
+
+/// Provide LiveGpuProbe(move device) under HostBridge, NvmlWorker, std.sys.Host
+/// and std.tasks.PoolTasks. The layer owns one NVML session across windows.
+pub layer LiveGpuProbe(move state: GpuDevice): GpuProbe
+    needs { NvmlWorker, std.sys.Fs, std.sys.Process } fails { DevError } {
+    let ctx: ProbeContext = start_gpu(state)?
+    defer stop_gpu(ctx)
+    fn sample(full: bool) -> GateSampleReport fails { DevError } {
+        let active = if full { sample_pmon(ctx.device.ignore_pids, ctx.device.index.to_i64())? } else { Vec.new<PmonEntry>() }
+        let raw = empty_nvml()
+        if NvmlWorker.read(ctx.handle, mut raw) != 0 { fail runtime_err("NVML read failed") }
+        validate_sample(decode_nvml(raw), active, active_compilers()?)
+    }
+}
+
+@derive(std.Json)
+pub struct GatePre {
+    ok: bool
+    reasons: Vec<str>
+    sample: NvmlSample
+    competitors: Vec<PmonEntry>
+    compilers: Vec<str>
+    retryable: bool
+    history: Vec<GateSampleReport>
+}
+
+@derive(std.Json)
+pub struct GateAttempt {
+    ok: bool
+    pre: GatePre
+    @std.Json(omit_empty) samples: Vec<GateSampleReport> = []
+    @std.Json(omit_empty) post: Option<GateSampleReport> = .None
+    @std.Json(omit_empty) retryable: Option<bool> = .None
+}
+
+pub struct GateWindow<T> {
+    ok: bool
+    result: Option<T>
+    attempts: Vec<GateAttempt>
+}
+
+pub fn GateWindow.evidence<T>(window: GateWindow<T>, tag: str, profile: bool = false) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(if profile { "profile" } else { "tag" }, tag)
+    w.field("attempts", window.attempts)
+    w.end_object()
+    w.finish()
+}
+
+pub struct GpuGate {
+    retries: i64 = 3
+    backoff: f64 = 0.5
+    interval: f64 = 0.35
+    lock: str = ""
+}
+
+pub fn GpuGate.new(retries: i64 = 3, backoff: f64 = 0.5, interval: f64 = 0.35, lock: str = "")
+    -> GpuGate fails { DevError } {
+    let gate = GpuGate { retries, backoff, interval, lock: lock.clone() }
+    gate.check_timing()?
+    gate
+}
+
+priv fn GpuGate.check_timing(g: GpuGate) fails { DevError } {
+    if g.retries < 0 || !is_finite_f64(g.interval) || g.interval <= 0.0 ||
+        !is_finite_f64(g.backoff) || g.backoff < 0.0 {
+        fail value_err("Invalid GPU gate timing")
+    }
+}
+
+priv fn GpuGate.pause(g: GpuGate, attempt: i64) needs { std.sys.Clock } {
+    if attempt > 0 && g.backoff > 0.0 {
+        let delay = g.backoff * std.f64.pow(2.0, (attempt - 1).to_f64())
+        std.sys.Clock.sleep(.{ ns: (delay * 1.0e9).to_i64() })
+    }
+}
+
+pub fn GpuGate.pre_window(g: GpuGate) -> GatePre needs { GpuProbe, std.sys.Clock } fails { DevError } {
+    g.check_timing()?
+    let history = Vec.new<GateSampleReport>()
+    let attempt = 0i64
+    loop {
+        g.pause(attempt)
+        let report = GpuProbe.sample(true)?
+        if !report.retryable || attempt == g.retries {
+            history.push(report.clone())
+            let GateSampleReport { ok, reasons, sample, competitors, compilers, retryable } = move report
+            return GatePre { ok, reasons, sample, competitors, compilers, retryable, history }
+        }
+        history.push(move report)
+        attempt += 1
+    }
+}
+
+priv fn gpu_monitor(stop: std.sync.WaitFlag, ns: u64, full: bool) -> Vec<GateSampleReport>
+    needs { GpuProbe } fails { DevError } {
+    let samples = Vec.new<GateSampleReport>()
+    while !stop.wait_timeout(ns) {
+        samples.push(GpuProbe.sample(full)?)
+    }
+    samples
+}
+
+@inline
+pub fn GpuGate.run_window<T>(g: GpuGate, measure: () -> T from { measure } fails E)
+    -> GateWindow<T> needs { HostBridge, std.sys.Env, std.sys.Clock, GpuProbe, std.tasks.Tasks }
+    fails { DevError, E } {
+    g.check_timing()?
+    let attempts = Vec.new<GateAttempt>()
+    let attempt = 0i64
+    loop {
+        g.pause(attempt)
+        let lock = BenchLock.open(false, g.lock)?
+        defer lock.close()
+        let pre = g.pre_window()?
+        if !pre.ok {
+            attempts.push(GateAttempt { ok: false, pre })
+            break
+        }
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        let ns = std.num.max(1u64, (g.interval * 1.0e9).to_u64())
+        let fast: Result<Vec<GateSampleReport>, DevError> = .Ok([])
+        let slow: Result<Vec<GateSampleReport>, DevError> = .Ok([])
+        let boundary: Option<Result<GateSampleReport, DevError>> = .None
+        let result = scope {
+            let a = fork { gpu_monitor(stop, ns, false)? }
+            let b = fork { gpu_monitor(stop, 1000000000, true)? }
+            defer { fast = std.tasks.Task.join(move a) }
+            defer { slow = std.tasks.Task.join(move b) }
+            // Signal both workers, sample immediately at the boundary, then join
+            // any in-flight pmon call before releasing the NVML handle or lock.
+            defer { boundary = .Some(try GpuProbe.sample(false)) }
+            defer stop.notify_all()
+            measure()?
+        }
+        let samples = fast?
+        samples.append_move(slow?)
+        let final_fast = boundary ?? fail runtime_err("Missing boundary sample")
+        samples.push(final_fast?)
+        samples.sort_by { a, b => a.sample.mono_ns.cmp(b.sample.mono_ns) }
+        let post = GpuProbe.sample(true)?
+        let ok = post.ok
+        let transient = post.ok || post.retryable
+        for check in samples {
+            if !check.ok {
+                ok = false
+                transient = transient && check.retryable
+            }
+        }
+        let retry = !ok && transient
+        attempts.push(GateAttempt { ok, pre, samples, post: .Some(post), retryable: .Some(retry) })
+        if ok { return GateWindow { ok, result: .Some(result), attempts } }
+        if !retry || attempt == g.retries { break }
+        attempt += 1
+    }
+    GateWindow { ok: false, result: .None, attempts }
+}

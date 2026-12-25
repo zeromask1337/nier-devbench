@@ -1,0 +1,56 @@
+namespace devbench
+
+test "locations seed schema" {
+    provide { std.sys.Host } {
+        let catalog = load_locations()?
+        let ids = ["amusement_park", "city_ruins_center", "city_ruins_crater", "desert_center",
+                   "flooded_city", "forest_kingdom", "pascals_village", "resistance_camp",
+                   "abandoned_factory", "bunker"]
+        assert catalog.len() == ids.len()
+        for id in ids {
+            let .Some(spec) = catalog.get_view(id) else { fail value_err("Missing $id") }
+            assert spec.verified && spec.player_pos.is_some()
+        }
+        assert get_location("city_ruins_center")?.transporter_id == .Str("ft_CC")
+        assert (try get_location("absent")).is_err()
+    }
+}
+
+priv const LOCATION_FIXTURE: str = r#"{"id":"a_2","name":"Name","zone":"Zone","phase_group":1,"subphase":"a","transporter_id":null,"player_pos":[1,2,3],"player_rot_y":0,"camera_eye":[1,1,1],"camera_target":[0,0,0],"camera_up":[0,1,0],"camera_fov":60,"motion_presets":["still"],"verified":true,"fallback_method":"jump","bottleneck_notes":"notes"}"#
+
+test "locations verification, types and vectors" {
+    let spec = LocationSpec.from_dict(std.json.Value.parse(LOCATION_FIXTURE)?)?
+    assert spec.player_pos == .Some(Vec3 { x: 1.0, y: 2.0, z: 3.0 })
+    assert spec.transporter_id == .None
+    let unverified = LOCATION_FIXTURE.replace("true", "false").replace("[1,2,3]", "null")
+    assert LocationSpec.from_dict(std.json.Value.parse(unverified)?)?.player_pos.is_none()
+    assert LocationSpec.from_dict(std.json.Value.parse(LOCATION_FIXTURE.replace("null", "0"))?)?.transporter_id == .Int(0)
+    for (old, bad) in [
+        ("[1,2,3]", "null"), ("true", "1"), ("[1,2,3]", "[1,2]"), ("[1,2,3]", "[1,true,3]"),
+        ("[1,2,3]", "[1,1e999,3]"), ("rot_y\":0", "rot_y\":1e999"), ("[0,1,0]", "[0,0,0]"),
+        ("[1,1,1]", "[0,0,0]"), ("null", "false"), ("null", "-1"), ("null", "\"\""),
+        ("Name", ""), ("Name", "　"), ("Zone", "   "), ("a_2", "2abc"), ("a_2", "Abc"), ("a_2", "a-b"),
+        ("group\":1", "group\":-1"), ("group\":1", "group\":true"), ("group\":1", "group\":1.0"),
+        ("60", "0"), ("60", "180"), ("still", " "), ("[\"still\"]", "[42]"),
+        ("}", ",\"extra\":true}"), ("\"name\":\"Name\",", ""), ("name", "extra")
+    ] {
+        let row = std.json.Value.parse(LOCATION_FIXTURE.replace(old, bad))?
+        assert (try LocationSpec.from_dict(row)).is_err()
+    }
+}
+
+test "locations duplicate and schema version" {
+    provide { std.sys.MemFs } {
+        let path = "locations.json"
+        let row = LOCATION_FIXTURE
+        std.sys.write_text(path, "{\"schema_version\":1,\"locations\":[$row,$row]}")?
+        let .Err(e) = try load_locations(path) else { fail runtime_err("Accepted duplicate") }
+        assert e.message.contains("Duplicate")
+        for version in ["2", "true", "1.0", "null", "\"1\""] {
+            std.sys.write_text(path, "{\"schema_version\":$version,\"locations\":[$row]}")?
+            assert (try load_locations(path)).is_err()
+        }
+        std.sys.write_text(path, r#"{"schema_version":1,"locations":[]}"#)?
+        assert (try load_locations(path)).is_err()
+    }
+}

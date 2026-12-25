@@ -1,0 +1,261 @@
+namespace devbench
+
+test "ipc session port, fallback and override" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("active.json", r#"{"ipc_port":18000}"#)?
+        assert resolve_ipc_port("active.json")? == 18000
+        assert resolve_ipc_port("missing.json")? == 17920
+        std.sys.Env.Test.set("DEVBENCH_IPC_PORT", "18123")
+        assert CompanionClient.new(.None, 5.0, "active.json")?.port == 18123
+        std.sys.Env.Test.set("DEVBENCH_IPC_PORT", "65536")
+        assert (try resolve_ipc_port()).is_err()
+        assert (try CompanionClient.new(.Some(0))).is_err()
+    }
+}
+
+test "ipc 50000 frame binary search windows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let csv = std.bytes.Bytes.with_capacity(1100000)
+        csv.push_str("frame,mono_ns,dt_ms\n")
+        for i in 0..50000u64 {
+            csv.push_u64(i)
+            csv.push_byte(',')
+            csv.push_u64(i * 3)
+            csv.push_str(",1.25\n")
+        }
+        std.sys.Fs.write_atomic(tmp.join("frames-1.csv")?, csv.view_of())?
+        for i in [0i64, 100, 16000, 39141, 49998] {
+            let rows = tail_frames(tmp.path(), i * 3, i * 3 + 3)?
+            assert rows.len() == 2
+            assert rows[0].frame == i
+            assert rows[1].frame == i + 1
+            assert rows[1].dt_ms == 1.25
+        }
+    }
+}
+
+test "ipc merges complete frames only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("prof")?
+        std.sys.write_text("prof/frames-123.csv", "frame,mono_ns,dt_ms\n1,123,4\n2,124,3.2\n3,125,1")?
+        std.sys.write_text("prof/frames-2.csv", "mono_ns,frame,result,swap_w,swap_h,queue_ms,queue\n\"125\",8,0,2560,1440,0.125,7\n126,9\n")?
+        std.sys.write_text("prof/frames-3.csv", "frame\n1\n")?
+        let rows = tail_frames("prof", 124, 126)?
+        assert rows.len() == 2
+        assert rows[0].frame == 2 && rows[0].mono_ns == 124 && rows[0].dt_ms == 3.2
+        assert rows[1].frame == 8 && rows[1].swap_w == 2560 && rows[1].swap_h == 1440
+        assert rows[1].extra.get("queue_ms")?.as_f64() == .Some(0.125)
+        assert rows[1].extra.get("queue")?.as_i64() == .Some(7)
+    }
+}
+
+priv fn mock_profiler(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+    for kind in ["request", "capture"] {
+        let path = std.path.join(dir, kind)
+        let end = ipc_deadline(3.0)?
+        while !(std.sys.Fs.exists(path) ?? false) { ipc_pause(end, kind, 5000000)? }
+        let line = std.sys.Fs.read_text(path) ?? fail io_err("Cannot read $path")
+        profiler_unlink(path)?
+        if kind == "request" {
+            if line != "profile test 24\n" { fail value_err("Unexpected $line") }
+            std.sys.write_text("$dir/test.done", "ok") catch { e => fail io_to_dev(e) }
+        } else {
+            let ppm = line.trim()
+            if !ppm.starts_with("$dir/capture-") || !ppm.ends_with(".ppm") { fail value_err("Unexpected $line") }
+            std.sys.write_text(ppm, "P6\n1 1\n255\nRGB") catch { e => fail io_to_dev(e) }
+            std.sys.write_text("$ppm.done", "ok") catch { e => fail io_to_dev(e) }
+        }
+    }
+}
+
+test "ipc profiler publication, capture and timeout cleanup" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let layer = ProfilerControl.new(tmp.path())?
+        for tag in ["../bad", "", ".hidden", "a\n", "a b"] {
+            assert (try layer.trigger_profile(tag)).is_err()
+        }
+        assert (try layer.trigger_profile("bad", 0)).is_err()
+        std.sys.write_text(tmp.join("silent.done")?, "stale")?
+        let .Err(timeout) = try layer.trigger_profile("silent", 24, 0.01) else { fail runtime_err("Expected timeout") }
+        assert timeout.kind == "TimeoutError"
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+        std.sys.write_text(tmp.join("request")?, "other")?
+        assert (try layer.trigger_profile("test")).is_err()
+        assert std.sys.Fs.read_text(tmp.join("request")?)? == "other"
+        std.sys.Fs.remove(tmp.join("request")?)?
+        scope {
+            let worker = fork { mock_profiler(layer.prof_dir)? }
+            let profile = try layer.trigger_profile("test", 24, 3.0)
+            let capture = try layer.request_capture_ppm(3.0)
+            std.tasks.Task.join(move worker)?
+            assert profile? == tmp.join("test.done")?
+            let (ppm, done) = capture?
+            assert std.sys.Fs.read_text(ppm)? == "P6\n1 1\n255\nRGB"
+            assert done == "$ppm.done" && std.sys.Fs.exists(done)?
+        }
+    }
+}
+
+priv fn serve_companion(listener: std.os.Fd) -> Vec<std.json.Value>
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let requests = Vec.new<std.json.Value>()
+    let states = 0i64
+    let stall = false
+    loop {
+        ipc_poll(listener, std.os.POLLIN, ipc_deadline(3.0)?, "test accept")?
+        let conn = std.os.accept(listener) catch { e => fail io_err("accept ${e.code}") }
+        defer std.os.close_quiet(move conn)
+        if stall {
+            std.sys.Clock.sleep(.{ ns: 50000000 })
+            return requests
+        }
+        let line = std.bytes.Bytes.new()
+        let chunk = Vec.filled<u8>(128, 0)
+        while line.is_empty() || line.view_of()[line.len() - 1] != '\n' {
+            ipc_poll(conn, std.os.POLLIN, ipc_deadline(3.0)?, "test read")?
+            let n = std.os.recv(conn, mut chunk) catch { e => fail io_err("recv ${e.code}") }
+            if n == 0 { fail io_err("Short command") }
+            line.push_bytes(chunk.view_of()[0..n])
+        }
+        let req = std.json.Value.parse_bytes(line.view_of()) catch { e => fail json_to_dev(e) }
+        let cmd = (req.get("cmd") ?? .Null).as_str() ?? fail value_err("Missing command")
+        requests.push(move req)
+        let response = match cmd {
+            "state" => {
+                states += 1
+                match states {
+                    1 => r#"{"is_loading":true}"#,
+                    2 => r#"{"is_fading":true}"#,
+                    3 => r#"{"in_gameplay":true}"#,
+                    4 => r#"{"in_gameplay":true,"phase_group":100}"#,
+                    _ => {
+                        let frame = std.num.max(6i64, states)
+                        "{\"in_gameplay\":true,\"phase_group\":200,\"frame\":$frame,\"fps\":120}"
+                    },
+                }
+            },
+            "camera_unlock" => {
+                stall = true
+                r#"{"ok":false,"error":"locked"}"#
+            },
+            _ => r#"{"ok":true}"#,
+        }
+        std.os.send_all(conn, response) catch { e => fail io_err("send ${e.code}") }
+        std.os.send_all(conn, "\nignored") catch { e => fail io_err("send ${e.code}") }
+    }
+}
+
+priv fn exercise_companion(client: CompanionClient) needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let ping = client.ping()?
+    assert (ping.get("ok") ?? .Null).as_bool() == .Some(true)
+    let ready = client.wait_ready(2.0, 1)?
+    assert (ready.get("in_gameplay") ?? .Null).as_bool() == .Some(true)
+    let _ = client.camera_set(.{ x: 1.0, y: 2.0, z: 3.0 }, .{ x: 0.0, y: 0.0, z: 0.0 })?
+    let _ = client.camera_motion("pan_lr", 8.0, 4.0, 0.5)?
+    assert (try client.camera_motion("unknown")).is_err()
+    let _ = client.teleport(1.0, 2.0, 3.0)?
+    let _ = client.camera_get()?
+    let warp = client.warp(200, "start")?
+    assert (warp.get("phase_group") ?? .Null).as_i64() == .Some(200)
+    assert (warp.get("frame") ?? .Null).as_i64() == .Some(25)
+    let .Err(locked) = try client.camera_unlock() else { fail runtime_err("Expected lock error") }
+    assert locked.message.contains("locked")
+    let .Err(timeout) = try client.wait_ready(0.01, 30) else { fail runtime_err("Expected timeout") }
+    assert timeout.kind == "TimeoutError"
+}
+
+test "ipc loopback round trip, settling and absolute deadline" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 16)?
+        defer std.os.close_quiet(move listener)
+        let port = std.os.port_of(listener)?
+        let client = CompanionClient.new(.Some(port.to_i64()))?
+        scope {
+            let server = fork { serve_companion(listener)? }
+            let run = try exercise_companion(client)
+            let seen = std.tasks.Task.join(move server)?
+            run?
+            assert seen.len() == 32
+            assert seen[0].get("cmd")?.as_str() == .Some("ping")
+            assert seen[4].get("cmd")?.as_str() == .Some("camera_set")
+            let up = seen[4].get("up")?
+            assert up.at(0)?.as_f64() == .Some(0.0)
+            assert up.at(1)?.as_f64() == .Some(1.0)
+            assert up.at(2)?.as_f64() == .Some(0.0)
+            assert seen[5].get("speed")?.as_f64() == .Some(0.5)
+            assert seen[6].get_view("rot_y").is_none()
+            assert seen[8].get_view("transporter_id").is_none()
+        }
+    }
+}
+
+priv fn serve_bad_replies(listener: std.os.Fd) needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let large = Vec.filled<u8>(1048576, 'x')
+    for reply in ["[]\n", "{\"error\":\"busy\"}\n", "{\"ok\":true}", "oversize"] {
+        ipc_poll(listener, std.os.POLLIN, ipc_deadline(3.0)?, "test accept")?
+        let conn = std.os.accept(listener) catch { e => fail io_err("accept ${e.code}") }
+        defer std.os.close_quiet(move conn)
+        let request = Vec.filled<u8>(128, 0)
+        loop {
+            ipc_poll(conn, std.os.POLLIN, ipc_deadline(3.0)?, "test command")?
+            let n = std.os.recv(conn, mut request) catch { e => fail io_err("read ${e.code}") }
+            if n == 0 { fail io_err("Short command") }
+            if request[n - 1] == '\n' { break }
+        }
+        if reply == "oversize" {
+            std.os.send_all(conn, large) catch { e => fail io_err("write ${e.code}") }
+        } else {
+            std.os.send_all(conn, reply) catch { e => fail io_err("write ${e.code}") }
+        }
+    }
+}
+
+test "ipc rejects malformed, failed, incomplete and oversized replies" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        scope {
+            let server = fork { serve_bad_replies(listener)? }
+            let errors = Vec.new<str>()
+            for _ in 0..4u64 {
+                match try client.state() {
+                    .Err(e) => errors.push(e.kind.clone()),
+                    .Ok(_) => errors.push("unexpected success"),
+                }
+            }
+            std.tasks.Task.join(move server)?
+            assert errors[0] == "ValueError"
+            assert errors[1] == "RuntimeError"
+            assert errors[2] == "ConnectionError"
+            assert errors[3] == "ValueError"
+        }
+    }
+}
+
+priv fn replace_request(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+    let path = std.path.join(dir, "request")
+    let end = ipc_deadline(3.0)?
+    while !(std.sys.Fs.exists(path) ?? false) { ipc_pause(end, "request", 1000000)? }
+    std.sys.Fs.write_atomic(path, "profile next 24\n") catch { e => fail io_to_dev(e) }
+    std.sys.write_text("$dir/first.done", "ok") catch { e => fail io_to_dev(e) }
+}
+
+test "ipc profiler cleanup preserves replacement requests" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let layer = ProfilerControl.new(tmp.path())?
+        scope {
+            let server = fork { replace_request(layer.prof_dir)? }
+            let result = try layer.trigger_profile("first", 24, 3.0)
+            std.tasks.Task.join(move server)?
+            assert result? == tmp.join("first.done")?
+            assert std.sys.Fs.read_text(tmp.join("request")?)? == "profile next 24\n"
+        }
+    }
+}

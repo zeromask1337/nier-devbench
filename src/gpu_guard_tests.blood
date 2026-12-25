@@ -1,0 +1,246 @@
+namespace devbench
+
+priv fn good_gpu() -> NvmlSample {
+    NvmlSample { pstate: 0, core_mhz: 1455, mem_mhz: 3601, throttle_mask: 0 }
+}
+
+priv fn gpu_desktop(command: str = "t3code-v2 --gpu") -> Vec<PmonEntry> {
+    [PmonEntry { pid: 341, sm: 0, mem: 1, command: command.clone() }]
+}
+
+test "gpu pmon columns, processes and GPU selection" {
+    let output = "# gpu pid type sm mem enc dec jpg ofa command\n# Idx # C/G % % % % % % name\n0 123 G 95 81 - - - - NieRAutomata.ex\n0 231 G  4  2 - - - - gamescope\n0 341 C+G -  1 - - - - t3code-v2 --gpu\n0 425 G  0  - - - - - quickshell\n1 508 G  2  4 - - - - render\n"
+    assert parse_pmon(output, [123, 231])? == gpu_desktop()
+    assert parse_pmon(output, [], 1)?[0].pid == 508
+    assert parse_pmon("# gpu pid type sm mem command\n0 - - - - -")?.is_empty()
+    assert parse_pmon("# gpu pid mem sm command\n0 1 4 2 test app")?[0].sm == 2
+    for bad in ["Not Supported", "# gpu pid mem command\n0 1 2 x", "# gpu pid sm mem command\n1 3 2 1 x",
+                "# gpu pid sm mem command\n0 123 1", "# gpu pid sm mem command\n0 123 bad 1 app"] {
+        assert (try parse_pmon(bad)).is_err()
+    }
+}
+
+test "gpu thresholds and offenders" {
+    let good = good_gpu()
+    assert validate_sample(NvmlSample { core_mhz: 1400, mem_mhz: 3500, ..good }).ok
+    for (name, sample) in [
+        ("pstate", NvmlSample { pstate: 2, ..good }),
+        ("throttle_mask", NvmlSample { throttle_mask: 1, ..good }),
+        ("core_mhz", NvmlSample { core_mhz: 1399, ..good }),
+        ("mem_mhz", NvmlSample { mem_mhz: 3499, ..good }),
+    ] {
+        let report = validate_sample(sample)
+        assert !report.ok && report.retryable
+        assert report.reasons.len() == 1 && report.reasons[0] == name
+    }
+    for command in ["Hyprland", "t3code-v2 --gpu", "quickshell", "Xwayland :0"] {
+        assert validate_sample(good, gpu_desktop(command)).retryable
+    }
+    assert !validate_sample(good, gpu_desktop("ardia")).retryable
+    let blocked = validate_sample(good, gpu_desktop(), ["12 cc1plus"])
+    assert !blocked.ok && !blocked.retryable
+    assert (try GpuGate.new(-1)).is_err()
+    assert (try GpuGate.new(0, -0.5)).is_err()
+    assert (try GpuGate.new(0, 0.0, 0.0)).is_err()
+}
+
+test "gpu proc compiler scan" {
+    provide { std.sys.MemFs } {
+        for (pid, name) in [("123", "cc1plus"), ("20", "glslangValidato"), ("5", "other"), ("self", "gcc")] {
+            std.sys.Fs.make_dir_all("/proc/$pid")?
+            std.sys.write_text("/proc/$pid/comm", "$name\n")?
+        }
+        let found = active_compilers()?
+        assert found.len() == 2
+        assert found[0] == "123 cc1plus" && found[1] == "20 glslangValidato"
+    }
+}
+
+priv fn can_bench(path: str, build: bool) -> bool needs { std.sys.Env, HostBridge } {
+    let lock = BenchLock.open(build, path) catch { DevError { .. } => return false }
+    lock.close()
+    true
+}
+
+test "gpu cooperative exclusion" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("bench")?
+        let shared = BenchLock.open(true, path)?
+        assert can_bench(path, true)
+        assert !can_bench(path, false)
+        shared.close()
+        let timing = BenchLock.open(false, path)?
+        assert !can_bench(path, true)
+        assert !can_bench(path, false)
+        timing.close()
+        assert can_bench(path, false)
+    }
+}
+
+priv layer ScriptedGpu(move script: Vec<str>): GpuProbe {
+    let steps: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn sample(full: bool) -> GateSampleReport fails { DevError } {
+        if !full { return validate_sample(good_gpu()) }
+        let i = steps.fetch_add(1, .SeqCst)
+        if i >= script.len() { fail runtime_err("Unexpected sample") }
+        match script[i] {
+            "desktop" => validate_sample(good_gpu(), gpu_desktop()),
+            "compiler" => validate_sample(good_gpu(), [], ["112 clang"]),
+            "clean" => validate_sample(good_gpu()),
+            _ => fail runtime_err("Probe failed"),
+        }
+    }
+}
+
+test "gpu transient pre gate and whole window retry" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["desktop", "clean", "desktop", "clean", "clean"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("bench")?
+        let gate = GpuGate.new(2, 0.0, 60.0, path)?
+        let calls = 0i64
+        let result = gate.run_window() { =>
+            calls += 1
+            assert !can_bench(path, true)
+            calls
+        }?
+        assert result.ok && result.result == .Some(2) && calls == 2
+        assert can_bench(path, true)
+        assert result.attempts.len() == 2
+        assert result.attempts[0].pre.history.len() == 2
+        assert !result.attempts[0].ok
+        assert result.attempts[0].retryable == .Some(true)
+        let evidence = std.json.Value.parse(result.evidence("city"))?
+        assert evidence.get("tag")?.as_str() == .Some("city")
+        let last = evidence.get("attempts")?.at(1)?
+        assert last.get("samples")?.len() == 1
+        for key in ["pre", "post"] {
+            let sample = last.get(key)?.get("sample")?
+            assert sample.get("core_mhz")?.as_i64() == .Some(1455)
+            assert sample.get("throttle_mask")?.as_i64() == .Some(0)
+        }
+    }
+}
+
+test "gpu compiler blocks callback" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["compiler"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let gate = GpuGate.new(2, 0.0, 60.0, tmp.join("bench")?)?
+        let called = false
+        let result = gate.run_window() { => called = true; 1i64 }?
+        assert !called && !result.ok && result.result.is_none()
+        assert result.attempts.len() == 1 && !result.attempts[0].pre.ok
+        let evidence = std.json.Value.parse(result.evidence("city", true))?
+        assert evidence.get("profile")?.as_str() == .Some("city")
+        assert evidence.get("attempts")?.at(0)?.get_view("post").is_none()
+    }
+}
+
+test "gpu exponential pre-window backoff and exhaustion" {
+    provide { std.sys.Clock.Test, ScriptedGpu(["desktop", "desktop", "desktop"]) } {
+        let pre = GpuGate.new(2, 0.5)?.pre_window()?
+        assert !pre.ok && pre.history.len() == 3
+        assert std.sys.Clock.Test.reading() == 1500000000
+    }
+}
+
+priv shareable service ProbeSignal {
+    fn wait() -> bool
+}
+
+priv layer PeriodicGpu(move mode: str): GpuProbe, ProbeSignal {
+    let signal: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move signal)
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn sample(full: bool) -> GateSampleReport fails { DevError } {
+        if full { return validate_sample(good_gpu()) }
+        signal.notify_all()
+        if mode == "broken" { fail runtime_err("Monitoring failed") }
+        if count.fetch_add(1, .SeqCst) == 0 { return validate_sample(good_gpu(), [], ["112 clang"]) }
+        validate_sample(good_gpu())
+    }
+    fn wait() -> bool { signal.wait_timeout(2000000000) }
+}
+
+test "gpu periodic monitoring rejects a mid-window compiler" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, PeriodicGpu("compiler") } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let gate = GpuGate.new(2, 0.0, 0.005, tmp.join("bench")?)?
+        let result = gate.run_window() { =>
+            assert ProbeSignal.wait()
+            42i64
+        }?
+        assert !result.ok && result.attempts.len() == 1
+        let attempt = result.attempts[0]
+        assert attempt.samples.len() > 1
+        assert attempt.retryable == .Some(false)
+        assert attempt.post.is_some() && result.result.is_none()
+    }
+}
+
+priv fn failed_measure() -> i64 fails { DevError } {
+    fail runtime_err("Measurement failed")
+}
+
+test "gpu measurement and monitoring failures release the lock" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, PeriodicGpu("broken") } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let gate = GpuGate.new(2, 0.0, 0.005, tmp.join("bench")?)?
+        let .Err(probe) = try gate.run_window() { =>
+            assert ProbeSignal.wait()
+            0i64
+        } else { fail runtime_err("Expected rejection") }
+        assert probe.message == "Monitoring failed"
+        assert can_bench(gate.lock, false)
+        let .Err(callback) = try gate.run_window() { => failed_measure()? } else { fail runtime_err("Expected failure") }
+        assert callback.message == "Measurement failed"
+        assert can_bench(gate.lock, false)
+    }
+}
+
+priv layer PmonProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "nvidia-smi" || std.text.join(cmd.args, " ") != "pmon -c 1" ||
+           cmd.timeout_ns != 8000000000 {
+            fail std.sys.IoError { path: cmd.program.clone(), kind: .Invalid }
+        }
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "# gpu pid sm mem command\n0 123 99 10 game\n0 341 - 1 t3code-v2 --gpu\n",
+            stderr: "",
+        }
+    }
+    ..
+}
+
+test "gpu pmon runs one bounded sample offline" {
+    provide { std.sys.Process.Test, PmonProcess } {
+        assert sample_pmon([123])? == gpu_desktop()
+    }
+}
+
+test "gpu lock path honors runtime and explicit override" {
+    provide { HostBridge, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/test")
+        assert lock_path() == "/run/test/nvr-benchmark.lock"
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "/custom/lock")
+        assert lock_path() == "/custom/lock"
+    }
+}
+
+test "gpu NVML sample keeps units and full throttle mask" {
+    let raw = empty_nvml()
+    raw.power_mw = 145125
+    raw.throttle_mask = 0x100000000
+    raw.mono_ns = 12123001
+    raw.probe_ns = 101
+    let sample = decode_nvml(raw)
+    assert sample.power_w == 145.125
+    assert sample.throttle_mask == 0x100000000
+    assert sample.mono_ns == 12123001 && sample.probe_ns == 101
+}

@@ -1,0 +1,489 @@
+namespace devbench
+
+pub const MOTIONS: [str; 4] = ["still", "orbit360", "pan_lr", "run_forward"]
+
+priv fn checked_port(port: i64) -> u16 fails { DevError } {
+    if port < 1 || port > 65535 { fail value_err("Invalid IPC port") }
+    port.to_u16()
+}
+
+pub fn resolve_ipc_port(active_session_path: str = "") -> u16 needs { std.sys.Env, std.sys.Fs } fails { DevError } {
+    let override = std.sys.Env.var("DEVBENCH_IPC_PORT") ?? ""
+    if !override.is_empty() { return checked_port(std.num.parse_i64(override.trim()) ?? 0)? }
+    let path = if active_session_path.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? fail value_err("Missing HOME")
+        "$home/.local/state/nier-devbench/sessions/active.json"
+    } else { active_session_path.clone() }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 17920,
+        std.Malformed { .. } => fail value_err("Invalid UTF-8 session"),
+        e => fail io_to_dev(e),
+    }
+    let session = std.json.Value.parse(text) catch { e => fail json_to_dev(e) }
+    if !session.is_object() { fail value_err("Invalid active session") }
+    let .Some(port) = session.get_view("ipc_port") else { return 17920 }
+    checked_port(port.as_i64() ?? std.num.parse_i64((port.as_str() ?? "").trim()) ?? 0)?
+}
+
+priv fn ipc_deadline(timeout_s: f64) -> u64 needs { std.sys.Clock } fails { DevError } {
+    if !is_finite_f64(timeout_s) || timeout_s <= 0.0 { fail value_err("timeout_s must be positive and finite") }
+    let now = std.sys.Clock.now()
+    now + std.num.min(std.u64.MAX - now, (timeout_s * 1.0e9).to_u64())
+}
+
+priv fn ipc_remaining(end: u64, action: str) -> u64 needs { std.sys.Clock } fails { DevError } {
+    let now = std.sys.Clock.now()
+    if now >= end { fail timeout_err("Timed out waiting for $action") }
+    end - now
+}
+
+priv fn ipc_pause(end: u64, action: str, ns: u64) needs { std.sys.Clock } fails { DevError } {
+    std.sys.Clock.sleep(.{ ns: std.num.min(ns, ipc_remaining(end, action)?).to_i64() })
+}
+
+priv fn ipc_poll(fd: std.os.Fd, events: i16, end: u64, cmd: str)
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    loop {
+        let timeout = std.os.remaining_ms(ipc_remaining(end, cmd)?, 0)
+        let rc = std.os.term_poll(fd.borrow().raw_fd(), events, timeout)
+        if rc > 0 {
+            let _ = ipc_remaining(end, cmd)?
+            return
+        }
+        if rc < 0 && rc != -std.os.EINTR { fail io_err("poll for $cmd failed ($rc)") }
+    }
+}
+
+priv fn ipc_exchange(port: u16, cmd: str, payload: [u8], end: u64) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { DevError, std.os.Errno } {
+    let _ = ipc_remaining(end, cmd)?
+    let start = std.os.tcp_connect_start(std.sys.SocketAddr.localhost(port))?
+    let (fd, pending) = match move start {
+        .InProgress { fd } => (move fd, true),
+        .Connected { fd } => (move fd, false),
+    }
+    defer std.os.close_quiet(move fd)
+    if pending {
+        ipc_poll(fd, std.os.POLLOUT, end, cmd)?
+        std.os.tcp_connect_finish(fd)?
+    }
+    let sent = 0u64
+    while sent < payload.len() {
+        ipc_poll(fd, std.os.POLLOUT, end, cmd)?
+        let n = std.os.send(fd, payload[sent..payload.len()]) catch {
+            std.os.Errno { code } if code == std.os.EAGAIN => continue,
+            _ => ?,
+        }
+        if n == 0 { fail err("ConnectionError", "Companion closed during $cmd") }
+        sent += n
+    }
+    let reply = std.bytes.Bytes.new()
+    let buf = Vec.filled<u8>(16384, 0)
+    while reply.len() < 1048576 {
+        ipc_poll(fd, std.os.POLLIN, end, cmd)?
+        let n = std.os.recv(fd, mut buf) catch {
+            std.os.Errno { code } if code == std.os.EAGAIN => continue,
+            _ => ?,
+        }
+        if n == 0 { fail err("ConnectionError", "Companion closed before completing $cmd") }
+        let count = std.num.min(n, 1048576 - reply.len())
+        for i in 0..count {
+            if buf[i] == '\n' {
+                reply.push_bytes(buf.view_of()[0..i])
+                return std.json.Value.parse_bytes(reply.view_of()) catch { e => fail json_to_dev(e) }
+            }
+        }
+        reply.push_bytes(buf.view_of()[0..count])
+    }
+    fail value_err("Companion response exceeds 1 MiB")
+}
+
+@derive(Copy)
+pub struct CompanionClient { port: u16, timeout_s: f64 = 5.0 }
+
+pub fn CompanionClient.new(port: Option<i64> = .None, timeout_s: f64 = 5.0, active_session_path: str = "")
+    -> CompanionClient needs { std.sys.Env, std.sys.Fs } fails { DevError } {
+    let resolved = match port {
+        .Some(n) => checked_port(n)?,
+        .None => resolve_ipc_port(active_session_path)?,
+    }
+    CompanionClient { port: resolved, timeout_s }
+}
+
+priv fn ipc_command(cmd: str) -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", cmd)
+    w
+}
+
+priv fn ipc_truth(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { .. } => (v.as_f64() ?? 1.0) != 0.0,
+        .List { .. } | .Object { .. } => v.len() != 0,
+    }
+}
+
+priv fn CompanionClient.request(c: CompanionClient, cmd: str, move w: std.json.Writer, end: u64)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    w.end_object()
+    w.newline()
+    let reply = ipc_exchange(c.port, cmd, w.view_of(), end) catch {
+        std.os.Errno { code } => fail err("ConnectionError", "$cmd: socket error $code"),
+        _ => ?,
+    }
+    if !reply.is_object() { fail value_err("Invalid $cmd reply") }
+    let error = reply.get("error") ?? .Null
+    if ipc_truth(error) || (reply.get("ok") ?? .Null).as_bool() == .Some(false) {
+        let detail = if ipc_truth(error) { error.as_str() ?? error.encode() }
+            else { (reply.get("message") ?? .Null).as_str() ?? "failed" }
+        fail runtime_err("$cmd: $detail")
+    }
+    reply
+}
+
+priv fn CompanionClient.simple(c: CompanionClient, cmd: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.request(cmd, ipc_command(cmd), ipc_deadline(c.timeout_s)?)?
+}
+
+pub fn CompanionClient.ping(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.simple("ping")?
+}
+
+pub fn CompanionClient.state(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.simple("state")?
+}
+
+pub fn CompanionClient.camera_get(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.simple("camera_get")?
+}
+
+pub fn CompanionClient.camera_unlock(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.simple("camera_unlock")?
+}
+
+priv fn ipc_number(x: f64) -> f64 fails { DevError } {
+    if !is_finite_f64(x) { fail value_err("Non-finite companion argument") }
+    x
+}
+
+priv fn ipc_vec(mut w: std.json.Writer, key: str, v: Vec3) fails { DevError } {
+    w.key(key)
+    w.begin_array()
+    w.f64(ipc_number(v.x)?)
+    w.f64(ipc_number(v.y)?)
+    w.f64(ipc_number(v.z)?)
+    w.end_array()
+}
+
+pub fn CompanionClient.teleport(c: CompanionClient, x: f64, y: f64, z: f64, rot_y: Option<f64> = .None)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let w = ipc_command("teleport")
+    w.field_f64("x", ipc_number(x)?)
+    w.field_f64("y", ipc_number(y)?)
+    w.field_f64("z", ipc_number(z)?)
+    if rot_y is .Some(rot) { w.field_f64("rot_y", ipc_number(rot)?) }
+    c.request("teleport", move w, ipc_deadline(c.timeout_s)?)?
+}
+
+pub fn CompanionClient.camera_set(c: CompanionClient, eye: Vec3, target: Vec3,
+    up: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }, fov: Option<f64> = .None, lock: bool = true)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let w = ipc_command("camera_set")
+    ipc_vec(mut w, "eye", eye)?
+    ipc_vec(mut w, "target", target)?
+    ipc_vec(mut w, "up", up)?
+    if fov is .Some(angle) { w.field_f64("fov", ipc_number(angle)?) }
+    w.field_bool("lock", lock)
+    c.request("camera_set", move w, ipc_deadline(c.timeout_s)?)?
+}
+
+pub fn CompanionClient.camera_motion(c: CompanionClient, mode: str, duration_s: f64 = 8.0,
+    radius: f64 = 4.0, speed: f64 = 1.0, amplitude: f64 = 1.0)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    if std.slice.find_index(MOTIONS, { m => m == mode }).is_none() { fail value_err("Unknown motion '$mode'") }
+    let w = ipc_command("camera_motion")
+    w.field_str("mode", mode)
+    w.field_f64("duration_s", ipc_number(duration_s)?)
+    w.field_f64("radius", ipc_number(radius)?)
+    w.field_f64("speed", ipc_number(speed)?)
+    w.field_f64("amplitude", ipc_number(amplitude)?)
+    c.request("camera_motion", move w, ipc_deadline(c.timeout_s)?)?
+}
+
+pub fn CompanionClient.warp(c: CompanionClient, phase_group: i64, subphase: str, player_pos: Option<Vec3> = .None,
+    transporter_id: TransporterId = .None, timeout_s: f64 = 35.0)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.warp_to(.Some(phase_group), .Some(subphase.clone()), player_pos, transporter_id, timeout_s)?
+}
+
+pub fn CompanionClient.warp_to(c: CompanionClient, phase_group: Option<i64>, subphase: Option<str>,
+    player_pos: Option<Vec3> = .None, transporter_id: TransporterId = .None, timeout_s: f64 = 35.0)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let end = ipc_deadline(timeout_s)?
+    let w = ipc_command("warp")
+    w.field_opt("phase_group", phase_group)
+    w.field_opt("subphase", subphase)
+    if player_pos is .Some(pos) { ipc_vec(mut w, "player_pos", pos)? }
+    match transporter_id {
+        .Int(n) => w.field_i64("transporter_id", n),
+        .Str(s) => w.field_str("transporter_id", s),
+        .None => (),
+    }
+    let _ = c.request("warp", move w, end)?
+    if transporter_id != .None {
+        ipc_pause(end, "fast travel fade", 2500000000)?
+        return c._settle(end, 20, .None)?
+    }
+    c._settle(end, 20, phase_group)?
+}
+
+pub fn CompanionClient.wait_ready(c: CompanionClient, timeout_s: f64 = 30.0, settle_frames: i64 = 30)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c._settle(ipc_deadline(timeout_s)?, settle_frames, .None)?
+}
+
+priv fn CompanionClient._settle(c: CompanionClient, end: u64, frames: i64, phase: Option<i64>)
+    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let stable = 0i64
+    let last = std.json.Value.Null
+    loop {
+        let state = c.request("state", ipc_command("state"), end)?
+        let ready = ipc_truth(state.get("in_gameplay") ?? .Null) &&
+            !ipc_truth(state.get("is_loading") ?? .Null) && !ipc_truth(state.get("is_fading") ?? .Null)
+        if phase is .Some(expected) {
+            if state.get_view("phase_group") is .Some(actual) { ready = ready && actual.as_i64() == .Some(expected) }
+        }
+        let frame = state.get("frame") ?? .Null
+        if !ready {
+            stable = 0
+            last = .Null
+        } else if frame.is_null() || frame != last {
+            stable += 1
+            if stable >= frames { return state }
+            last = move frame
+        }
+        let fps = (state.get("fps") ?? .Null).as_f64() ?? 60.0
+        let rate = if fps == 0.0 { 60.0 } else { std.num.clamp(fps, 10.0, 120.0) }
+        ipc_pause(end, "stable gameplay", (1.0e9 / rate).to_u64())?
+    }
+}
+
+// Columns written by layers/devbench_prof.cpp. Older logs can omit columns.
+@derive(std.Json)
+pub struct FrameRow {
+    frame: i64 = 0
+    mono_ns: i64
+    dt_ms: f64 = 0.0
+    present_ms: f64 = 0.0
+    result: i64 = 0
+    indexed: i64 = 0
+    draws: i64 = 0
+    dispatches: i64 = 0
+    passes: i64 = 0
+    pipelines: i64 = 0
+    swap_w: i64 = 0
+    swap_h: i64 = 0
+    // Keep additional numeric columns from other layer versions.
+    @std.Json(omit_empty) extra: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+}
+
+priv struct FrameReader {
+    offset: u64
+    stop: u64
+    data: str = ""
+    pos: u64 = 0
+}
+
+priv fn FrameReader.line(mut r: FrameReader, fd: std.os.Fd) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let line = ""
+    loop {
+        if (try r.data.find_from("\n", r.pos)) is .Ok(i) {
+            line.push(r.data[r.pos..i])
+            r.offset += i + 1 - r.pos
+            r.pos = i + 1
+            return .Some(line.trim())
+        }
+        line.push(r.data[r.pos..r.data.len()])
+        r.offset += r.data.len() - r.pos
+        if r.offset >= r.stop { return .None }
+        let block = std.sys.Fs.read_exact_at(fd, r.offset, std.num.min(16384, r.stop - r.offset))?
+        r.data = std.text.from_utf8(block) catch { std.Malformed { .. } => fail value_err("Invalid frame log") }
+        r.pos = 0
+    }
+}
+
+// Frame logs contain only numeric fields, which can optionally be CSV quoted.
+priv fn frame_fields(line: str) -> Vec<str> {
+    let values = line.split(",")
+    if line.contains("\"") {
+        for value in mut values {
+            if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                value = value[1..value.len() - 1].clone()
+            }
+        }
+    }
+    values
+}
+
+priv fn frame_row(header: Vec<str>, values: Vec<str>, mono: i64) -> FrameRow fails { DevError } {
+    let row = FrameRow { mono_ns: mono }
+    for i in 0..header.len() {
+        let key = header[i]
+        let value = values[i].trim()
+        if key.ends_with("_ms") {
+            let ms = std.num.parse_f64(value) ?? fail value_err("Invalid frame $key")
+            match key {
+                "dt_ms" => row.dt_ms = ms,
+                "present_ms" => row.present_ms = ms,
+                _ => row.extra.insert(key.clone(), std.json.Value.from_f64(ms)),
+            }
+        } else {
+            let n = std.num.parse_i64(value) ?? fail value_err("Invalid frame $key")
+            match key {
+                "frame" => row.frame = n,
+                "result" => row.result = n,
+                "indexed" => row.indexed = n,
+                "draws" => row.draws = n,
+                "dispatches" => row.dispatches = n,
+                "passes" => row.passes = n,
+                "pipelines" => row.pipelines = n,
+                "swap_w" | "width" => row.swap_w = n,
+                "swap_h" | "height" => row.swap_h = n,
+                "mono_ns" => (),
+                _ => row.extra.insert(key.clone(), std.json.Value.from_i64(n)),
+            }
+        }
+    }
+    row
+}
+
+priv fn read_frame_log(path: str, start: i64, end: i64, mut rows: Vec<FrameRow>)
+    needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stop = std.sys.Fs.size(fd)?
+    let reader = FrameReader { offset: 0, stop }
+    let .Some(first) = reader.line(fd)? else { return }
+    let header = first.split(",")
+    let .Some(col) = header.find_index { key => key == "mono_ns" } else { return }
+
+    // Only advance low past a complete row known to precede the window.
+    let low = reader.offset
+    let high = stop
+    while high > low + 65536 {
+        let mid = low + (high - low) / 2
+        let probe = FrameReader { offset: mid, stop }
+        let _ = probe.line(fd)?
+        if probe.line(fd)? is .Some(record) {
+            let values = frame_fields(record)
+            if col < values.len() && (std.num.parse_i64(values[col]) ?? std.i64.MAX) < start {
+                low = probe.offset
+                continue
+            }
+        }
+        high = mid
+    }
+    reader = FrameReader { offset: low, stop }
+    while reader.line(fd)? is .Some(line) {
+        let values = frame_fields(line)
+        if values.len() < header.len() || values[col].is_empty() { continue }
+        let mono = std.num.parse_i64(values[col]) ?? fail value_err("Invalid frame mono_ns")
+        if mono > end { break }
+        if mono >= start { rows.push(frame_row(header, values, mono)?) }
+    }
+}
+
+pub fn tail_frames(prof_dir: str, start_mono_ns: i64, end_mono_ns: i64) -> Vec<FrameRow>
+    needs { std.sys.Fs } fails { DevError } {
+    let rows = Vec.new<FrameRow>()
+    let entries = std.sys.Fs.list(prof_dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return rows,
+        e => fail io_to_dev(e),
+    }
+    for entry in entries {
+        if entry.name.starts_with("frames-") && entry.name.ends_with(".csv") {
+            read_frame_log(std.path.join(prof_dir, entry.name), start_mono_ns, end_mono_ns, mut rows) catch {
+                std.sys.IoError { path, kind } => fail io_to_dev(.{ path, kind }),
+                _ => ?,
+            }
+        }
+    }
+    rows.sort_by { a, b => a.mono_ns.cmp(b.mono_ns) }
+    rows
+}
+
+pub struct ProfilerControl { prof_dir: str }
+
+pub fn ProfilerControl.new(dir: str) -> ProfilerControl needs { std.sys.Fs } fails { DevError } {
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io_to_dev(e) }
+    ProfilerControl { prof_dir: std.sys.Fs.resolve(dir) catch { e => fail io_to_dev(e) } }
+}
+
+priv fn profiler_unlink(path: str) needs { std.sys.Fs } fails { DevError } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail io_to_dev(e),
+    }
+}
+
+priv fn profiler_cleanup(request: str, tmp: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if host_samefile(request, tmp)? { profiler_unlink(request)? }
+}
+
+priv fn ProfilerControl.command(p: ProfilerControl, kind: str, line: str, done: str, timeout_s: f64)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let end = ipc_deadline(timeout_s)?
+    let request = std.path.join(p.prof_dir, kind)
+    let (pid, nonce) = std.sys.Fs.temp_seed(kind)
+    let tmp = "$request.$pid.$nonce.tmp"
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { e => fail io_to_dev(e) }
+    defer profiler_unlink(tmp)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n") catch { e => fail io_to_dev(e) }
+    if std.sys.Fs.exists(request) catch { e => fail io_to_dev(e) } {
+        fail err("FileExistsError", "Profiler already has a pending $kind")
+    }
+    profiler_unlink(done)?
+    host_link(tmp, request)?
+    defer profiler_cleanup(request, tmp)?
+    loop {
+        let stat = host_stat(done)?
+        if stat.is_file != 0 { return }
+        ipc_pause(end, done, 25000000)?
+    }
+}
+
+pub fn ProfilerControl.trigger_profile(p: ProfilerControl, tag: str, frames: i64 = 24, timeout_s: f64 = 30.0)
+    -> str needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    if tag.is_empty() || tag.len() > 180 || tag.starts_with(".") || frames < 1 {
+        fail value_err("Invalid profile tag or frame count")
+    }
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if !(is_ascii_alnum(b) || b == '_' || b == '-' || b == '.') {
+            fail value_err("Invalid profile tag or frame count")
+        }
+    }
+    let done = std.path.join(p.prof_dir, "$tag.done")
+    p.command("request", "profile $tag $frames", done, timeout_s)?
+    done
+}
+
+pub fn ProfilerControl.request_capture_ppm(p: ProfilerControl, timeout_s: f64 = 15.0)
+    -> (str, str) needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("capture")
+    let ppm = std.path.join(p.prof_dir, "capture-$pid-$nonce.ppm")
+    let done = "$ppm.done"
+    errdefer {
+        let _ = try profiler_unlink(ppm)
+        let _ = try profiler_unlink(done)
+    }
+    p.command("capture", ppm, done, timeout_s)?
+    (ppm, done)
+}

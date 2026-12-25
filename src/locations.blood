@@ -1,0 +1,164 @@
+namespace devbench
+
+@derive(std.Eq)
+pub enum TransporterId { None, Int(i64), Str(str) }
+
+pub struct LocationSpec {
+    id: str
+    name: str
+    zone: str
+    phase_group: Option<i64>
+    subphase: Option<str>
+    transporter_id: TransporterId
+    player_pos: Option<Vec3>
+    player_rot_y: Option<f64>
+    camera_eye: Option<Vec3>
+    camera_target: Option<Vec3>
+    camera_up: Option<Vec3>
+    camera_fov: Option<f64>
+    motion_presets: Vec<str>
+    bottleneck_notes: str
+    verified: bool
+    fallback_method: str
+}
+
+priv fn location_field(row: std.json.Value, key: str) -> view std.json.Value from { row } fails { DevError } {
+    row.get_view(key) ?? fail value_err("Missing or unexpected location field")
+}
+
+// Match Python str.strip(), including Unicode spaces and the ASCII separators.
+priv fn location_blank(s: str) -> bool {
+    for ch in s.chars() {
+        if !std.text.is_whitespace(ch) && !(ch >= 28 && ch <= 31) { return false }
+    }
+    true
+}
+
+priv fn location_text(row: std.json.Value, key: str) -> str fails { DevError } {
+    let s = location_field(row, key)?.as_str() ?? fail value_err("Expected nonempty $key")
+    if location_blank(s) { fail value_err("Expected nonempty $key") }
+    s
+}
+
+priv fn location_number(row: std.json.Value, key: str) -> Option<f64> fails { DevError } {
+    let n = location_field(row, key)?
+    if n.is_null() { return .None }
+    .Some(n.as_f64() ?? fail value_err("Invalid $key"))
+}
+
+priv fn location_vector(row: std.json.Value, key: str) -> Option<Vec3> fails { DevError } {
+    let v = location_field(row, key)?
+    if v.is_null() { return .None }
+    if !v.is_array() || v.len() != 3 { fail value_err("Invalid $key") }
+    let coords = [0.0f64, 0.0, 0.0]
+    for i in 0..3u64 {
+        let n = v.at_view(i) ?? fail value_err("Invalid $key")
+        coords[i] = n.as_f64() ?? fail value_err("Invalid $key")
+    }
+    .Some(Vec3 { x: coords[0], y: coords[1], z: coords[2] })
+}
+
+pub fn LocationSpec.from_dict(row: std.json.Value) -> LocationSpec fails { DevError } {
+    // All sixteen fields below must be present, including nullable ones.
+    if !row.is_object() || row.len() != 16 { fail value_err("Missing or unexpected location field") }
+    let id = location_text(row, "id")?
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= 'a' && b <= 'z') && (i == 0 || !(is_ascii_digit(b) || b == '_')) {
+            fail value_err("Invalid id or verified flag")
+        }
+    }
+    let verified = location_field(row, "verified")?.as_bool() ?? fail value_err("Invalid id or verified flag")
+    let phase = location_field(row, "phase_group")?
+    let phase_group = phase.as_i64()
+    if !phase.is_null() && (phase_group ?? -1) < 0 { fail value_err("Invalid phase_group") }
+    let tid = location_field(row, "transporter_id")?
+    let transporter_id: TransporterId = if tid.is_null() {
+        .None
+    } else if tid.is_str() {
+        .Str(location_text(row, "transporter_id")?)
+    } else {
+        let n = tid.as_i64() ?? -1
+        if n < 0 { fail value_err("Invalid transporter_id") }
+        .Int(n)
+    }
+    let subphase: Option<str> = if location_field(row, "subphase")?.is_null() {
+        .None
+    } else { .Some(location_text(row, "subphase")?) }
+    let player_pos = location_vector(row, "player_pos")?
+    let player_rot_y = location_number(row, "player_rot_y")?
+    let camera_eye = location_vector(row, "camera_eye")?
+    let camera_target = location_vector(row, "camera_target")?
+    let camera_up = location_vector(row, "camera_up")?
+    let camera_fov = location_number(row, "camera_fov")?
+    if camera_fov is .Some(fov) {
+        if fov <= 0.0 || fov >= 180.0 { fail value_err("Invalid camera FOV") }
+    }
+    if camera_up == .Some(Vec3 { x: 0.0, y: 0.0, z: 0.0 }) ||
+        (camera_eye.is_some() && camera_eye == camera_target) {
+        fail value_err("Degenerate camera")
+    }
+    let presets = location_field(row, "motion_presets")?
+    if !presets.is_array() { fail value_err("Invalid motion presets") }
+    let motion_presets = Vec.new<str>()
+    for i in 0..presets.len() {
+        let item = presets.at_view(i) ?? fail value_err("Invalid motion presets")
+        let s = item.as_str() ?? fail value_err("Invalid motion presets")
+        if location_blank(s) { fail value_err("Invalid motion presets") }
+        motion_presets.push(move s)
+    }
+    if verified && (phase_group.is_none() || subphase.is_none() || player_pos.is_none() ||
+        player_rot_y.is_none() || camera_eye.is_none() || camera_target.is_none() ||
+        camera_up.is_none() || camera_fov.is_none()) {
+        fail value_err("Verified locations require phase, player and camera data")
+    }
+    LocationSpec {
+        id, name: location_text(row, "name")?, zone: location_text(row, "zone")?,
+        phase_group, subphase, transporter_id, player_pos, player_rot_y, camera_eye,
+        camera_target, camera_up, camera_fov, motion_presets, verified,
+        bottleneck_notes: location_text(row, "bottleneck_notes")?,
+        fallback_method: location_text(row, "fallback_method")?,
+    }
+}
+
+pub const CATALOG: str = "config/locations.json"
+
+pub fn catalog_path() -> str needs { std.sys.Fs } {
+    // Installed binaries can live under bin/ or a nested build directory.
+    for base in [std.sys.Fs.read_link("/proc/self/exe") ?? "", std.sys.Fs.resolve(".") ?? ""] {
+        let dir = base.clone()
+        while !dir.is_empty() {
+            let path = std.path.join(dir, CATALOG)
+            if std.sys.Fs.exists(path) ?? false { return path }
+            let parent = std.path.parent(dir) ?? ""
+            if parent == dir { break }
+            dir = move parent
+        }
+    }
+    CATALOG
+}
+
+pub fn load_locations(path: str = "") -> Map<str, LocationSpec> needs { std.sys.Fs } fails { DevError } {
+    let src = std.sys.Fs.read_text(if path.is_empty() { catalog_path() } else { path.clone() }) catch {
+        std.Malformed { .. } => fail value_err("Invalid UTF-8 catalog"),
+        e => fail io_to_dev(e),
+    }
+    let doc = std.json.Value.parse(src) catch { e => fail json_to_dev(e) }
+    let schema = "Expected nonempty location catalog schema version 1"
+    let version = doc.get_view("schema_version") ?? fail value_err(schema)
+    let rows = doc.get_view("locations") ?? fail value_err(schema)
+    if version.as_i64() != .Some(1) || !rows.is_array() || rows.len() == 0 { fail value_err(schema) }
+    let catalog = Map.new<str, LocationSpec>()
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail value_err(schema)
+        let spec = LocationSpec.from_dict(row)?
+        if catalog.contains(spec.id) { fail value_err("Duplicate location ${spec.id}") }
+        catalog.insert(spec.id.clone(), move spec)
+    }
+    catalog
+}
+
+pub fn get_location(id: str, path: str = "") -> LocationSpec needs { std.sys.Fs } fails { DevError } {
+    let catalog = load_locations(path)?
+    catalog.remove(id) ?? fail err("KeyError", id)
+}
