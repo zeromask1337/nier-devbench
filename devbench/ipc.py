@@ -80,11 +80,13 @@ class CompanionClient:
         return self._request("state")
 
     def warp(self, phase_group: int, subphase: str, player_pos=None, transporter_id=None,
-             timeout_s: float = 30.0) -> dict:
+             timeout_s: float = 35.0) -> dict:
         end = _deadline(timeout_s)
         self._request("warp", phase_group=phase_group, subphase=subphase,
                       player_pos=player_pos, transporter_id=transporter_id, deadline=end)
-        return self._settle(end, 30, phase_group if transporter_id is None else None)
+        if transporter_id is not None:
+            time.sleep(min(2.5, _remaining(end, "fast travel fade")))
+        return self._settle(end, 20, phase_group if transporter_id is None else None)
 
     def teleport(self, x: float, y: float, z: float, rot_y: float | None = None) -> dict:
         return self._request("teleport", x=x, y=y, z=z, rot_y=rot_y)

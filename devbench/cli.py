@@ -147,8 +147,17 @@ def _camera(client: CompanionClient, args: argparse.Namespace) -> dict:
 def _warp(client: CompanionClient, spec: "LocationSpec", pos=None) -> dict:
     if spec.transporter_id is None and (spec.phase_group is None or spec.subphase is None):
         raise ValueError(f"{spec.id} has no catalog phase or transporter")
-    return client.warp(spec.phase_group, spec.subphase, player_pos=pos or spec.player_pos,
-                       transporter_id=spec.transporter_id)
+    if spec.transporter_id is not None:
+        cur = client.state()
+        if (spec.phase_group is not None and spec.subphase is not None
+                and (cur.get("phase_group") != spec.phase_group or cur.get("subphase") != spec.subphase)):
+            client.warp(spec.phase_group, spec.subphase)
+        return client.warp(None, None, player_pos=pos or spec.player_pos,
+                           transporter_id=spec.transporter_id)
+    cur = client.state()
+    if cur.get("phase_group") == spec.phase_group and cur.get("subphase") == spec.subphase and cur.get("in_gameplay"):
+        return cur
+    return client.warp(spec.phase_group, spec.subphase, player_pos=pos or spec.player_pos)
 
 
 def _measure(client: CompanionClient, layer: ProfilerControl, mode: str, seconds: float) -> dict:
@@ -167,7 +176,7 @@ def _measure(client: CompanionClient, layer: ProfilerControl, mode: str, seconds
             raise TimeoutError("No complete presentation log for the measurement window")
         time.sleep(.1)
     frames = [row for row in rows if row["mono_ns"] <= end]
-    if len(frames) < 2 or any(row["result"] or (row["swap_w"], row["swap_h"]) != (2560, 1440)
+    if len(frames) < 2 or any(row["result"] not in (0, 1000001003) or (row["swap_w"], row["swap_h"]) != (2560, 1440)
                               for row in frames):
         raise RuntimeError("Insufficient frames, failed present or non-1440p swapchain")
     # The first dt spans the start boundary and belongs partly to the warmup.
@@ -186,9 +195,12 @@ def _run_window(client: CompanionClient, layer: ProfilerControl, gate: "GpuGate"
     evidence = []
 
     def prepare():
-        client.teleport(*spec.player_pos, rot_y=spec.player_rot_y)
+        cur = client.state().get("player_pos") or [0, 0, 0]
+        dist = math.dist(cur, spec.player_pos) if len(cur) == 3 else 999.0
+        if dist > 0.75:
+            client.teleport(*spec.player_pos, rot_y=spec.player_rot_y)
         client.camera_set(spec.camera_eye, spec.camera_target, spec.camera_up, spec.camera_fov)
-        client.wait_ready()
+        client.wait_ready(settle_frames=12)
 
     def sample():
         prepare()
@@ -248,40 +260,65 @@ def _benchmark(args: argparse.Namespace) -> Path:
         windows = []
         session = manager.start(build=build, profile=True, capture=capture, vvl=vvl)
         try:
+            from .runner import _members, _scope
+
             client = CompanionClient(session["ipc_port"])
             layer = ProfilerControl(session["prof_dir"])
-            with GpuGate(ignore_pids=(session["pid"], session["gamescope_pid"])) as gate:
+            own_pids = {p for p in (session.get("pid"), session.get("gamescope_pid")) if p}
+            try:
+                own_pids.update(_members(_scope(session["id"], "gs")))
+                own_pids.update(_members(_scope(session["id"], "game")))
+            except ValueError:
+                pass
+            if vvl:
                 for location in locations:
                     spec = catalog[location]
                     client.camera_unlock()
                     _warp(client, spec)
-                    for mode in getattr(args, "motion", "still").split(","):
-                        seconds = getattr(args, "seconds", 10.)
-                        tag = f"{index:02}_{location}_{mode}"
-                        result, checks = _run_window(
-                            client, layer, gate, spec, mode, seconds, tag, profile=profile,
-                            capture_path=out / f"{tag}.png" if capture else None)
-                        summary["gpu_guard"].extend(checks)
-                        windows.append(dict(result, build=build, session=session["id"]))
+                    client.camera_set(spec.camera_eye, spec.camera_target, spec.camera_up, spec.camera_fov)
+                    client.wait_ready(settle_frames=6)
+                    tag = f"{index:02}_{location}_vvl"
+                    res = _measure(client, layer, "still", min(getattr(args, "seconds", 4.0), 4.0))
+                    windows.append(dict(res, location=spec.id, motion="still", tag=tag,
+                                        build=build, session=session["id"]))
+            else:
+                with GpuGate(ignore_pids=own_pids) as gate:
+                    for location in locations:
+                        spec = catalog[location]
+                        client.camera_unlock()
+                        _warp(client, spec)
+                        for mode in getattr(args, "motion", "still").split(","):
+                            seconds = getattr(args, "seconds", 10.)
+                            tag = f"{index:02}_{location}_{mode}"
+                            result, checks = _run_window(
+                                client, layer, gate, spec, mode, seconds, tag, profile=profile,
+                                capture_path=out / f"{tag}.png" if capture else None)
+                            summary["gpu_guard"].extend(checks)
+                            windows.append(dict(result, build=build, session=session["id"]))
         finally:
             manager.stop()
         summary["integrity"].append({"session": session["id"], "protected_paths": "verified"})
         logs = Path(session["log_dir"])
+        proton_log = logs / "steam-524220.log"
+        stderr_log = proton_log if proton_log.exists() else logs / "game.log"
         if build != "stock":
             from .nvr_counters import collect_counters
 
             dxvk = logs / "NieRAutomata_d3d11.log"
-            stderr = logs / "game.log"
             ranges = {row["tag"]: (row["first_frame"], row["last_frame"]) for row in windows}
             counters = collect_counters(dxvk if dxvk.exists() else None,
-                                        stderr if stderr.exists() else None, ranges)
+                                        stderr_log if stderr_log.exists() else None, ranges)
             for row in windows:
                 row.update(counters["locations"][row["tag"]])
             summary.setdefault("session_counters", {})[session["id"]] = counters["totals"]
         summary["results"].extend(windows)
         if vvl:
-            with (logs / "game.log").open(errors="replace") as log:
-                summary["vvl_errors"] = sum("Validation Error" in line or "VUID-" in line for line in log)
+            vvl_errors = 0
+            for log_path in (proton_log, logs / "game.log"):
+                if log_path.exists():
+                    with log_path.open(errors="replace") as log:
+                        vvl_errors += sum("Validation Error" in line or "VUID-" in line for line in log)
+            summary["vvl_errors"] = vvl_errors
     if args.command == "discover":
         from .discover import analyze_coverage
 

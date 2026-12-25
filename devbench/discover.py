@@ -52,8 +52,14 @@ class NvrCoverageCatalog(dict):
         self.source = Path(source)
         self.fingerprints = {}
         self.structural = {}
+        self.outputs = {}
         self.references = defaultdict(list)
         self.replay_only = set()
+        run_sh = self.source / "tests/run.sh"
+        if run_sh.is_file():
+            for digest, name in re.findall(r"([0-9a-f]{64})\s+(\S+\.spv)", run_sh.read_text(encoding="utf-8"), re.I):
+                hint = "R32_Motion" if "motion" in name else "R10" if "cascade" in name else BLOOM if "bloom" in name else "C2" if "tiles" in name else "Other"
+                self.outputs[digest.lower()] = dict(component="nvr-output", optimization_name=name, file="tests/run.sh", pass_hint=hint)
         for sub in ("src", "bridge/shading/src"):
             root = self.source/sub
             if not root.is_dir():
@@ -89,8 +95,11 @@ class NvrCoverageCatalog(dict):
         return cls(source)
 
     def match(self, sha, fnv="", matcher=""):
-        if sha.lower() in self and sha.lower() not in self.replay_only:
-            return self[sha.lower()]
+        key = sha.lower()
+        if key in self and key not in self.replay_only:
+            return self[key]
+        if key in self.outputs:
+            return self.outputs[key]
         return self.fingerprints.get(fnv.lower().removeprefix("0x")) or self.structural.get(matcher)
 
 

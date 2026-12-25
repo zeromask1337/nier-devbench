@@ -222,6 +222,7 @@ def analyze_profile(prof_dir, tag=None):
                       and e.get("format") in (0, 100) and e.get("w")), screen)
         previous, ordinal, barriers = None, 0, 0
         spans = []
+        render_starts = []
         anchor = events[0].get("start_tick", 0) if events else 0
         for e in events:
             if e["op"] == "render":
@@ -237,7 +238,9 @@ def analyze_profile(prof_dir, tag=None):
                 modulus = 1 << e.get("bits", 64)
                 ticks = (e["start_tick"] - anchor + modulus//2) % modulus - modulus//2
                 start = ticks * meta["period_ns"]/1000
-                spans.append((start, start+us))
+                spans.append((start, start+us, e["op"]))
+                if e["op"] in ("render", "dispatch"):
+                    render_starts.append(start)
             costs = list(_weights(uses, children[e["event"]], by_event, us))
             if not costs:
                 times[bucket] += us
@@ -258,12 +261,22 @@ def analyze_profile(prof_dir, tag=None):
                 for field in ("draws", "dispatches", "indexed", "vertices", "indices"):
                     row[field] += use.get(field, 0)
         if spans:
-            spans.sort()
-            end = spans[0][0]
-            for a, b in spans:
-                times["Gaps"] += max(0., a-end)
+            # Exclude separate async-upload copy/barrier command buffers that executed
+            # > 1 ms before the frame's main graphics/compute pass sequence.
+            first_main = min(render_starts) if render_starts else min(s[0] for s in spans)
+            main_spans = sorted((a, b) for a, b, op in spans
+                                if op in ("render", "dispatch") or a >= first_main - 1000.)
+            if not main_spans:
+                main_spans = sorted((a, b) for a, b, _ in spans)
+            end = main_spans[0][0]
+            active_end = end
+            for a, b in main_spans:
+                gap = max(0., a - end)
+                if gap <= 1500.:
+                    times["Gaps"] += gap
                 end = max(b, end)
-            whole = end-spans[0][0]
+                active_end = max(active_end, b)
+            whole = sum(times.values())
         else:
             whole = sum(times.values())
         samples.append(dict(frame=frame, passes_us=times, barriers=barriers, gpu_ms=whole/1000,

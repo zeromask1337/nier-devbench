@@ -148,15 +148,16 @@ Shader identify(const VkShaderModuleCreateInfo* info) {
         u32 len = *a >> 16, op = *a & 65535;
         if (!len || len > n - i)
             return s;
-        // OpCapability SampleRateShading, Op[Member]Decorate Sample or
-        // BuiltIn SampleId/SamplePosition. Never scan arbitrary literal words.
-        if (op == 17 && len == 2 && a[1] == 35)
-            s.sample = true;
+        // Vulkan spec sample-shading triggers in SPIR-V: Op[Member]Decorate Sample,
+        // BuiltIn SampleId/SamplePosition, or GLSL.std.450 InterpolateAtSample (77).
+        // OpCapability SampleRateShading alone does not trigger sample-rate shading.
         if (op == 71 || op == 72) {
             unsigned j = op == 71 ? 2 : 3;
             if (len > j && (a[j] == 17 || (a[j] == 11 && len > j + 1 && (a[j + 1] == 18 || a[j + 1] == 19))))
                 s.sample = true;
         }
+        if (op == 12 && len >= 5 && a[4] == 77)
+            s.sample = true;
         i += len;
     }
 #ifdef NVR_MATCHERS
