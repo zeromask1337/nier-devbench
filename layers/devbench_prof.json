@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_LOCAL_nier_devbench",
+    "type": "GLOBAL",
+    "library_path": "./devbench_prof.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "NieR DevBench GPU profiler and framebuffer observer"
+  }
+}
