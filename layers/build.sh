@@ -80,12 +80,20 @@ if ! cached "$archive"; then
 fi
 
 # Blood 0.0.23 leaves both compiler atomics as calls through libatomic.
-# Optimize just the allocation-free idle lookup across Blood's IR shards.
+# Optimize just the allocation-free idle lookup.
 idle=build/idle.o
 if ! cached "$idle"; then
     idle="$work/idle.o"
     BLOOD_CPU=generic blood build telemetry.main --release --emit ir -o "$work/ir"
-    llvm-link "$work"/ir/*-shard_*.ll "$work"/ir/*-const_shard_*.ll "$work"/ir/*-entry.ll |
+    # Blood emits the lookup and its inline helpers together. Find the
+    # definition by name, so LLVM needn't parse the rest of the program.
+    # The import check below rejects any new cross-shard dependencies.
+    if ! shard=$(LC_ALL=C grep -l '^define .*@db_idle_ir(' "$work"/ir/*.ll) ||
+       [[ $shard == *$'\n'* ]]; then
+        echo 'Expected exactly one Blood IR shard defining db_idle_ir.' >&2
+        exit 1
+    fi
+    llvm-link "$shard" |
         opt -passes='internalize,globaldce' --internalize-public-api-list=db_idle_ir -S -o "$work/idle.ll"
     # Match only a 64-bit acquire load (2) and a relaxed (0) 32-bit increment.
     # Use a separate link name so the static library cannot bind the unoptimized

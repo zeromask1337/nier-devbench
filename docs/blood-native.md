@@ -35,6 +35,9 @@ TypeScript. Those files remain outside the three applications.
 6. **Layer archive reuse** on `compute-wins/blood-layer-reuse`. High impact
    for [unchanged layer builds](#layer-archive-reuse) and low risk. It
    preserves the optimized library and removes the repeat-build overhead.
+7. **Forced layer builds** on `compute-wins/blood-forced-build`. Medium
+   impact and low risk. The [idle lookup build](#forced-layer-builds)
+   now links only the Blood IR file that defines the callback.
 
 ## Original port measurements against the previous Blood and C++ build
 
@@ -171,6 +174,31 @@ alternating trials with the layer cache keys removed measured about 968 ms
 of CPU time for both versions. All libraries built with the draw fix matched
 byte for byte. [The regression test](../tests/idle.sh) exercises concurrent
 repair, source discovery, symbol checks and failed links.
+
+## Forced layer builds
+
+Blood 0.0.23 emits `db_idle_ir` and its inline helpers together. The
+[layer build](../layers/build.sh) finds that file by the function definition
+before invoking LLVM. This avoids linking the rest of the program just to
+discard it. A missing or ambiguous definition stops the build. The ABI,
+atomic ordering and import checks still run on a newly compiled object.
+If a future compiler splits out a required helper, review the emitted IR
+and run [the idle regression test](../tests/idle.sh) before updating the build.
+
+Removing both layer keys forced the archive and lookup to rebuild with
+two Blood jobs and warm compiler caches. These are medians from 12 pairs
+with alternating order. Both inputs and the linked library matched byte
+for byte on every run.
+
+| Forced layer build | CPU | Elapsed |
+| --- | ---: | ---: |
+| All program inputs, `09fa2d2` | 979.6 ms | 753.7 ms |
+| Only the lookup file | 833.4 ms | 611.1 ms |
+
+The change saved 14.9% of CPU time and 18.9% of elapsed time. Unchanged
+builds stayed near 78 ms of CPU time. In four additional pairs with empty
+Blood caches, each build compiled 53 units. Elapsed time improved in only
+two pairs, so a first-build speedup remains unproven.
 
 ## What to check when changing the native interfaces
 

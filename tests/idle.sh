@@ -19,6 +19,23 @@ BLOOD_JOBS=1 ./build.sh
 [[ $(stat -c %i build/idle.o) == "$idle" && $(stat -c %i build/profiler.a) == "$archive" ]]
 sha256sum --check --quiet previous
 
+# Force both Blood builds. Only the shard containing the idle definition
+# should reach llvm-link, and both rebuilt files must be byte-identical.
+rm build/{idle,profiler}.key
+(
+    # shellcheck disable=SC2329 # The child build script invokes this function.
+    llvm-link() {
+        echo "$#" >> link-count
+        command llvm-link "$@"
+    }
+    export -f llvm-link
+    ./build.sh
+)
+[[ $(<link-count) == 1 ]]
+[[ $(stat -c %i build/idle.o) != "$idle" && $(stat -c %i build/profiler.a) != "$archive" ]]
+sha256sum --check --quiet previous
+archive=$(stat -c %i build/profiler.a)
+
 # Cache hits still validate the idle object's imports.
 ln -s /bin/false "$tmp/broken/llvm-nm"
 if PATH="$tmp/broken:$PATH" ./build.sh > symbol.log 2>&1; then
@@ -51,6 +68,16 @@ other=$!
 wait "$other"
 [[ $(stat -c %i build/idle.o) == "$idle" ]]
 sha256sum --check --quiet previous
+
+# A missing entry point must leave the last successful build intact.
+sed -i 's/"db_idle_ir"/"db_idle_missing"/' src/vk_dispatch.blood
+if ./build.sh > missing.log 2>&1; then
+    echo 'Unexpectedly accepted a missing idle lookup' >&2
+    exit 1
+fi
+grep -q 'Expected exactly one Blood IR shard' missing.log
+sha256sum --check --quiet previous
+cp "$root/layers/src/vk_dispatch.blood" src/
 
 # An unexpected memory order must invalidate the cache and stop the link.
 # Preserve the previously published layer and last known good object.
