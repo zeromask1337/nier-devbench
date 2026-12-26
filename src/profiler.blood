@@ -622,16 +622,16 @@ priv struct Programs {
     rows: Vec<ShaderUse> = []
 }
 
-// As in coverage analysis, split pipeline time equally between known stages.
+// Attribute each draw or dispatch to its primary shader stage (cs > fs > vs)
+// so graphics passes report true per-shader GPU µs and % of pass without
+// splitting fragment cost in half or letting a shared VS dominate R26/R32E.
 priv fn Programs.record_stages(mut programs: Programs, s: ShaderUse, tag: view str, method: str, us: f64) {
-    let stages = [
-        ShaderStage { stage: "fs", digest: stage_string(s.fs_sha), fnv: stage_string(s.fs_fnv), matcher: stage_string(s.fs_match) },
+    let candidates = [
         ShaderStage { stage: "cs", digest: stage_string(s.cs_sha), fnv: stage_string(s.cs_fnv), matcher: stage_string(s.cs_match) },
+        ShaderStage { stage: "fs", digest: stage_string(s.fs_sha), fnv: stage_string(s.fs_fnv), matcher: stage_string(s.fs_match) },
         ShaderStage { stage: "vs", digest: stage_string(s.vs_sha), fnv: stage_string(s.vs_fnv), matcher: stage_string(s.vs_match) },
     ]
-    let active = 0u64
-    for stage in stages { if !stage.digest.is_empty() { active += 1 } }
-    for stage in stages {
+    for stage in candidates {
         if stage.digest.is_empty() { continue }
         let key = PassShaderKey { tag: tag.to_owned(), stage: stage.stage.to_owned(), sha256: stage.digest.to_owned(),
             fnv: stage.fnv.to_owned(), matcher: stage.matcher.to_owned(), attribution: method.clone() }
@@ -640,9 +640,10 @@ priv fn Programs.record_stages(mut programs: Programs, s: ShaderUse, tag: view s
             programs.series.insert(move key, ShaderSeries { times: Vec.filled(programs.count, 0.0) })
         }
         let rows = programs.series.values_view_mut()
-        rows[i].times[programs.frame_index] += us / active.to_f64()
+        rows[i].times[programs.frame_index] += us
         rows[i].draws += s.draws
         rows[i].dispatches += s.dispatches
+        return
     }
 }
 

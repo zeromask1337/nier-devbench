@@ -23,9 +23,41 @@ test "cli parses commands and rejects invalid options" {
                  "sweep --locations all", "warp city --pos 1,2", "camera motion still --duration 0",
                  "abba --a stock --b live-v31 --locations all --pairs 0", "analyze discover --src .",
                  "analyze discover --src . --prof-dir . city=a", "analyze discover --src . missing",
+                 "compare", "compare one two three",
                  "session unknown", "state --profile", "warp city --pos 1,nan,3"] {
         let parsed: Option<DevCommand> = try parse_command(line.split(" "))
         assert parsed.is_none()
+    }
+}
+
+test "cli benchmark controls, labels and warm-up bounds" {
+    provide { std.sys.Host } {
+        let paths = RunnerPaths {}
+        let catalog = Map.new<str, LocationSpec>()
+        let .Session { action: .Stop, keep_steam: true, .. } = parse_command(["session", "stop", "--keep-steam"])?
+            else { fail value_err("Expected session stop with Steam retained") }
+        let abba = "abba --a live --b live --locations city"
+        let sweep = "sweep --build live --locations city"
+        let cmd = parse_command(["abba", "--a", "live", "--b", "live", "--locations", "city",
+            "--profile", "--profile-draws", "--capture", "--warmup", "12", "--keep-steam", "--no-stabilize",
+            "--opt-a", "NIER_AO=0", "--opt-b", "NIER_AO=1"])?
+        let plan = benchmark_plan(cmd, catalog, paths)?
+        assert plan.profile && plan.profile_draws && plan.capture && plan.warmup == 12.0
+        assert plan.keep_steam && !plan.stabilize && plan.arm_tags == ["a", "b", "b", "a"]
+        assert plan.arm_label_a == "live (NIER_AO=0)" && plan.arm_label_b == "live (NIER_AO=1)"
+        let draws = benchmark_plan(parse_command("$sweep --profile-draws --warmup 5".split(" "))?, catalog, paths)?
+        assert draws.profile && draws.profile_draws && !draws.capture && draws.warmup == 5.0
+        assert draws.stabilize && !draws.keep_steam && draws.arm_tags.is_empty()
+        let abba_draws = benchmark_plan(parse_command("$abba --profile-draws --warmup 0".split(" "))?, catalog, paths)?
+        assert abba_draws.profile && abba_draws.profile_draws && abba_draws.warmup == 0.0
+        assert benchmark_plan(parse_command(sweep.split(" "))?, catalog, paths)?.warmup == 0.0
+        assert benchmark_plan(parse_command(abba.split(" "))?, catalog, paths)?.warmup == 15.0
+        for prefix in [abba, sweep] {
+            for value in ["-1", "nan", "inf", "9223372037", "1e100"] {
+                let parsed: Option<DevCommand> = try parse_command("$prefix --warmup=$value".split(" "))
+                assert parsed.is_none()
+            }
+        }
     }
 }
 
@@ -35,7 +67,7 @@ test "cli top level and nested help" {
         assert code == 0 && message.contains("devbench")
         if line.starts_with("-") {
             for name in ["warp", "state", "camera", "session", "sweep", "abba", "discover", "vvl", "build-nvr",
-                         "test-nvr", "report", "diff", "analyze"] { assert message.contains(name) }
+                         "test-nvr", "compare", "report", "diff", "analyze"] { assert message.contains(name) }
         }
     }
 }
@@ -58,8 +90,9 @@ test "cli measurement excludes warmup and post-window presents" {
     assert (try measurement(rows, 0, 60000000)).is_err()
 }
 
-test "cli abba order cleanup counters and interruption" {
-    provide { std.sys.Host } {
+test "cli abba order comparison cleanup counters and interruption" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
+              LiveCompanionReader, LiveSessionRuntime } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let root = tmp.path()
@@ -70,37 +103,123 @@ test "cli abba order cleanup counters and interruption" {
         let paths = RunnerPaths { state_root: root.clone() }
         let plan = benchmark_plan(cmd, catalog, paths)?
         assert plan.locations == ["desert_center"] && plan.seconds == 10.0 && plan.motions == ["still"]
-        std.sys.write_text(tmp.join("game.log")?, "frame=600 seedOnceSkipped=10\nframe=1200 seedOnceSkipped=80\n")?
+        std.sys.write_text(tmp.join("game.log")?,
+            "frame=1 r26ExtHits=2\nframe=600 seedOnceSkipped=10\nframe=1200 seedOnceSkipped=80\nframe=1800 r26ExtHits=5\n")?
         let stops = 0u64
+        let releases = 0u64
         let stats = Measurement { fps: 40.0, seconds: 30.0, frames: 1200, p99_ms: 30.0,
             start_mono_ns: 0, end_mono_ns: 30000000000, first_frame: 5, last_frame: 1205 }
-        let path = run_benchmark(plan, catalog, paths,
+        let (path, comparison) = run_benchmark(plan, catalog, paths,
             { mut _manager, build, opts =>
-                assert opts.profile && !opts.capture && !opts.vvl
+                assert opts.profile && !opts.capture && !opts.vvl && opts.keep_steam
                 .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: root.clone() })
             },
-            { session, mut summary =>
+            { session, arm, mut summary =>
                 summary.results.push(BenchmarkRow { stats, location: "desert_center", motion: "still",
-                    tag: "mock", build: session.build.clone(), session: session.id.clone() })
+                    tag: "mock", build: session.build.clone(), session: session.id.clone(), arm: arm.clone() })
                 .Ok(())
             },
-            { mut _manager => stops += 1; .Ok(()) })?
-        assert stops == 4 && path == tmp.join("summary.json")?
+            { mut _manager => stops += 1; .Ok(()) },
+            { keep => assert !keep; releases += 1; .Ok(()) })?
+        assert stops == 4 && releases == 1 && path == tmp.join("summary.json")?
         let summary = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        let report = comparison ?? fail runtime_err("Missing ABBA comparison")
+        assert report.matched_count == 1 && report.label_a == "stock" && report.label_b == "live-v31"
+        assert summary.get("comparison")? == std.json.Value.parse(std.json.encode(report))?
+        assert dispatch(parse_command(["compare", root.clone()])?)? == format_compare_report(report)
+        let json = dispatch(parse_command(["compare", path.clone(), "--json"])?)?
+        assert std.json.Value.parse(json)? == summary.get("comparison")?
         let rows = summary.get("results")?
         assert rows.len() == 4 && summary.get("integrity")?.len() == 4
         let builds = ["stock", "live-v31", "live-v31", "stock"]
+        let arms = ["a", "b", "b", "a"]
         for i in 0..4u64 {
             assert rows.at(i)?.get("build")?.as_str() == .Some(builds[i].clone())
+            assert rows.at(i)?.get("arm")?.as_str() == .Some(arms[i].clone())
             assert rows.at(i)?.get("fps")?.as_f64() == .Some(40.0)
         }
         assert rows.at(1)?.get("activation_rates")?.get("seedOnce")?.as_f64() == .Some(1.0)
         assert rows.at(0)?.get_view("activation_rates").is_none()
+        assert rows.at(0)?.get_view("bracketed_counters").is_none()
+        assert rows.at(1)?.get("bracketed_counters")?.at(0)?.as_str() == .Some("r26ExtHits")
         let .Err(e) = try run_benchmark(plan, catalog, paths,
             { mut _manager, _build, _opts => .Ok(SessionInfo { id: "mock" }) },
-            { _session, mut _summary => .Err(runtime_err("interrupted")) },
-            { mut _manager => stops += 1; .Ok(()) }) else { fail runtime_err("Expected interruption") }
-        assert e.message == "interrupted" && stops == 5
+            { _session, _arm, mut _summary => .Err(runtime_err("interrupted")) },
+            { mut _manager => stops += 1; .Err(runtime_err("stop failed")) },
+            { _keep => releases += 1; .Err(runtime_err("release failed")) }) else { fail runtime_err("Expected interruption") }
+        assert e.message == "interrupted" && stops == 5 && releases == 2
+    }
+}
+
+test "cli abba keeps Steam and saves unmatched samples without a comparison" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let catalog = Map.new<str, LocationSpec>()
+            let paths = RunnerPaths {}
+            let cmd = parse_command(["abba", "--a", "stock", "--b", "stock", "--locations", "all",
+                "--pairs", "1", "--keep-steam", "--out", "/run", "--opt-b", "NIER_AO=1"])?
+            let plan = benchmark_plan(cmd, catalog, paths)?
+            let releases = 0u64
+            let stats = Measurement { fps: 60.0, seconds: 1.0, frames: 60, p99_ms: 20.0,
+                start_mono_ns: 0, end_mono_ns: 1000000000, first_frame: 1, last_frame: 61 }
+            let (path, report) = run_benchmark(plan, catalog, paths,
+                { mut _manager, build, opts =>
+                    assert opts.keep_steam
+                    .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: "/logs" })
+                },
+                { session, arm, mut summary =>
+                    let location = if arm == .Some("a") { "city" } else { "park" }
+                    summary.results.push(BenchmarkRow { stats, location, motion: "still", tag: "mock",
+                        build: session.build.clone(), session: session.id.clone(), arm: arm.clone() })
+                    .Ok(())
+                },
+                { mut _manager => .Ok(()) },
+                { _keep => releases += 1; .Ok(()) })?
+            assert releases == 0 && report.is_none()
+            let summary = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+            assert summary.get("results")?.len() == 4 && summary.get_view("comparison").is_none()
+        }
+    }
+}
+
+test "cli releases Steam on failed launch and reports cleanup failures after success" {
+    provide { std.sys.MemFs } {
+        let paths = RunnerPaths {}
+        let catalog = Map.new<str, LocationSpec>()
+        let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
+        let releases = 0u64
+        let stops = 0u64
+        for launch_error in [true, false] {
+            let .Err(e) = try run_benchmark(plan, catalog, paths,
+                { mut _manager, _build, _opts =>
+                    if launch_error { .Err(runtime_err("launch failed")) }
+                    else { .Ok(SessionInfo { id: "mock", build: "stock", log_dir: "/logs" }) }
+                },
+                { _session, arm, mut _summary => assert arm.is_none(); .Ok(()) },
+                { mut _manager => stops += 1; .Ok(()) },
+                { _keep => releases += 1; .Err(runtime_err("release failed")) })
+                else { fail runtime_err("Expected benchmark failure") }
+            if launch_error { assert e.message == "launch failed" && stops == 0 }
+            else { assert e.message == "release failed" && stops == 1 }
+        }
+        assert releases == 2
+    }
+}
+
+test "cli compare dispatch reads two run paths in text and JSON modes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
+              LiveCompanionReader, LiveSessionRuntime } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/before")?
+            std.sys.write_text("/before/summary.json", r#"{"results":[{"location":"park","fps":50}]}"#)?
+            std.sys.write_text("/after.json", r#"{"results":[{"location":"park","fps":55}]}"#)?
+            let json = dispatch(parse_command(["compare", "/before", "/after.json", "--json"])?)?
+            let report = std.json.decode<CompareReport>(json)?
+            assert report.label_a == "before" && report.label_b == "after.json"
+            assert report.pooled_a_fps == 50.0 && report.pooled_b_fps == 55.0
+            let table = dispatch(parse_command(["compare", "/before", "/after.json"])?)?
+            assert table == format_compare_report(report) && table.contains("Geomean FPS")
+        }
     }
 }
 

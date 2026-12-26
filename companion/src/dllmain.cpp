@@ -464,19 +464,18 @@ struct PlayerPin {
     Vec3 position{};
     float yaw = 0;
 
-    void update(ScenePrefix* scene, StateSnapshot& s, const Mutation* request) {
+    const char* update(ScenePrefix* scene, StateSnapshot& s, const Mutation* request) {
         if (request) active = request->pinPlayer;
-        if (!active) return;
-        if (scene != &at<ScenePrefix>(rva::scene) || !s.gameplay || s.loading || s.fading || s.pending) {
-            active = false;
-            return;
-        }
+        if (!active) return nullptr;
+        if (scene != &at<ScenePrefix>(rva::scene)) { active = false; return "scene mismatch"; }
+        if (s.loading) { active = false; return "scene loading"; }
+        if (s.fading) { active = false; return "scene fading"; }
+        if (!s.gameplay) { active = false; return "not in gameplay"; }
         auto player = controlledPlayer();
         const auto current = at<u32>(rva::playerHandle);
-        if (!player || player->action == 0xd3 || !current) {
-            active = false;
-            return;
-        }
+        if (!player) { active = false; return "controlled player unavailable"; }
+        if (player->action == 0xd3) { active = false; return "player in action 0xd3"; }
+        if (!current) { active = false; return "player handle zero"; }
         if (request) {
             handle = current;
             phaseHash = s.phase.hash;
@@ -486,7 +485,7 @@ struct PlayerPin {
         }
         if (handle != current || phaseHash != s.phase.hash || group != s.phase.group) {
             active = false;
-            return;
+            return "player or phase changed";
         }
         const float dx = position.x - s.position.x, dy = position.y - s.position.y;
         const float dz = position.z - s.position.z;
@@ -496,7 +495,7 @@ struct PlayerPin {
         const float speed2 = v.x*v.x + v.y*v.y + v.z*v.z;
         if (!std::isfinite(distance2) || !std::isfinite(delta) || !std::isfinite(speed2)) {
             active = false;
-            return;
+            return "non-finite player pose";
         }
         // Only a substantial displacement warrants resetting position history.
         if (distance2 > .35f * .35f) {
@@ -509,6 +508,7 @@ struct PlayerPin {
             samplePlayer(s);
         }
         s.stabilized = active = s.hasPlayer;
+        return s.stabilized ? nullptr : "player lost after pose reset";
     }
 };
 
@@ -591,8 +591,8 @@ i32 hookSceneTick(ScenePrefix* scene) {
         if (command.pinPlayer && arrival.expires && s.timestamp <= arrival.expires) {
             failure = "arrival pending";
         } else {
-            pin.update(scene, s, &command);
-            if (command.pinPlayer && !s.stabilized) failure = "cannot pin player outside stable gameplay";
+            const char* reason = pin.update(scene, s, &command);
+            if (command.pinPlayer && !s.stabilized) failure = reason ? reason : "cannot pin player outside stable gameplay";
         }
     } else if (claimed) {
         pin = {}; // release before any warp, fast travel or direct teleport
