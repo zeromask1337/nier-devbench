@@ -16,6 +16,7 @@ pub struct CounterLog {
 @derive(std.Json)
 pub struct CounterLocation {
     pub counters: Map<str, u64>
+    @std.Json(omit_empty) pub bracketed: Vec<str> = []
     pub sampled_frames: Map<str, Vec<u64>>
     pub activation_rates: Map<str, f64>
     pub fallback_rates: Map<str, f64>
@@ -48,7 +49,7 @@ priv fn counter_group(s: str) -> str {
 priv fn report_line(s: str) -> bool {
     for token in ["aoV3", "bloomOpt ", "coverage programs", "UI distortion ", "shadow filter ",
         "cascade ", "cascade-strip ", "ao=", "post ", "volume ", "contour ", "bilateral ",
-        "velocity ", "particles ", "depth frames"] {
+        "velocity ", "particles ", "depth frames", "shadingExtConverted", "r26ExtHits"] {
         if s.starts_with(token) { return true }
     }
     false
@@ -134,7 +135,7 @@ priv fn standalone(line: str) -> bool {
         let start = end
         while start > 0 && scan_word(line.byte(start - 1)) { start -= 1 }
         for token in ["c2Coarse", "shadowSlice", "shadowSeamless", "seedOnce", "seedExt", "windQuery",
-            "windReject", "cascade", "aoV3", "joinRel", "r26", "post", "motionDiscard", "bloomOpt", "clearFolds"] {
+            "windReject", "cascade", "aoV3", "joinRel", "shadingExtConverted", "r26", "post", "motionDiscard", "bloomOpt", "clearFolds"] {
             if end - start >= token.len() && line[start..start + token.len()].eq_fold(token) { return true }
         }
         if start >= 5 && end - start >= 5 && line.is_char_boundary(start - 5) &&
@@ -234,7 +235,7 @@ priv fn read_pairs(s: str, group: str, mut values: Map<str, u64>) {
         if stop == digits || (stop < s.len() && scan_word(s.byte(stop))) { continue }
         let name = counter_name(group, s[start..end])
         let nums = [0u64; 3]
-        let mask = name == "aoV3RejectMask"
+        let mask = name == "aoV3RejectMask" || name == "aoV3InputRejectMask"
         nums[0] = counter_number(s, pos, stop, mask)
         let count = 1u64
         while stop < s.len() && s.byte(stop) == '/' {
@@ -307,8 +308,11 @@ priv fn CounterTimeline.parse(mut log: CounterTimeline, source: str) {
         }
         let implicit = frame.is_none()
         if frame is .Some(f) { last = std.num.max(last, f) }
-        else if values.lookup("shadowSliceFrames") is .Some(f) { frame = .Some(f) }
-        else if values.lookup("c2CoarseDispatches") is .Some(f) { frame = .Some(f) }
+        // These counters can count gameplay only. Never move behind the
+        // latest global frame observed in this stream.
+        else if values.lookup("shadowSliceFrames") is .Some(f) { frame = .Some(std.num.max(last, f)) }
+        else if values.lookup("c2CoarseDispatches") is .Some(f) { frame = .Some(std.num.max(last, f)) }
+        else if last > 0 && values.contains("keepLayoutHits") { frame = .Some(last) }
         else if values.contains("windQueryIssued") {
             wind = std.num.max(wind + 600, last / 600 * 600)
             frame = .Some(wind)
@@ -420,13 +424,26 @@ priv fn counter_window(snapshots: [CounterSnapshot], start: u64, end: u64) -> Co
     let values = Map.new<str, u64>()
     let bounds = Map.new<str, Vec<u64>>()
     let last = Map.new<str, (u64, u64)>()
+    let bracketed = Vec.new<str>()
     for snap in snapshots {
-        if snap.frame < start { continue }
-        if snap.frame > end { break }
         for i in 0..snap.counters.len() {
             let key = snap.counters.keys_view()[i]
             let value = snap.counters.values_view()[i]
+            // Each counter has its own cadence. Keep the latest baseline,
+            // then use only the first post-window reading for unsampled keys.
+            if start != 0 && snap.frame <= start {
+                last.insert_str_view(key, (value, snap.frame))
+                continue
+            }
             let prior = last.lookup(key)
+            if snap.frame > end {
+                if prior is .Some(before) && before.1 <= start && !values.contains(key) {
+                    values.insert_str_view(key, counter_change(key, before.0, value))
+                    bounds.insert_str_view(key, [before.1, snap.frame])
+                    bracketed.push(key.clone())
+                }
+                continue
+            }
             // Only a window starting at zero has an implicit baseline.
             if prior.is_some() || start == 0 {
                 let (previous, baseline) = prior ?? (0u64, 0u64)
@@ -443,9 +460,10 @@ priv fn counter_window(snapshots: [CounterSnapshot], start: u64, end: u64) -> Co
             last.insert_str_view(key, (value, snap.frame))
         }
     }
+    bracketed.sort()
     let active = activation_rates(values)
     let fallback = paired_fallbacks(active)
-    CounterLocation { counters: move values, sampled_frames: move bounds, activation_rates: move active, fallback_rates: move fallback }
+    CounterLocation { bracketed, counters: move values, sampled_frames: move bounds, activation_rates: move active, fallback_rates: move fallback }
 }
 
 pub fn collect_counters(dxvk_log: Option<str>, stderr_log: Option<str>, locations: Map<str, (u64, u64)>)

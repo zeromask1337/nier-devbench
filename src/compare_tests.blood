@@ -1,0 +1,128 @@
+namespace devbench
+
+priv const COMPARE_FIXTURE_A: str = r#"{"command":"bench","results":[
+  {"location":"Park","motion":"still","fps":50,"seconds":1,"p99_ms":20,"tag":"a1",
+   "profile":{"gpu_ms":6,"passes":{"R07":{"mean_us":25},"R26":{"mean_us":100},"Gaps":5},
+     "pass_hotlists":{"R26":[{"sha256":"aaaa","stage":"fs","mean_us":10},{"sha256":"bbbb","stage":"vs","mean_us":20},
+       {"sha256":"cccc","stage":"fs","mean_us":15},{"sha256":"dddd","stage":"fs","mean_us":8}]}},
+   "cpu":{"main":{"ms_per_frame":3,"util_pct":50},"dxvk_cs":{"ms_per_frame":1},"total":{"util_pct":130}}},
+  {"location":"Park","motion":"still","fps":150,"seconds":3,"p99_ms":10,"tag":"a2",
+   "profile":{"gpu_ms":4,"passes":{"R26":{"mean_us":200}},"pass_hotlists":{"R26":[{"sha256":"aaaa","stage":"fs","mean_us":40}]}},
+   "cpu":{"main":{"ms_per_frame":1,"util_pct":30}}},
+  {"location":"Park","motion":"orbit360","fps":80,"seconds":1,"profile":{"passes":{"R07":30}}},
+  {"location":"Unmatched","tag":"excluded","motion":"still","fps":1,"seconds":2000}
+],"gpu_guard":[{"tag":"excluded","attempts":[{"pre":{"sample":{"core_mhz":9999}}}]},{"tag":"a1","attempts":[{"pre":{"sample":{"core_mhz":1400,"mem_mhz":3500,"temp_c":64}},
+ "samples":[{"sample":{"core_mhz":1450,"mem_mhz":3600,"temp_c":68}}],"post":{"sample":{"core_mhz":1430,"temp_c":71}}}]}]}"#
+
+priv const COMPARE_FIXTURE_B: str = r#"{"results":[
+  {"location":"Park","motion":"orbit360","fps":100,"seconds":2,"profile":{"passes":{"R07":{"mean_us":20}}}},
+  {"location":"Park","motion":"still","fps":144,"seconds":2,"p99_ms":13,"tag":"b1",
+   "profile":{"gpu_ms":4.5,"passes":{"R07":30,"R26":{"mean_us":140},"R32_Effects":42,"Gaps":2},
+    "pass_hotlists":{"R32_Effects":[{"sha256":"0123456789abcdef","stage":"fs","matcher":"smoke","mean_us":8.5}]}},
+   "cpu":{"main":{"ms_per_frame":1.5,"util_pct":42},"render":{"ms_per_frame":1.25},"total":{"util_pct":140}}},
+  {"location":"Park","motion":"pan","fps":600,"seconds":100}
+],"gpu_guard":[{"profile":"b1","attempts":[{"samples":[{"sample":{"temp_c":63}}]}]}]}"#
+
+test "compare pools by duration and averages matched scenarios independently" {
+    let a = std.json.Value.parse(COMPARE_FIXTURE_A)?
+    let b = std.json.Value.parse(COMPARE_FIXTURE_B)?
+    let report = compare_summary_values(a, .Some(b), "baseline", "candidate")?
+    assert report.matched_count == 2 && report.scenarios.len() == 2
+    assert report.pooled_a_fps == 116.0 && report.pooled_b_fps == 122.0
+    assert std.f64.abs(report.pooled_delta_pct - 100.0 * (122.0 / 116.0 - 1.0)) < 1e-10
+    assert std.f64.abs(report.geomean_a_fps - 100.0) < 1e-10
+    assert std.f64.abs(report.geomean_b_fps - 120.0) < 1e-10
+    assert std.f64.abs(report.geomean_delta_pct - 20.0) < 1e-10
+    assert report.mean_p99_delta_ms == .Some(-2.0)
+    assert report.pass_deltas_us.get("R07")? == -2.5
+    assert report.pass_deltas_us.get("R26")? == -10.0 && !report.pass_deltas_us.contains(EFFECTS)
+    let row = report.scenarios[0]
+    assert row.location == "Park" && row.motion == "still" && row.a_samples == [50.0, 150.0]
+    assert row.a_fps == 125.0 && row.b_fps == 144.0 && row.pairs.is_empty()
+    assert row.a_p99_ms == .Some(15.0) && row.b_p99_ms == .Some(13.0) && row.delta_p99_ms == .Some(-2.0)
+    assert row.pass_deltas_us.get("Gaps")? == -3.0 && row.delta_gpu_ms == .Some(-0.5)
+    assert row.cpu.get("main")?.delta_ms_per_frame == .Some(-0.5)
+    assert row.cpu.get("main")?.delta_util_pct == .Some(2.0)
+    assert row.cpu.get("render")?.delta_ms_per_frame.is_none()
+    assert row.cpu.get("total")?.delta_util_pct == .Some(10.0)
+    let list = row.a_hotlists.get("R26")?
+    assert list.len() == 3 && list[0].sha256 == "aaaa" && list[0].mean_us == 25.0
+    assert list[2].sha256 == "cccc"
+    assert report.gpu_a.min_core_mhz == .Some(1400.0) && report.gpu_a.max_core_mhz == .Some(1450.0)
+    assert report.gpu_a.min_mem_mhz == .Some(3500.0) && report.gpu_a.max_mem_mhz == .Some(3600.0)
+    assert report.gpu_a.min_temp_c == .Some(64.0) && report.gpu_a.max_temp_c == .Some(71.0)
+    assert report.gpu_b.min_temp_c == .Some(63.0)
+    let table = format_compare_report(report)
+    for field in ["baseline", "candidate", "Pooled FPS", "Geomean FPS", "A FPS", "P99 Δms", "R32E", "GPU ms",
+        "Main", "Render", "dxvk-cs", "Total", "A ms/f", "0123456789ab", "smoke", "Top 3"] {
+        assert table.contains(field)
+    }
+}
+
+test "compare splits identical builds by ABBA sessions and attaches only their own guards" {
+    let doc = std.json.Value.parse(r#"{"command":"abba","results":[
+      {"session":"z","build":"same","location":"City","fps":100,"tag":"00_city"},
+      {"session":"z","build":"same","location":"Park","fps":60},
+      {"session":"c","build":"same","location":"Park","fps":60},
+      {"session":"c","build":"same","location":"City","fps":110,"tag":"01_city"},
+      {"session":"m","build":"same","location":"City","fps":105},
+      {"session":"m","build":"same","location":"Park","fps":60},
+      {"session":"a","build":"same","location":"City","fps":115},
+      {"session":"a","build":"same","location":"Park","fps":60},
+      {"session":"e","build":"same","location":"City","fps":120},
+      {"session":"f","build":"same","location":"City","fps":121},
+      {"session":"g","build":"same","location":"City","fps":122},
+      {"session":"h","build":"same","location":"City","fps":119}
+    ],"gpu_guard":[
+      {"tag":"00_city","attempts":[{"pre":{"sample":{"core_mhz":1300}}}]},
+      {"profile":"01_city","attempts":[{"post":{"sample":{"core_mhz":1450}}}]},
+      {"session":"m","attempts":[{"samples":[{"sample":{"temp_c":70}}]}]},
+      {"session":"a","attempts":[{"samples":[{"sample":{"temp_c":64}}]}]},
+      {"tag":"unknown","attempts":[{"post":{"sample":{"core_mhz":3000}}}]}
+    ]}"#)?
+    let report = compare_summary_values(doc, .None)?
+    assert report.scenarios[0].a_samples == [100.0, 115.0, 120.0, 119.0]
+    assert report.scenarios[0].b_samples == [110.0, 105.0, 121.0, 122.0]
+    assert report.scenarios[0].pairs == "+-++" && report.scenarios[1].pairs == "=="
+    assert report.gpu_a.max_core_mhz == .Some(1300.0) && report.gpu_b.min_core_mhz == .Some(1450.0)
+    assert report.gpu_a.max_temp_c == .Some(64.0) && report.gpu_b.min_temp_c == .Some(70.0)
+    let table = format_compare_report(report)
+    assert table.contains("A1/A2") && table.contains("+-++") && !table.contains("Pass Δµs")
+}
+
+test "compare uses explicit arms then build identity then per-scenario order for untagged ABBA" {
+    for input in [
+        r#"{"command":"abba","results":[{"arm":"b","location":"A","fps":11},{"arm":"a","location":"A","fps":10},
+           {"arm":"a","location":"A","fps":14},{"arm":"b","location":"A","fps":12}]}"#,
+        r#"{"command":"abba","results":[{"build":"old","location":"A","fps":10},{"build":"old","location":"A","fps":14},
+           {"build":"new","location":"A","fps":11},{"build":"new","location":"A","fps":12}]}"#,
+        r#"{"command":"abba","results":[{"location":"A","fps":10},{"location":"A","fps":11},
+           {"location":"A","fps":12},{"location":"A","fps":14}]}"#,
+    ] {
+        let report = compare_summary_values(std.json.Value.parse(input)?, .None)?
+        assert report.scenarios[0].a_samples == [10.0, 14.0] && report.scenarios[0].b_samples == [11.0, 12.0]
+        assert report.scenarios[0].pairs == "+-"
+    }
+}
+
+test "compare reads directories and files, round trips JSON and rejects bad summaries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/before")?
+        std.sys.write_text("/before/summary.json", COMPARE_FIXTURE_A)?
+        std.sys.write_text("/after.json", COMPARE_FIXTURE_B)?
+        let json = compare_runs("/before", .Some("/after.json"), true)?
+        let report = std.json.decode<CompareReport>(json)?
+        assert report.label_a == "before" && report.label_b == "after.json"
+        assert compare_runs("/before/summary.json", .Some("/after.json"))? == format_compare_report(report)
+        assert (try compare_runs("/before", .None)).is_err()
+        assert (try compare_runs("/missing", .None)).is_err()
+        for bad in ["{", "{}", r#"{"results":[]}"#, r#"{"results":[{"location":"Park","fps":0}]}"#,
+            r#"{"results":[{"location":"Elsewhere","fps":100}]}"#] {
+            std.sys.write_text("/after.json", bad)?
+            assert (try compare_runs("/before", .Some("/after.json"))).is_err()
+        }
+        std.sys.write_text("/single.json", r#"{"command":"abba","results":[
+          {"location":"Park","build":"old","fps":42},{"location":"Park","build":"new","fps":43}]}"#)?
+        assert compare_runs("/single.json", .None)?.contains("old")
+    }
+}

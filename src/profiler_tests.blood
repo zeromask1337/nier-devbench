@@ -174,3 +174,144 @@ test "profile handles all signature prefixes and the motion quad fallback" {
     assert classify_pass(render_fixture(122), [use_row], (2560, 1440), "R29", 0) == MOTION
     assert classify_pass(render_fixture(122), [use_row], (2560, 1440), "", 34) == BLOOM
 }
+
+priv fn scene_fixture(w: u64, h: u64, samples: u64) -> ProfileData fails { std.json.Bad } {
+    let events = Vec.new<ProfileEvent>()
+    let base = ProfileEvent { op: "render", w, h, draws: 1, samples: 1, gpu_us: 1.0 }
+    let depth = ProfileEvent { depth_format: 129, depth_samples: samples, samples, ..base.clone() }
+    events.push(ProfileEvent { format: 100, draws: 140, ..depth.clone() })
+    events.push(ProfileEvent { format: 100, resolve: 2, ..base.clone() })
+    events.push(ProfileEvent { op: "dispatch", x: (w + 31) / 32, y: (h + 29) / 30, z: 1, gpu_us: 1.0 })
+    events.push(ProfileEvent { op: "dispatch", x: (w + 63) / 64, y: (h + 35) / 36, z: 1, gpu_us: 1.0 })
+    events.push(ProfileEvent { w: 2048, h: 2048, depth_format: 126, ..base.clone() })
+    events.push(ProfileEvent { format: 37, ..depth.clone() })
+    events.push(ProfileEvent { format: 37, ..base.clone() })
+    events.push(ProfileEvent { format: 9, w: w / 2, h: h / 2, ..base.clone() })
+    events.push(ProfileEvent { format: 122, draws: 5, ..depth.clone() })
+    events.push(ProfileEvent { format: 122, draws: 228, ..depth.clone() })
+    if samples > 1 { events.push(ProfileEvent { format: 122, draws: 26, ..depth.clone() }) }
+    events.push(ProfileEvent { format: 37, w: w / 2, h: h / 2, draws: 51, ..depth.clone() })
+    events.push(ProfileEvent { format: 122, ..base.clone() })
+    if samples > 1 { events.push(ProfileEvent { format: 122, draws: 0, resolve: 2, ..base.clone() }) }
+    events.push(ProfileEvent { format: 37, w: w / 4, h: h / 4, ..base.clone() })
+    events.push(ProfileEvent { event: 121, format: 122, draws: 63, ..depth.clone() })
+    events.push(ProfileEvent { format: 122, draws: 3, ..depth.clone() })
+    events.push(ProfileEvent { format: 122, w: w / 2, h: h / 2, ..base.clone() })
+    events.push(ProfileEvent { format: 122, w: 2560, h: 1440, ..base.clone() })
+    events.push(ProfileEvent { format: 50, w: 2560, h: 1440, ..base.clone() })
+    ProfileData {
+        meta: std.json.decode<Map<str, std.json.Value>>(r#"{"frames":1,"missing":0}"#)?,
+        audit: Map.new(), events,
+        shaders: [
+            ShaderUse { event: .Some(121), fs_sha: .Some("7713bf84f7d4e1ad") },
+            ShaderUse { event: .Some(121), fs_sha: .Some("effects"), draws: 63 },
+        ],
+    }
+}
+
+test "profile follows the scene through upscale and native AA with and without MSAA" {
+    for mode in [(1712u64, 960u64, 1u64), (1504, 848, 1), (1280, 720, 1), (848, 480, 1), (2560, 1440, 1), (2560, 1440, 8)] {
+        let data = scene_fixture(mode.0, mode.1, mode.2)?
+        let result = analyze_profile(data)?
+        let times = result.per_frame[0].passes_us
+        for tag in ["R07", "R08/DR", "R09", "R10", "R11", "C1", "C2", AO, SKIN, "R27", BLOOM, "R50", "R53"] {
+            assert times.get(tag)? == 1.0
+        }
+        assert times.get("R26")? == (if mode.2 > 1 { 2.0 } else { 1.0 })
+        assert times.get("R29")? == (if mode.2 > 1 { 1.0 } else { 0.0 })
+        assert times.get(EFFECTS)? == 2.0 && times.get(MOTION)? == 0.0
+        assert times.get("Other")? == 2.0
+        assert result.pass_hotlists.get(EFFECTS)?.len() == 1
+        data.shaders[0].draws = 1
+        assert analyze_profile(data)?.per_frame[0].passes_us.get(MOTION)? > 0.0
+    }
+}
+
+test "profile prefers MSAA then active prepass then R26 and handles unmarked effects" {
+    let pre = ProfileEvent { depth_format: 129, w: 848, h: 480, ..render_fixture(100) }
+    let empty = ProfileEvent { draws: 0, w: 160, ..pre.clone() }
+    let multi = ProfileEvent { depth_samples: 8, w: 2560, h: 1440, ..pre.clone() }
+    let invalid = ProfileEvent { h: 0, ..multi.clone() }
+    let hdr = ProfileEvent { depth_format: 129, draws: 200, w: 1280, h: 720, ..render_fixture(122) }
+    let events = Vec.new<view ProfileEvent>()
+    let empty_view: view ProfileEvent = empty
+    events.push(empty_view)
+    let invalid_view: view ProfileEvent = invalid
+    events.push(invalid_view)
+    let hdr_view: view ProfileEvent = hdr
+    events.push(hdr_view)
+    assert scene_extent(events, (1, 1)) == (1280, 720)
+    let pre_view: view ProfileEvent = pre
+    events.push(pre_view)
+    assert scene_extent(events, (1, 1)) == (848, 480)
+    let multi_view: view ProfileEvent = multi
+    events.push(multi_view)
+    assert scene_extent(events, (1, 1)) == (2560, 1440)
+    let uses = Vec.new<view ShaderUse>()
+    assert classify_pass(hdr, uses, (1280, 720), "R27", 0) == EFFECTS
+    let discarded = ShaderUse { fs_sha: .Some("7713bf84f7d4e1ad") }
+    let row: view ShaderUse = discarded
+    let quad = ShaderUse { vs_sha: .Some("47b85acb649db203"), fs_sha: .Some("f93403a47e60fb23"),
+        first_draw: .Some(0), vertices: 4, draws: 1 }
+    let effect: view ShaderUse = quad
+    for previous in ["R27", "R29"] {
+        assert classify_pass(render_fixture(122), [row, effect], (2560, 1440), previous, 0) == EFFECTS
+        assert classify_pass(render_fixture(122), [effect], (2560, 1440), previous, 0) != MOTION
+    }
+}
+
+test "profile hotlists sum pipelines by shader and include absent frames in statistics" {
+    let data = ProfileData {
+        meta: std.json.decode<Map<str, std.json.Value>>(r#"{"frames":3,"missing":0}"#)?,
+        audit: Map.new(),
+        events: [
+            ProfileEvent { event: 1, gpu_us: 24.0, draws: 12, ..render_fixture(122) },
+            ProfileEvent { event: 2, gpu_us: 6.0, draws: 12, ..render_fixture(122) },
+        ],
+        shaders: [
+            ShaderUse { event: .Some(1), pipeline: 1, draws: 12, fs_sha: .Some("frag"), fs_fnv: .Some("abc"),
+                fs_match: .Some("probe_reader"), vs_sha: .Some("vert") },
+            ShaderUse { event: .Some(2), pipeline: 2, draws: 12, fs_sha: .Some("frag"), fs_fnv: .Some("abc"),
+                fs_match: .Some("probe_reader") },
+        ],
+    }
+    let result = std.json.decode<ProfileAnalysis>(analyze_profile_json(data)?)?
+    let list = result.pass_hotlists.get("R26")?
+    assert list.len() == 2 && list[0].sha256 == "frag" && list[0].fnv == "abc"
+    assert list[0].stage == "fs" && list[0].matcher == "probe_reader" && list[0].attribution == "scope"
+    assert list[0].draws == 24 && list[0].draws_per_frame == 8.0
+    assert list[0].median_us == 0.0 && list[0].mean_us == 6.0 && list[0].pct_of_pass == 60.0
+    assert list[1].stage == "vs" && list[1].mean_us == 4.0
+}
+
+test "profile hotlists limit each pass independently and preserve measured and compute attribution" {
+    provide { std.sys.MemFs } {
+        park_fixture()?
+        let data = load_profile("/captures/park.done", .None)?
+        for i in 1..13u64 {
+            data.shaders.push(ShaderUse { event: .Some(9), pipeline: 10 + i, draws: i, fs_sha: .Some("sha$i") })
+        }
+        let lists = analyze_profile(data)?.pass_hotlists
+        let r26 = lists.get("R26")?
+        assert r26.len() == 10 && r26[1].sha256 == "sha12" && r26[9].sha256 == "sha4"
+        assert r26[1].attribution == "estimated"
+        assert lists.get(MOTION)?[0].attribution == "draw"
+        assert lists.get("C2")?[0].dispatches == 1 && lists.get("C2")?[0].stage == "cs"
+        assert !lists.contains("Gaps")
+    }
+}
+
+test "profile keeps intervening fog out of R27 and R29 and recognizes a direct MSAA resolve" {
+    let scene = (1712u64, 960u64)
+    let e = ProfileEvent { w: 1712, h: 960, samples: 1, ..render_fixture(122) }
+    for sha in ["ed000ab006211ceb", "2ca9b2e8f5640835", "b37e385d32e078e5"] {
+        let fog = ShaderUse { fs_sha: .Some(sha.clone()), draws: 1 }
+        let row: view ShaderUse = fog
+        assert classify_pass(e, [row], scene, "R26", 0) == "Other"
+    }
+    let quad = ShaderUse { fs_sha: .Some("1cc62d19025b3075"), draws: 1 }
+    let row: view ShaderUse = quad
+    assert classify_pass(e, [row], scene, "R27", 0) == "R27"
+    let resolve = ProfileEvent { samples: 8, draws: 0, resolve: 2, ..e }
+    assert classify_pass(resolve, Vec.new<view ShaderUse>(), scene, "R26", 0) == "R29"
+}

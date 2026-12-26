@@ -379,7 +379,8 @@ priv fn shader_signature(s: ShaderUse) -> str {
 }
 
 priv fn motion_draw(s: ShaderUse) -> bool {
-    shader_signature(s) == MOTION || (s.first_draw == .Some(0) && s.vertices == 4 &&
+    // Only fall back to the shared fullscreen quad when the fragment stage is unknown.
+    shader_signature(s) == MOTION || (stage_string(s.fs_sha).is_empty() && s.first_draw == .Some(0) && s.vertices == 4 &&
         s.vs_sha is .Some(sha) && sha.starts_with("47b85acb649db203"))
 }
 
@@ -396,8 +397,14 @@ priv fn stock_pass(n: u64) -> str {
 
 pub fn classify_pass(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u64),
     previous: str, ordinal: u64) -> str {
+    classify_pass_with_screen(e, shaders, extent, extent, previous, ordinal)
+}
+
+pub fn classify_pass_with_screen(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u64),
+    screen: (u64, u64), previous: str, ordinal: u64) -> str {
     let fmt = e.format
     let full = e.w == extent.0 && e.h == extent.1
+    let is_screen = full || (e.w == screen.0 && e.h == screen.1)
     if e.op == "barrier" { return "Barriers" }
     if e.op == "resolve" {
         if fmt == 37 || e.x == 16 { return "X1" }
@@ -406,6 +413,31 @@ pub fn classify_pass(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u
         return "Other"
     }
     if e.op == "gap" { return "Gaps" }
+    // Some zones insert horizontal/vertical fog filters and a composite
+    // between lighting and the half-size effects target. They must not
+    // advance the R26 → R27 → R29 sequence.
+    if e.op == "render" && fmt == 122 && full && e.draws == 1 && e.depth_format == 0 &&
+        (previous == "R26" || previous == "R27") {
+        for s in shaders {
+            if s.draws == 0 || s.fs_sha.is_none() { continue }
+            let sha = stage_string(s.fs_sha)
+            if sha.starts_with("ed000ab006211ceb") || sha.starts_with("2ca9b2e8f5640835") ||
+                sha.starts_with("b37e385d32e078e5") { return "Other" }
+            // The single-sample R27 quad can follow a small depth-tested scope.
+            if e.samples == 1 && sha.starts_with("1cc62d19025b3075") { return "R27" }
+        }
+    }
+    // With no MSAA resolve, R32 can directly follow R27. A discarded
+    // motion quad still appears in the bindings alongside active effects.
+    if e.op == "render" && fmt == 122 && full && (previous == "R27" || previous == "R29") {
+        let discarded = false
+        for s in shaders {
+            if s.draws > 0 && motion_draw(s) { return MOTION }
+            if s.draws == 0 && shader_signature(s) == MOTION { discarded = true }
+        }
+        if discarded && e.draws > 0 { return EFFECTS }
+        if previous == "R27" && e.depth_format == 129 && e.draws > 1 { return EFFECTS }
+    }
     let priority = [MOTION, "R26", "R07", "R09", "R10", "R11", AO, "R50", BLOOM, "C1", "C2"]
     let best = priority.len()
     for s in shaders {
@@ -436,20 +468,22 @@ pub fn classify_pass(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u
     let r32 = previous == MOTION || previous == EFFECTS
     if fmt == 9 && !r32 && previous != BLOOM && previous != "R50" { return AO }
     if fmt == 122 {
+        if previous == BLOOM && is_screen { return "R50" }
         if (r32 || previous == BLOOM) && !full { return BLOOM }
-        if previous == BLOOM && full { return "R50" }
         if (previous == "C2" || previous == AO || previous == SKIN) && (e.colors > 1 || !full || e.draws <= 10) { return SKIN }
         if full && e.draws > 10 && !r32 && previous != "R26" && previous != "R27" && previous != "R29" && previous != "R50" { return "R26" }
-        if previous == "R26" { return "R27" }
-        if previous == "R27" { return "R29" }
-        if full && previous == "R29" {
-            for s in shaders { if motion_draw(s) { return MOTION } }
+        if previous == "R26" {
+            if full && e.depth_format == 129 && e.draws > 10 { return "R26" }
+            if full && e.draws == 0 && e.resolve != 0 { return "R29" }
+            return "R27"
         }
+        if previous == "R27" { return "R29" }
         if full && (previous == "R29" || r32) { return EFFECTS }
     }
-    if full && (fmt == 37 || fmt == 43 || fmt == 44 || fmt == 50 || fmt == 64) && e.samples == 1 { return "R53" }
+    if is_screen && (fmt == 37 || fmt == 43 || fmt == 44 || fmt == 50 || fmt == 64) && e.samples == 1 { return "R53" }
     stock_pass(ordinal)
 }
+
 @derive(std.Json)
 pub struct ProfileSample {
     pub frame: u64
@@ -457,6 +491,22 @@ pub struct ProfileSample {
     pub barriers: u64
     pub gpu_ms: f64
     pub non_r32_gpu_ms: f64
+}
+
+// The coverage report already exports ShaderHotspot for its cross-zone totals.
+@derive(std.Json)
+pub struct PassShaderHotspot {
+    pub sha256: str
+    pub fnv: str
+    pub stage: str
+    @std.Json(omit_empty) pub matcher: str = ""
+    pub attribution: str
+    pub draws: u64 = 0
+    pub draws_per_frame: f64 = 0.0
+    pub dispatches: u64 = 0
+    pub mean_us: f64 = 0.0
+    pub median_us: f64 = 0.0
+    pub pct_of_pass: f64 = 0.0
 }
 
 @derive(std.Json)
@@ -467,6 +517,7 @@ pub struct ProfileAnalysis {
     pub per_frame: Vec<ProfileSample>
     pub shaders: Vec<ShaderUse>
     pub passes: Map<str, Map<str, f64>>
+    @std.Json(omit_empty) pub pass_hotlists: Map<str, Vec<PassShaderHotspot>> = Map.new()
     pub gpu_ms: f64
     pub non_r32_gpu_ms: f64
     pub whole_frame: Map<str, f64>
@@ -547,12 +598,83 @@ priv struct ProfileIndex {
     work: Map<u64, Vec<view ProfileEvent>>
 }
 
+@derive(std.Eq, std.Hash)
+priv struct PassShaderKey {
+    tag: str
+    stage: str
+    sha256: str
+    fnv: str
+    matcher: str
+    attribution: str
+}
+
+priv struct ShaderSeries {
+    times: Vec<f64>
+    draws: u64 = 0
+    dispatches: u64 = 0
+}
+
 priv struct Programs {
+    count: u64
+    frame_index: u64 = 0
+    series: Map<PassShaderKey, ShaderSeries> = Map.new()
     ids: Map<(str, u64, str), u64> = Map.new()
     rows: Vec<ShaderUse> = []
 }
 
+// As in coverage analysis, split pipeline time equally between known stages.
+priv fn Programs.record_stages(mut programs: Programs, s: ShaderUse, tag: view str, method: str, us: f64) {
+    let stages = [
+        ShaderStage { stage: "fs", digest: stage_string(s.fs_sha), fnv: stage_string(s.fs_fnv), matcher: stage_string(s.fs_match) },
+        ShaderStage { stage: "cs", digest: stage_string(s.cs_sha), fnv: stage_string(s.cs_fnv), matcher: stage_string(s.cs_match) },
+        ShaderStage { stage: "vs", digest: stage_string(s.vs_sha), fnv: stage_string(s.vs_fnv), matcher: stage_string(s.vs_match) },
+    ]
+    let active = 0u64
+    for stage in stages { if !stage.digest.is_empty() { active += 1 } }
+    for stage in stages {
+        if stage.digest.is_empty() { continue }
+        let key = PassShaderKey { tag: tag.to_owned(), stage: stage.stage.to_owned(), sha256: stage.digest.to_owned(),
+            fnv: stage.fnv.to_owned(), matcher: stage.matcher.to_owned(), attribution: method.clone() }
+        let i = programs.series.index_of_opt(key) ?? programs.series.len()
+        if i == programs.series.len() {
+            programs.series.insert(move key, ShaderSeries { times: Vec.filled(programs.count, 0.0) })
+        }
+        let rows = programs.series.values_view_mut()
+        rows[i].times[programs.frame_index] += us / active.to_f64()
+        rows[i].draws += s.draws
+        rows[i].dispatches += s.dispatches
+    }
+}
+
+priv fn Programs.hotlists(mut programs: Programs, passes: Map<str, Map<str, f64>>) -> Map<str, Vec<PassShaderHotspot>> {
+    let lists = Map.new<str, Vec<PassShaderHotspot>>()
+    for i in 0..programs.series.len() {
+        let key = programs.series.keys_view()[i].clone()
+        let rows = programs.series.values_view_mut()
+        let stats = profile_stats(mut rows[i].times, "us")
+        let mean = stats.lookup("mean_us") ?? 0.0
+        let total = if passes.get_view(key.tag) is .Some(p) { p.lookup("mean_us") ?? 0.0 } else { 0.0 }
+        lists.push_entry(move key.tag, PassShaderHotspot {
+            stage: move key.stage, sha256: move key.sha256, fnv: move key.fnv,
+            matcher: move key.matcher, attribution: move key.attribution,
+            draws: rows[i].draws, draws_per_frame: rows[i].draws.to_f64() / programs.count.to_f64(),
+            dispatches: rows[i].dispatches, mean_us: mean, median_us: stats.lookup("median_us") ?? 0.0,
+            pct_of_pass: if total > 0.0 { 100.0 * mean / total } else { 0.0 },
+        })
+    }
+    let groups = lists.values_view_mut()
+    for i in 0..groups.len() {
+        groups[i].sort_by { a, b =>
+            if a.mean_us > b.mean_us { Ordering.Less } else if a.mean_us < b.mean_us { Ordering.Greater }
+            else { std.text.cmp(a.sha256, b.sha256) }
+        }
+        if groups[i].len() > 10 { groups[i].truncate(10) }
+    }
+    lists
+}
+
 priv fn Programs.add(mut programs: Programs, s: ShaderUse, tag: view str, method: str, us: f64) {
+    programs.record_stages(s, tag, method, us)
     let key = (tag.to_owned(), s.pipeline, method.clone())
     let i = programs.ids.lookup(key) ?? programs.rows.len()
     if i == programs.rows.len() {
@@ -627,16 +749,25 @@ priv fn attribute_scope(index: ProfileIndex, e: ProfileEvent, uses: [view Shader
         programs.add(s, label, method, cost)
     }
 }
-priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: u64,
-    screen: (u64, u64), period: f64, stock: bool, mut programs: Programs) -> ProfileSample fails { DevError } {
-    let scene = screen
+
+priv fn scene_extent(events: [view ProfileEvent], screen: (u64, u64)) -> (u64, u64) {
+    let prepass: Option<(u64, u64)> = .None
+    let r26: Option<(u64, u64)> = .None
     for e in events {
-        if e.op == "render" && e.depth_format == 129 && e.depth_samples > 1 &&
-            (e.format == 0 || e.format == 100) && e.w != 0 {
-            scene = (e.w, e.h)
-            break
+        if e.op != "render" || e.depth_format != 129 || e.w == 0 || e.h == 0 { continue }
+        if e.format == 0 || e.format == 100 {
+            if e.depth_samples > 1 { return (e.w, e.h) }
+            if prepass.is_none() && e.draws > 0 { prepass = .Some((e.w, e.h)) }
+        } else if e.format == 122 && e.draws > 10 && r26.is_none() {
+            r26 = .Some((e.w, e.h))
         }
     }
+    prepass ?? (r26 ?? screen)
+}
+
+priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: u64,
+    screen: (u64, u64), period: f64, stock: bool, mut programs: Programs) -> ProfileSample fails { DevError } {
+    let scene = scene_extent(events, screen)
     let times = Map.with_capacity<str, f64>(BUCKETS.len())
     for name in BUCKETS { times.insert(name.clone(), 0.0) }
     let spans = Vec.with_capacity<GpuSpan>(events.len())
@@ -648,7 +779,7 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
     for e in events {
         if stock && e.op == "render" { ordinal += 1 }
         let uses = if index.uses.get_view(e.event) is .Some(rows) { rows.view_of() } else { empty.view_of() }
-        let tag = classify_pass(e, uses, scene, previous, ordinal)
+        let tag = classify_pass_with_screen(e, uses, scene, screen, previous, ordinal)
         if tag != "Other" && tag != "Barriers" && tag != "Gaps" { previous = tag.clone() }
         barriers += e.barriers ?? (if e.op == "barrier" { 1 } else { 0 })
         if e.start_tick is .Some(tick) {
@@ -705,7 +836,7 @@ pub fn analyze_profile(data: ProfileData) -> ProfileAnalysis fails { DevError } 
     }
     let screens = Map.new<u64, (u64, u64)>()
     for f in data.frames { screens.insert(f.frame, (f.swap_w, f.swap_h)) }
-    let programs = Programs {}
+    let programs = Programs { count }
     let samples = Vec.with_capacity<ProfileSample>(count)
     let gpu = Vec.with_capacity<f64>(count)
     let non = Vec.with_capacity<f64>(count)
@@ -715,6 +846,7 @@ pub fn analyze_profile(data: ProfileData) -> ProfileAnalysis fails { DevError } 
         let events = if index.work.get_view(frame) is .Some(rows) { rows.view_of() } else { empty.view_of() }
         if events.len() == 0 { valid = false }
         let screen = screens.lookup(frame) ?? (2560u64, 1440u64)
+        programs.frame_index = frame - first
         let sample = analyze_sample(index, events, frame, screen, period, stock, mut programs)?
         gpu.push(sample.gpu_ms)
         non.push(sample.non_r32_gpu_ms)
@@ -728,13 +860,14 @@ pub fn analyze_profile(data: ProfileData) -> ProfileAnalysis fails { DevError } 
         for sample in samples { values.push(sample.passes_us.values_view()[i]) }
         passes.insert(BUCKETS[i].clone(), profile_stats(mut values, "us"))
     }
+    let pass_hotlists = programs.hotlists(passes)
     let whole_frame = profile_stats(mut gpu, "ms")
     let non_r32 = profile_stats(mut non, "ms")
     let sample_shading_ok = valid && profile_field(data.audit, "sample_shading_draws") == .Some(0) &&
         (profile_field(data.audit, "unknown_draws") ?? 0) == 0
     ProfileAnalysis {
         meta: data.meta.clone(), audit: data.audit.clone(), frames: count, per_frame: move samples,
-        shaders: move programs.rows, passes, gpu_ms: whole_frame.lookup("mean_ms") ?? 0.0,
+        shaders: move programs.rows, passes, pass_hotlists, gpu_ms: whole_frame.lookup("mean_ms") ?? 0.0,
         non_r32_gpu_ms: non_r32.lookup("mean_ms") ?? 0.0, whole_frame, non_r32,
         barriers_per_frame: barriers.to_f64() / count.to_f64(), missing,
         zero_residual_ticks: missing == .Some(0), valid, sample_shading_ok,

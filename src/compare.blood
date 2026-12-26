@@ -1,0 +1,522 @@
+namespace devbench
+
+priv const COMPARE_PASSES: [str; 7] = ["R07", "R09", "R10", AO, "R26", EFFECTS, "Gaps"]
+priv const COMPARE_THREADS: [(str, str); 4] = [
+    ("main", "Main"), ("render", "Render"), ("dxvk_cs", "dxvk-cs"), ("total", "Total"),
+]
+
+@derive(std.Json)
+pub struct CompareGpu {
+    pub min_core_mhz: Option<f64> = .None
+    pub max_core_mhz: Option<f64> = .None
+    pub min_temp_c: Option<f64> = .None
+    pub max_temp_c: Option<f64> = .None
+    pub min_mem_mhz: Option<f64> = .None
+    pub max_mem_mhz: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct CompareThread {
+    pub a_ms_per_frame: Option<f64>
+    pub b_ms_per_frame: Option<f64>
+    pub delta_ms_per_frame: Option<f64>
+    pub a_util_pct: Option<f64>
+    pub b_util_pct: Option<f64>
+    pub delta_util_pct: Option<f64>
+}
+
+@derive(std.Json)
+pub struct CompareShader {
+    pub sha256: str
+    pub stage: str
+    @std.Json(omit_empty) pub matcher: str = ""
+    pub mean_us: f64
+}
+
+@derive(std.Json)
+pub struct CompareScenario {
+    pub location: str
+    pub motion: str
+    pub a_fps: f64
+    pub b_fps: f64
+    pub delta_pct: f64
+    pub a_samples: Vec<f64>
+    pub b_samples: Vec<f64>
+    // Strict sign of B1 - A1, B2 - A2, ... in encounter order. Equal FPS yields '='.
+    pub pairs: str = ""
+    pub a_p99_ms: Option<f64>
+    pub b_p99_ms: Option<f64>
+    pub delta_p99_ms: Option<f64>
+    pub a_gpu_ms: Option<f64>
+    pub b_gpu_ms: Option<f64>
+    pub delta_gpu_ms: Option<f64>
+    pub pass_deltas_us: Map<str, f64> = Map.new()
+    @std.Json(omit_empty) pub cpu: Map<str, CompareThread> = Map.new()
+    @std.Json(omit_empty) pub a_hotlists: Map<str, Vec<CompareShader>> = Map.new()
+    @std.Json(omit_empty) pub b_hotlists: Map<str, Vec<CompareShader>> = Map.new()
+}
+
+@derive(std.Json)
+pub struct CompareReport {
+    pub label_a: str
+    pub label_b: str
+    pub matched_count: u64
+    pub geomean_a_fps: f64
+    pub geomean_b_fps: f64
+    pub geomean_delta_pct: f64
+    pub pooled_a_fps: f64
+    pub pooled_b_fps: f64
+    pub pooled_delta_pct: f64
+    pub mean_p99_delta_ms: Option<f64>
+    pub gpu_a: CompareGpu
+    pub gpu_b: CompareGpu
+    pub pass_deltas_us: Map<str, f64>
+    pub scenarios: Vec<CompareScenario>
+}
+
+@derive(Copy)
+priv struct CompareMean {
+    sum: f64 = 0.0
+    weight: f64 = 0.0
+}
+
+priv fn CompareMean.add(mut m: CompareMean, value: f64, weight: f64 = 1.0) {
+    m.sum += value * weight
+    m.weight += weight
+}
+
+priv fn CompareMean.mean(m: CompareMean) -> Option<f64> {
+    if m.weight > 0.0 { .Some(m.sum / m.weight) } else { .None }
+}
+
+priv fn compare_delta(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if a is .Some(x) && b is .Some(y) { return .Some(y - x) }
+    .None
+}
+
+priv fn compare_pct(a: f64, b: f64) -> f64 { 100.0 * (b / a - 1.0) }
+
+priv fn compare_add(mut means: Map<str, CompareMean>, key: str, value: f64) {
+    let i = means.ensure_str(key, CompareMean {})
+    let rows = means.values_view_mut()
+    rows[i].add(value)
+}
+
+priv struct CompareSamples {
+    fps: CompareMean = CompareMean {}
+    rates: Vec<f64> = []
+    tags: Set<str> = Set.new()
+    sessions: Set<str> = Set.new()
+    p99: CompareMean = CompareMean {}
+    gpu: CompareMean = CompareMean {}
+    passes: Map<str, CompareMean> = Map.new()
+    ms: Map<str, CompareMean> = Map.new()
+    util: Map<str, CompareMean> = Map.new()
+    hot: Map<str, Vec<CompareShader>> = Map.new()
+    hot_count: u64 = 0
+}
+
+priv fn CompareSamples.collect_hot(mut s: CompareSamples, lists: std.json.Value) {
+    let .Object { keys, values } = lists else { return }
+    s.hot_count += 1
+    for i in 0..keys.len() {
+        let .List { items } = values.get(i) else { continue }
+        for j in 0..items.len() {
+            let item = items.get(j)
+            let sha = report_get(item, "sha256", "")
+            let .Some(us) = report_number(item, "mean_us") else { continue }
+            if sha.is_empty() { continue }
+            let stage = report_get(item, "stage", "")
+            let matcher = report_get(item, "matcher", "")
+            let index = s.hot.ensure_str(keys.get(i), [])
+            let groups = s.hot.values_view_mut()
+            let found = for k in 0..groups[index].len() {
+                let h = groups[index][k]
+                if h.sha256 == sha && h.stage == stage && h.matcher == matcher { break k }
+            } else { groups[index].len() }
+            if found < groups[index].len() {
+                groups[index][found].mean_us += us
+            } else {
+                groups[index].push(CompareShader { sha256: sha, stage, matcher, mean_us: us })
+            }
+        }
+    }
+}
+
+// Combine reported shader time over bursts, counting unlisted contributions as zero.
+priv fn CompareSamples.top(s: CompareSamples) -> Map<str, Vec<CompareShader>> {
+    let result = Map.new<str, Vec<CompareShader>>()
+    for i in 0..s.hot.len() {
+        let list = s.hot.values_view()[i].clone()
+        list.sort_by { a, b =>
+            if a.mean_us > b.mean_us { Ordering.Less } else if a.mean_us < b.mean_us { Ordering.Greater }
+            else { std.text.cmp(a.sha256, b.sha256) }
+        }
+        if list.len() > 3 { list.truncate(3) }
+        for j in 0..list.len() { list[j].mean_us /= s.hot_count.to_f64() }
+        result.insert_str_view(s.hot.keys_view()[i], move list)
+    }
+    result
+}
+
+priv fn CompareSamples.add(mut s: CompareSamples, row: std.json.Value, fps: f64, seconds: f64) {
+    s.fps.add(fps, seconds)
+    s.rates.push(fps)
+    let session = report_get(row, "session", "")
+    let tag = report_get(row, "tag", "")
+    if !session.is_empty() { let _ = s.sessions.insert(move session) }
+    if !tag.is_empty() { let _ = s.tags.insert(move tag) }
+    // P99 is a mean of reported window percentiles. Raw frame samples aren't in summary.json.
+    if report_number(row, "p99_ms") is .Some(ms) { s.p99.add(ms) }
+    if row.get_view("profile") is .Some(profile) {
+        if report_number(profile, "gpu_ms") is .Some(ms) { s.gpu.add(ms) }
+        if profile.get_view("pass_hotlists") is .Some(lists) { s.collect_hot(lists) }
+        if profile.get_view("passes") is .Some(passes) {
+            for tag in COMPARE_PASSES {
+                let .Some(p) = passes.get_view(tag) else { continue }
+                let us = if p.is_object() { report_number(p, "mean_us") } else { p.as_f64() }
+                if us is .Some(value) { compare_add(mut s.passes, tag, value) }
+            }
+        }
+    }
+    if row.get_view("cpu") is .Some(cpu) {
+        for thread in COMPARE_THREADS {
+            let .Some(t) = cpu.get_view(thread.0) else { continue }
+            if report_number(t, "ms_per_frame") is .Some(ms) { compare_add(mut s.ms, thread.0, ms) }
+            if report_number(t, "util_pct") is .Some(pct) { compare_add(mut s.util, thread.0, pct) }
+        }
+    }
+}
+
+priv struct CompareArm {
+    label: str = ""
+    groups: Map<(str, str), CompareSamples> = Map.new()
+}
+
+priv fn compare_range(mut low: Option<f64>, mut high: Option<f64>, value: Option<f64>) {
+    if value is .Some(n) {
+        low = .Some(std.num.min(low ?? n, n))
+        high = .Some(std.num.max(high ?? n, n))
+    }
+}
+
+priv fn CompareGpu.observe(mut gpu: CompareGpu, check: std.json.Value) {
+    let sample: view std.json.Value = check.get_view("sample") ?? check
+    compare_range(mut gpu.min_core_mhz, mut gpu.max_core_mhz, report_number(sample, "core_mhz"))
+    compare_range(mut gpu.min_mem_mhz, mut gpu.max_mem_mhz, report_number(sample, "mem_mhz"))
+    compare_range(mut gpu.min_temp_c, mut gpu.max_temp_c, report_number(sample, "temp_c"))
+}
+
+priv fn compare_gpu(doc: std.json.Value, arm: CompareArm, other: CompareArm, split: bool) -> CompareGpu {
+    let gpu = CompareGpu {}
+    let .Some(windows) = doc.get_view("gpu_guard") else { return gpu }
+    let tags = Set.new<str>()
+    let sessions = Set.new<str>()
+    for i in 0..arm.groups.len() {
+        if !other.groups.contains(arm.groups.keys_view()[i]) { continue }
+        let group = arm.groups.values_view()[i]
+        for tag in group.tags.items_view() { let _ = tags.insert_str_view(tag) }
+        for session in group.sessions.items_view() { let _ = sessions.insert_str_view(session) }
+    }
+    for i in 0..windows.len() {
+        let .Some(window) = windows.at_view(i) else { continue }
+        let session = report_get(window, "session", "")
+        let tag = report_get(window, "tag", report_get(window, "profile", ""))
+        let by_tag = !tag.is_empty() && !tags.is_empty()
+        let by_session = !session.is_empty() && !sessions.is_empty()
+        if by_tag && !tags.contains(tag) { continue }
+        if by_session && !sessions.contains(session) { continue }
+        if split && !by_tag && !by_session { continue }
+        let .Some(attempts) = window.get_view("attempts") else { continue }
+        for j in 0..attempts.len() {
+            let .Some(attempt) = attempts.at_view(j) else { continue }
+            for key in ["pre", "post"] {
+                if attempt.get_view(key) is .Some(check) { gpu.observe(check) }
+            }
+            if attempt.get_view("samples") is .Some(samples) {
+                for k in 0..samples.len() {
+                    if samples.at_view(k) is .Some(check) { gpu.observe(check) }
+                }
+            }
+        }
+    }
+    gpu
+}
+
+priv fn abba_b(index: u64) -> bool { index % 4 == 1 || index % 4 == 2 }
+
+priv fn compare_collect(doc: std.json.Value, mut a: CompareArm, mut b: CompareArm, split: bool) fails { DevError } {
+    let .Some(results) = doc.get_view("results") else { fail value_err("Missing summary results") }
+    if !results.is_array() || results.len() == 0 { fail value_err("Expected non-empty summary results") }
+    let builds = Vec.new<str>()
+    if split {
+        for i in 0..results.len() {
+            let .Some(row) = results.at_view(i) else { continue }
+            let name = report_get(row, "build", "")
+            if !name.is_empty() && !builds.contains(name) { builds.push(move name) }
+            if builds.len() > 2 { fail value_err("Expected two ABBA arms") }
+        }
+    }
+    let sessions = Map.new<str, u64>()
+    let occurrences = Map.new<(str, str), u64>()
+    for i in 0..results.len() {
+        let .Some(row) = results.at_view(i) else { continue }
+        let location = report_get(row, "location", "")
+        let motion = report_get(row, "motion", "still")
+        let build = report_get(row, "build", "")
+        let fps = report_number(row, "fps") ?? 0.0
+        let seconds = report_number(row, "seconds") ?? 1.0
+        if location.is_empty() || fps <= 0.0 || seconds <= 0.0 || !is_finite_f64(fps * seconds) {
+            fail value_err("Invalid scenario or timing in result $i")
+        }
+        let key = (location, motion)
+        let second = false
+        if split {
+            // Use session order because each session can contain many locations and motions.
+            let session = report_get(row, "session", "")
+            let order = if session.is_empty() {
+                let n = occurrences.lookup(key) ?? 0
+                occurrences.insert(key.clone(), n + 1)
+                n
+            } else {
+                let n = sessions.len()
+                sessions.ensure_str(session, n)
+            }
+            second = match to_lower_ascii(report_get(row, "arm", "")) {
+                "a" => false, "b" => true,
+                "" => if builds.len() == 2 { build == builds[1] } else { abba_b(order) },
+                _ => fail value_err("Invalid ABBA arm in result $i"),
+            }
+        }
+        if second {
+            b.record(key, build, row, fps, seconds)
+        } else {
+            a.record(key, build, row, fps, seconds)
+        }
+    }
+}
+
+priv fn CompareArm.record(mut arm: CompareArm, key: (str, str), build: str,
+    row: std.json.Value, fps: f64, seconds: f64) {
+    if arm.label.is_empty() { arm.label = build.clone() }
+    let i = arm.groups.ensure(key.clone(), CompareSamples {})
+    let groups = arm.groups.values_view_mut()
+    groups[i].add(row, fps, seconds)
+}
+
+priv fn compare_metric(metrics: Map<str, CompareMean>, key: str) -> Option<f64> {
+    if metrics.lookup(key) is .Some(avg) { return avg.mean() }
+    .None
+}
+
+priv fn compare_scenario(key: (str, str), a: CompareSamples, b: CompareSamples, abba: bool) -> CompareScenario {
+    let x = a.fps.sum / a.fps.weight
+    let y = b.fps.sum / b.fps.weight
+    let result = CompareScenario {
+        location: key.0.clone(), motion: key.1.clone(), a_fps: x, b_fps: y, delta_pct: compare_pct(x, y),
+        a_samples: a.rates.clone(), b_samples: b.rates.clone(),
+        a_p99_ms: a.p99.mean(), b_p99_ms: b.p99.mean(), delta_p99_ms: compare_delta(a.p99.mean(), b.p99.mean()),
+        a_gpu_ms: a.gpu.mean(), b_gpu_ms: b.gpu.mean(), delta_gpu_ms: compare_delta(a.gpu.mean(), b.gpu.mean()),
+        a_hotlists: a.top(), b_hotlists: b.top(),
+    }
+    if abba {
+        for i in 0..std.num.min(a.rates.len(), b.rates.len()) {
+            result.pairs.push(if b.rates[i] > a.rates[i] { "+" } else if b.rates[i] < a.rates[i] { "-" } else { "=" })
+        }
+    }
+    for tag in COMPARE_PASSES {
+        if compare_delta(compare_metric(a.passes, tag), compare_metric(b.passes, tag)) is .Some(delta) {
+            result.pass_deltas_us.insert_str_view(tag, delta)
+        }
+    }
+    for thread in COMPARE_THREADS {
+        let am = compare_metric(a.ms, thread.0)
+        let bm = compare_metric(b.ms, thread.0)
+        let au = compare_metric(a.util, thread.0)
+        let bu = compare_metric(b.util, thread.0)
+        if am.is_none() && bm.is_none() && au.is_none() && bu.is_none() { continue }
+        result.cpu.insert_str_view(thread.0, CompareThread {
+            a_ms_per_frame: am, b_ms_per_frame: bm, delta_ms_per_frame: compare_delta(am, bm),
+            a_util_pct: au, b_util_pct: bu, delta_util_pct: compare_delta(au, bu),
+        })
+    }
+    result
+}
+
+pub fn compare_summary_values(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
+    label_a: str = "", label_b: str = "") -> CompareReport fails { DevError } {
+    let a = CompareArm { label: label_a.clone() }
+    let b = CompareArm { label: label_b.clone() }
+    if doc_b is .Some(other) {
+        compare_collect(doc_a, mut a, mut b, false)?
+        compare_collect(other, mut b, mut a, false)?
+    } else {
+        if report_get(doc_a, "command", "") != "abba" { fail value_err("A single input must be an ABBA summary") }
+        compare_collect(doc_a, mut a, mut b, true)?
+    }
+    let scenarios = Vec.new<CompareScenario>()
+    let pooled_a = CompareMean {}
+    let pooled_b = CompareMean {}
+    let log_a = 0.0
+    let log_b = 0.0
+    let p99 = CompareMean {}
+    let deltas = Map.new<str, CompareMean>()
+    for i in 0..a.groups.len() {
+        let key = a.groups.keys_view()[i]
+        let x = a.groups.values_view()[i]
+        let .Some(y) = b.groups.get_view(key) else { continue }
+        let row = compare_scenario(key, x, y, doc_b.is_none())
+        pooled_a.add(row.a_fps, x.fps.weight)
+        pooled_b.add(row.b_fps, y.fps.weight)
+        log_a += std.f64.ln(row.a_fps)
+        log_b += std.f64.ln(row.b_fps)
+        if row.delta_p99_ms is .Some(ms) { p99.add(ms) }
+        for tag in COMPARE_PASSES {
+            if row.pass_deltas_us.lookup(tag) is .Some(us) { compare_add(mut deltas, tag, us) }
+        }
+        scenarios.push(move row)
+    }
+    if scenarios.is_empty() { fail value_err("No matching location and motion between arms") }
+    let pass_deltas_us = Map.new<str, f64>()
+    for tag in COMPARE_PASSES {
+        if compare_metric(deltas, tag) is .Some(us) { pass_deltas_us.insert_str_view(tag, us) }
+    }
+    let count = scenarios.len()
+    let ga = std.f64.exp(log_a / count.to_f64())
+    let gb = std.f64.exp(log_b / count.to_f64())
+    let pa = pooled_a.sum / pooled_a.weight
+    let pb = pooled_b.sum / pooled_b.weight
+    let gpu_a = compare_gpu(doc_a, a, b, doc_b.is_none())
+    let gpu_b = if doc_b is .Some(other) { compare_gpu(other, b, a, false) } else { compare_gpu(doc_a, b, a, true) }
+    CompareReport {
+        label_a: if a.label.is_empty() { "A" } else { move a.label },
+        label_b: if b.label.is_empty() { "B" } else { move b.label },
+        matched_count: count, geomean_a_fps: ga, geomean_b_fps: gb, geomean_delta_pct: compare_pct(ga, gb),
+        pooled_a_fps: pa, pooled_b_fps: pb, pooled_delta_pct: compare_pct(pa, pb),
+        mean_p99_delta_ms: p99.mean(), gpu_a, gpu_b, pass_deltas_us, scenarios,
+    }
+}
+
+priv fn compare_read(path: str) -> std.json.Value needs { std.sys.Fs } fails { DevError } {
+    let stat = std.sys.Fs.stat(path) catch { _ => fail io_err("Cannot stat $path") }
+    let file = if stat.kind == .Dir { std.path.join(path, "summary.json") } else { path.clone() }
+    let bytes = std.sys.Fs.read(file) catch { _ => fail io_err("Cannot read $file") }
+    std.json.Value.parse_bytes(bytes) catch { e => fail value_err("Invalid summary $file ($e)") }
+}
+
+priv fn compare_label(path: str) -> str {
+    let normalized = std.path.normalize(path)
+    if report_name(normalized) == "summary.json" { return report_name(std.path.parent(normalized) ?? normalized.clone()) }
+    report_name(normalized)
+}
+
+pub fn compare_runs(path_a: str, path_b: Option<str>, as_json: bool = false) -> str needs { std.sys.Fs } fails { DevError } {
+    let first = compare_read(path_a)?
+    let report = if path_b is .Some(path) {
+        compare_summary_values(first, .Some(compare_read(path)?), compare_label(path_a), compare_label(path))?
+    } else { compare_summary_values(first, .None)? }
+    if as_json { std.json.encode(report) } else { format_compare_report(report) }
+}
+
+// Size each column from its actual cells, including repeated ABBA pairs and long zone IDs.
+priv fn compare_table(mut out: str, rows: [Vec<str>], left: u64) {
+    if rows.len() <= 1 { return }
+    let widths = Vec.filled<u64>(rows[0].len(), 0)
+    for row in rows {
+        for j in 0..row.len() { widths[j] = std.num.max(widths[j], std.text.char_count(row[j])) }
+    }
+    out.push("\n")
+    for row in rows {
+        out.push("\n")
+        for j in 0..row.len() {
+            if j != 0 { out.push("  ") }
+            let pad = widths[j] - std.text.char_count(row[j])
+            if j < left { out.push(row[j]) }
+            for _ in 0..pad { out.push(" ") }
+            if j >= left { out.push(row[j]) }
+        }
+    }
+}
+
+priv fn compare_range_text(low: Option<f64>, high: Option<f64>) -> str {
+    if low is .Some(x) && high is .Some(y) { return "${fmt_f64(x, 0)}–${fmt_f64(y, 0)}" }
+    "—"
+}
+
+priv fn compare_gpu_text(g: CompareGpu) -> str {
+    let core = compare_range_text(g.min_core_mhz, g.max_core_mhz)
+    let mem = compare_range_text(g.min_mem_mhz, g.max_mem_mhz)
+    let temp = compare_range_text(g.min_temp_c, g.max_temp_c)
+    "core $core MHz  mem $mem MHz  temp $temp °C"
+}
+
+priv fn compare_rates(rates: [f64], pooled: f64, abba: bool) -> str {
+    if !abba { return fmt_f64(pooled, 2) }
+    let values = Vec.new<str>()
+    for rate in rates { values.push(fmt_f64(rate, 2)) }
+    std.text.join(values, "/")
+}
+
+priv fn compare_shader_text(mut out: str, arm: str, tag: str, lists: Map<str, Vec<CompareShader>>) {
+    let .Some(list) = lists.get_view(tag) else { return }
+    out.push("\n  $arm $tag")
+    for h in list.view_of() {
+        let n = std.num.min(h.sha256.len(), 12u64)
+        let prefix: view str = if h.sha256.is_char_boundary(n) { h.sha256[0..n] } else { h.sha256 }
+        out.push("  ${h.stage} $prefix ${fmt_f64(h.mean_us, 2)} µs")
+        if !h.matcher.is_empty() { out.push(" (${h.matcher})") }
+    }
+}
+
+pub fn format_compare_report(report: CompareReport) -> str {
+    let out = "A  ${report.label_a}    B  ${report.label_b}    ${report.matched_count} matched scenarios"
+    out.push("\nPooled FPS   ${fmt_f64(report.pooled_a_fps, 2)} → ${fmt_f64(report.pooled_b_fps, 2)}")
+    out.push(" (${report_signed(.Some(report.pooled_delta_pct), 2, "%")})")
+    out.push("\nGeomean FPS  ${fmt_f64(report.geomean_a_fps, 2)} → ${fmt_f64(report.geomean_b_fps, 2)}")
+    out.push(" (${report_signed(.Some(report.geomean_delta_pct), 2, "%")})")
+    out.push("    Mean P99 Δ ${report_signed(report.mean_p99_delta_ms, 3, " ms")}")
+    out.push("\nGPU A  ${compare_gpu_text(report.gpu_a)}\nGPU B  ${compare_gpu_text(report.gpu_b)}")
+    let abba = report.scenarios.find_index { s => !s.pairs.is_empty() }.is_some()
+    let fps = Vec.new<Vec<str>>()
+    fps.push(["Location", "Motion", if abba { "A1/A2" } else { "A FPS" }, if abba { "B1/B2" } else { "B FPS" },
+        "Δ%", "Pairs", "P99 Δms"])
+    let passes = Vec.new<Vec<str>>()
+    passes.push(["Location", "Motion", "R07", "R09", "R10", "AO", "R26", "R32E", "Gaps", "GPU ms"])
+    let cpu = Vec.new<Vec<str>>()
+    cpu.push(["Location", "Motion", "Thread", "A ms/f", "B ms/f", "Δ ms/f", "A %", "B %", "Δ pp"])
+    let shaders = ""
+    for s in report.scenarios {
+        fps.push([s.location.clone(), s.motion.clone(), compare_rates(s.a_samples, s.a_fps, abba),
+            compare_rates(s.b_samples, s.b_fps, abba), report_signed(.Some(s.delta_pct), 2, ""),
+            if s.pairs.is_empty() { "—" } else { s.pairs.clone() }, report_signed(s.delta_p99_ms, 3, "")])
+        if !s.pass_deltas_us.is_empty() || s.delta_gpu_ms.is_some() {
+            let row: Vec<str> = [s.location.clone(), s.motion.clone()]
+            for tag in COMPARE_PASSES { row.push(report_signed(s.pass_deltas_us.lookup(tag), 1, "")) }
+            row.push(report_signed(s.delta_gpu_ms, 3, ""))
+            passes.push(move row)
+        }
+        for thread in COMPARE_THREADS {
+            let .Some(t) = s.cpu.get_view(thread.0) else { continue }
+            cpu.push([s.location.clone(), s.motion.clone(), thread.1.clone(), report_fmt(t.a_ms_per_frame, 3, ""),
+                report_fmt(t.b_ms_per_frame, 3, ""), report_signed(t.delta_ms_per_frame, 3, ""),
+                report_fmt(t.a_util_pct, 1, ""), report_fmt(t.b_util_pct, 1, ""), report_signed(t.delta_util_pct, 1, "")])
+        }
+        let section = ""
+        for tag in ["R26", EFFECTS] {
+            compare_shader_text(mut section, "A", tag, s.a_hotlists)
+            compare_shader_text(mut section, "B", tag, s.b_hotlists)
+        }
+        if !section.is_empty() { shaders.push("\n${s.location}  ${s.motion}$section") }
+    }
+    compare_table(mut out, fps, 2)
+    if passes.len() > 1 {
+        out.push("\n\nPass Δµs (B − A), GPU Δms")
+        compare_table(mut out, passes, 2)
+    }
+    if cpu.len() > 1 {
+        out.push("\n\nCPU time and utilization")
+        compare_table(mut out, cpu, 3)
+    }
+    if !shaders.is_empty() { out.push("\n\nTop 3 shaders by mean time per frame$shaders") }
+    out
+}

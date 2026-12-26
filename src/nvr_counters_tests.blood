@@ -94,7 +94,14 @@ test "counters merge snapshots without cross-zone interpolation or shutdown leak
         assert delta.activation_rates.get("shadowSeamless")? == 0.5
         assert delta.activation_rates.get("windQuery")? == 0.5
         assert delta.sampled_frames.get("c2CoarseDispatches")? == [600, 1200]
-        assert doc.locations.get("Short")?.counters.is_empty()
+        assert delta.bracketed.is_empty()
+        let short = doc.locations.get("Short")?
+        assert short.counters.get("seedOnceSkipped")? == 150
+        assert short.counters.get("c2CoarseFallbacks")? == 2
+        assert short.sampled_frames.get("seedOnceSkipped")? == [600, 1200]
+        assert short.bracketed.contains("seedOnceSkipped") && short.bracketed.contains("c2CoarseFallbacks")
+        assert short.bracketed.len() == short.counters.len()
+        assert !short.counters.contains("shadowSliceFrames") && !short.counters.contains("probeWriters")
         assert !delta.counters.contains("probeWriters")
         assert !delta.fallback_rates.contains("seedOnce") && !delta.fallback_rates.contains("windQuery")
         assert doc.snapshots[0].inferred.contains("seedOnceSkipped")
@@ -133,4 +140,61 @@ NVR graph clearFolds=100"#)
     assert zone.counters.get("clearFolds")? == 6
     assert zone.counters.get("testMask")? == 2
     assert zone.sampled_frames.get("clearFolds")? == [10, 30]
+}
+
+test "counter windows choose per-key baselines and nearest brackets without using later totals" {
+    let log = parse_counters(r#"NVR graph frame=100 calls=8 z=3 a=10 stale=9
+NVR graph frame=200 calls=10 a=11
+NVR graph frame=300 calls=15 first=9
+NVR graph frame=400 calls=20 first=11 z=7
+NVR graph frame=500 z=12 a=20
+NVR probe writers 10 readers 50 variants 6 attenuation 3 fallbacks 1."#)
+    let zone = counter_window(log.snapshots, 250, 300)
+    assert zone.counters.get("calls")? == 5 && zone.sampled_frames.get("calls")? == [200, 300]
+    assert zone.bracketed == ["a", "z"]
+    assert zone.counters.get("z")? == 4 && zone.sampled_frames.get("z")? == [100, 400]
+    assert zone.counters.get("a")? == 9 && zone.sampled_frames.get("a")? == [200, 500]
+    assert !zone.counters.contains("first") && !zone.counters.contains("stale") && !zone.counters.contains("probeWriters")
+    assert counter_window(log.snapshots, 0, 100).counters.get("calls")? == 8
+}
+
+test "counter timeline aligns gameplay and keep-layout to global frames within each stream" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/one", r#"NVR graph frame=1800 clearFolds=4
+    info: shadowSliceFrames=600 shadowSliceInvalidations=7
+    NVR c2CoarseDispatches=1200 c2CoarseFallbacks=3
+    NVR keep-layout hits=44 same=2
+    NVR graph frame=2400 clearFolds=9
+    info: shadowSliceFrames=1200 shadowSliceInvalidations=10
+    NVR c2CoarseDispatches=1800 c2CoarseFallbacks=5
+    NVR keep-layout hits=51 same=2"#)?
+        std.sys.write_text("/two", "shadowSliceFrames=600\nNVR c2CoarseDispatches=600\nNVR keep-layout hits=88")?
+        let doc = collect_counters(.Some("/one"), .Some("/two"), Map.new())?
+        assert doc.snapshots.len() == 3 && doc.snapshots[0].frame == 600
+        assert !doc.snapshots[0].counters.contains("keepLayoutHits")
+        for key in ["shadowSliceInvalidations", "c2CoarseDispatches", "keepLayoutHits"] {
+            assert doc.snapshots[1].inferred.contains(key)
+        }
+        let zone = counter_window(doc.snapshots, 1900, 2400)
+        assert zone.counters.get("shadowSliceInvalidations")? == 3
+        assert zone.counters.get("c2CoarseFallbacks")? == 2
+        assert zone.counters.get("keepLayoutHits")? == 7
+        assert zone.bracketed.is_empty()
+    }
+}
+
+test "counter timeline retains extension reports and decodes both hex AO masks" {
+    let doc = parse_counters(r#"NVR shadingExtConverted=10 r26ExtHits=3
+NVR aoV3RejectMask=10 aoV3InputRejectMask=20 aoV3Fallbacks=1
+NVR depth frames=3600
+info: shadingExtConverted=17
+r26ExtHits=8
+NVR aoV3InputRejectMask=40 aoV3Fallbacks=3
+NVR depth frames=7200"#)
+    assert doc.snapshots[0].counters.get("aoV3RejectMask")? == 16
+    assert doc.snapshots[0].counters.get("aoV3InputRejectMask")? == 32
+    let zone = counter_window(doc.snapshots, 4000, 4800)
+    assert zone.counters.get("shadingExtConverted")? == 7 && zone.counters.get("r26ExtHits")? == 5
+    assert zone.counters.get("aoV3InputRejectMask")? == 64 && zone.counters.get("aoV3Fallbacks")? == 2
+    assert zone.bracketed.contains("r26ExtHits")
 }
