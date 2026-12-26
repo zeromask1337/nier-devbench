@@ -1,0 +1,242 @@
+namespace devbench
+
+// Receipts are local integrity records, not signatures. No shell text, environment
+// dump or game data is captured. Only the DevBench argv and its own output are saved.
+@derive(std.Json, Eq)
+priv struct SourceRecord {
+    root: str
+    revision: str
+    changes: str
+    sha256: str
+}
+
+@derive(std.Json)
+priv struct StageRecord {
+    name: str
+    evidence: str
+}
+
+@derive(std.Json)
+priv struct CommandRecord {
+    version: u64 = 1
+    argv: Vec<str>
+    cwd: str
+    started_ns: i64
+    finished_ns: i64 = 0
+    exit_code: i64 = 1
+    source: Option<SourceRecord> = .None
+    stages: Vec<StageRecord> = []
+    stage_path: str = ""
+    stage_sha256: str = ""
+    artifacts: Map<str, str> = Map.new()
+    output_sha256: str = ""
+}
+
+priv fn text_digest(value: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(value))
+}
+
+// Sort on relative paths and use the exact same exclusions as copy_tree.
+// Reject special files rather than following them into unrelated directories.
+priv fn collect_tree(dir: str, prefix: str, source: bool, mut rows: Vec<str>)
+    needs { std.sys.Fs } fails { DevError } {
+    for entry in list_strict(dir)? {
+        let name = entry.name
+        if source && excluded_source_entry(name) { continue }
+        let path = "$dir/$name"
+        match entry.kind {
+            .Dir => collect_tree(path, "$prefix$name/", source, mut rows)?,
+            .File => rows.push("${digest_file(path)?} $prefix$name"),
+            _ => fail value_err("Refusing special file in evidence: $path"),
+        }
+    }
+}
+
+priv fn tree_digest(root: str, source: bool) -> str needs { std.sys.Fs } fails { DevError } {
+    let rows = Vec.new<str>()
+    collect_tree(root, "", source, mut rows)?
+    rows.sort()
+    text_digest(std.json.encode(rows))
+}
+
+priv fn source_record(src: str) -> SourceRecord
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    let root = host_realpath(expand_home(src))?
+    let rev = checked_run(runner_command(["git", "rev-parse", "--verify", "HEAD"], root, Map.new()))?
+    let changes = checked_run(runner_command(["git", "--no-optional-locks", "status", "--porcelain=v1",
+        "--no-renames", "--untracked-files=all", "--", "."], root, Map.new()))?
+    SourceRecord { root: root.clone(), revision: rev.trim(), changes, sha256: tree_digest(root, true)? }
+}
+
+priv fn receipt_dir(paths: RunnerPaths) -> str needs { std.sys.Fs, HostBridge } fails { DevError } {
+    state_dir(paths.state_root, ["evidence"])?
+}
+
+priv fn read_evidence_text(path: str) -> str needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Missing or unsafe evidence: $path") }
+    std.sys.Fs.read_text(path) catch { _ => fail io_err("Cannot read evidence $path") }
+}
+
+priv fn save_record(record: CommandRecord, output: str, paths: RunnerPaths) -> str
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let dir = receipt_dir(paths)?
+    let json = std.json.encode_pretty(record)
+    let id = text_digest(json)
+    std.sys.Fs.write_atomic("$dir/$id.out", output) catch { e => fail io_to_dev(e) }
+    std.sys.Fs.write_atomic("$dir/$id.json", json) catch { e => fail io_to_dev(e) }
+    if record.exit_code == 0 && record.argv[0] == "build-nvr" {
+        let tag = validate_stage_name(std.path.file_name(record.stage_path) ?? "")?
+        let index = state_dir(dir, ["builds"])?
+        std.sys.Fs.write_atomic("$index/$tag", id) catch { e => fail io_to_dev(e) }
+    }
+    id
+}
+
+priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if !is_hex64(id) { fail value_err("Expected a DevBench evidence ID") }
+    let dir = receipt_dir(paths)?
+    let json = read_evidence_text("$dir/$id.json")?
+    if text_digest(json) != id { fail runtime_err("Changed evidence $id") }
+    let record = std.json.decode<CommandRecord>(json) catch { e => fail json_to_dev(e) }
+    if record.version != 1 || record.argv.is_empty() || record.argv[0] != command || record.exit_code != 0 {
+        fail runtime_err("Evidence $id does not show a successful $command")
+    }
+    if digest_file("$dir/$id.out")? != record.output_sha256 { fail runtime_err("Changed command output $id") }
+    for path in record.artifacts.keys_view() {
+        if !safe_absolute(path)? || (record.artifacts.get(path) ?? "") != digest_file(path)? {
+            fail runtime_err("Changed result artifact $path")
+        }
+    }
+    if command == "build-nvr" {
+        let path = record.stage_path
+        let name = validate_stage_name(std.path.file_name(path) ?? "")?
+        if record.source.is_none() || path != "${paths.state_root}/builds/$name" || !safe_absolute(path)? ||
+            tree_digest(path, false)? != record.stage_sha256 {
+            fail runtime_err("Changed or unverified candidate $name. Rebuild with devbench build-nvr --src ...")
+        }
+    }
+    record
+}
+
+priv fn stage_record(build: str, paths: RunnerPaths) -> StageRecord
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if build == "stock" || build == "live-v31" { return StageRecord { name: build.clone(), evidence: "" } }
+    let path = expand_home(build)
+    let name = validate_stage_name(std.path.file_name(path) ?? "")?
+    let expected = "${paths.state_root}/builds/$name"
+    if path != name && path != expected { fail value_err("Use a DevBench build name or its staged path") }
+    let dir = receipt_dir(paths)?
+    let id = read_evidence_text("$dir/builds/$name") catch {
+        _ => fail runtime_err("No DevBench evidence for $name. Rebuild with devbench build-nvr --src ... --name NEW_NAME")
+    }
+    let record = load_record(id, "build-nvr", paths)?
+    if record.stage_path != expected { fail runtime_err("Wrong build evidence for $name") }
+    StageRecord { name, evidence: id }
+}
+
+priv fn verify_evidence(id: str, command: str, src: Option<str>, build: Option<str>, paths: RunnerPaths) -> str
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    let record = load_record(id, command, paths)?
+    let matched = build.is_none()
+    let source = record.source.clone()
+    if command == "build-nvr" {
+        let stage = stage_record(record.stage_path, paths)?
+        if stage.evidence != id { fail runtime_err("Build evidence has been superseded") }
+        if build is .Some(wanted) { matched = wanted == stage.name || wanted == record.stage_path }
+    }
+    for stage in record.stages {
+        let current = stage_record(stage.name, paths)?
+        if current.evidence != stage.evidence { fail runtime_err("Build changed since the run: ${stage.name}") }
+        if build is .Some(wanted) && stage.name == wanted {
+            matched = true
+            if !stage.evidence.is_empty() {
+                let built = load_record(stage.evidence, "build-nvr", paths)?
+                if src.is_some() && source.is_some() && source != built.source {
+                    fail runtime_err("Coverage source and candidate differ")
+                }
+                source = built.source.clone()
+            }
+        }
+    }
+    if !matched { fail runtime_err("Expected build was not used") }
+    if src is .Some(root) {
+        let .Some(snapshot) = source else { fail runtime_err("No matching renderer source in evidence") }
+        if host_realpath(expand_home(root))? != snapshot.root || source_record(root)? != snapshot {
+            fail runtime_err("Renderer source, revision or working tree differs from evidence")
+        }
+    }
+    std.json.encode_pretty(record)
+}
+
+priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> CommandRecord
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    let record = CommandRecord { argv: argv.clone(), cwd: host_realpath(".")?, started_ns: std.time.wall_ns() }
+    match cmd {
+        .BuildNvr { src, .. } | .TestNvr { src, .. } | .Discover { src, .. } |
+        .Analyze(.Discover { src, .. }) | .Analyze(.Paired { src, .. }) |
+        .Analyze(.VerifyResults { src, .. }) | .Analyze(.Windows { src, .. }) => {
+            let root = validate_source(src, paths)?
+            record.source = .Some(source_record(root)?)
+        },
+        _ => (),
+    }
+    // Check both arms before a benchmark can start Steam or acquire a game session.
+    match cmd {
+        .Session { action: .Start, build, .. } | .Sweep { build, .. } | .Vvl { build, .. } | .Discover { build, .. } =>
+            record.stages.push(stage_record(build, paths)?),
+        .Abba { a, b, .. } => {
+            record.stages.push(stage_record(a, paths)?)
+            record.stages.push(stage_record(b, paths)?)
+        },
+        _ => (),
+    }
+    record
+}
+
+priv fn record_artifact(mut record: CommandRecord, path: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let file = host_realpath(path)?
+    record.artifacts.insert(file.clone(), digest_file(file)?)
+}
+
+priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    if record.source is .Some(snapshot) && source_record(snapshot.root)? != snapshot {
+        fail runtime_err("Renderer source changed while DevBench was running. Repeat with stable inputs.")
+    }
+    match cmd {
+        .BuildNvr { .. } => {
+            record.stage_path = output.clone()
+            record.stage_sha256 = tree_digest(output, false)?
+        },
+        .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } =>
+            record_artifact(mut record, output)?,
+        .Diff { out, .. } => {
+            let comparison = std.json.decode<ComparisonResult>(output) catch { e => fail json_to_dev(e) }
+            record_artifact(mut record, "$out/comparison.json")?
+            record_artifact(mut record, "$out/${comparison.comparison_strip}")?
+            for crop in comparison.crops { record_artifact(mut record, "$out/${crop.path}")? }
+        },
+        _ => (),
+    }
+    record.exit_code = 0
+}
+
+priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
+            SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
+    if cmd is .Verify { .. } { return dispatch(cmd)? }
+    let paths = cli_paths()
+    let record = begin_record(cmd, argv, paths)?
+    let expected = if record.source is .Some(snapshot) { snapshot.sha256.clone() } else { "" }
+    let result = try dispatch(cmd, expected)
+    let output = match result {
+        .Ok(value) => { record_result(cmd, mut record, value)?; value.clone() },
+        .Err(e) => e.message.clone(),
+    }
+    record.output_sha256 = text_digest(output)
+    record.finished_ns = std.time.wall_ns()
+    let id = save_record(record, output, paths)?
+    std.sys.Stdio.eprintln("DevBench evidence $id")
+    result?
+}

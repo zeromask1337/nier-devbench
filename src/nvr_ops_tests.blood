@@ -103,6 +103,10 @@ test "nvr leak scan handles nul records, embedded whitespace, size and deleted f
         check_leak_status(root, " D removed.exe\0 M large.datx\0", 6)?
         let _ = checked_run(runner_command(["git", "init", "-q"], root, Map.new()))?
         assert (try scan_leaks(root)).is_err()
+        fixture_file("$root/nvr/src/file", "source")?
+        scan_leaks("$root/nvr")?
+        fixture_file("$root/nvr/capture.rdc", "fixture")?
+        assert (try scan_leaks("$root/nvr")).is_err()
     }
 }
 
@@ -120,6 +124,7 @@ test "nvr isolated build stages a whitelist and suite requires both shader targe
             }
         }
         for name in FPS_FILES { fixture_file("${paths.live}/$name", "fallback")? }
+        for name in ["dxgi.dll", "d3d11.dll", "screen.bin"] { fixture_file("${paths.live}/bridge/bin/$name", "live")? }
         fixture_file("$src/build.sh", "#!/bin/sh\nset -eu\n[ -z \"$${NIER_TEST:-}\" ]\nmkdir build\ntouch build/nvr.so build/nvr.json\n")?
         fixture_file("$src/bridge/build-layer.sh", "#!/bin/sh\nmkdir -p bridge/shading/build\ntouch bridge/shading/build/nier.so bridge/shading/build/nier.json\n")?
         fixture_file("$src/bridge/build.sh", "#!/bin/sh\nmkdir -p \"$$1\"\nfor f in d3d11.dll dxgi.dll screen.bin; do echo rebuilt > \"$$1/$$f\"; done\n")?
@@ -133,7 +138,7 @@ test "nvr isolated build stages a whitelist and suite requires both shader targe
             std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
             std.sys.Env.Test.set("NIER_TEST", "remove")
             let stage = build_nvr(src, "demo", false, paths)?
-            assert std.sys.Fs.read_text("$stage/bridge/bin/dxgi.dll")? == "source"
+            assert std.sys.Fs.read_text("$stage/bridge/bin/dxgi.dll")? == "live"
             assert std.sys.Fs.read_text("$stage/bridge/deps/dinput8.dll")? == "fallback"
             assert !std.sys.Fs.exists("$stage/build.sh")?
             assert !std.sys.Fs.exists("$src/build")?
@@ -146,6 +151,11 @@ test "nvr isolated build stages a whitelist and suite requires both shader targe
             assert ((try test_nvr(src, paths)).err() ?? runtime_err("suite passed")).message.contains("vulkan1.3")
             fixture_file("$src/tests/run.sh", "$script\necho '$pass vulkan1.3' >&2\n")?
             assert (test_nvr(src, paths)?).contains("vulkan1.3")
+            fixture_file("$src/tests/gpu.sh", "#!/bin/sh\necho GPU-fixture\n")?
+            host_chmod("$src/tests/gpu.sh", 0o755)?
+            fixture_file("$src/tests/run.sh", "$script\necho '$pass vulkan1.3' >&2\ntest -n \"$$NVR_TEST_DXVK\"\n")?
+            let extended = test_nvr(src, paths, TestOptions { gpu: true, dxvk: true })?
+            assert extended.contains("GPU-fixture") && extended.contains("PASS synthetic Vulkan GPU tests")
             host_symlink("$src/run.sh", "$src/symlink")?
             assert (try build_nvr(src, "bad", false, paths)).is_err()
             assert !std.sys.Fs.exists("$root/state/builds/bad")?

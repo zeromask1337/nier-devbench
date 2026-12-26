@@ -10,7 +10,7 @@ pub fn main() -> u8 {
                 return 2u8
             },
         }
-        let output = dispatch(cmd) catch {
+        let output = run_recorded(cmd, std.os.args()) catch {
             e => {
                 std.sys.Stdio.eprintln("devbench: ${e.message}")
                 return 1u8

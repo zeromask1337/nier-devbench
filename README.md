@@ -5,7 +5,7 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 ## Architecture
 
 - **Native Blood CLI & Core Engine (`package.blood`, `src/*.blood`, `c/host_bridge.c`, `bin/devbench`):**
-  The entire DevBench CLI, IPC client, location registry, GPU guard, isolated session runner, NVR build/test ops, GPU burst analyzer, shader coverage auditor, NVR counter parser, parallel 2560×1440 visual diff/heatmap renderer, and streaming self-contained HTML scorecard generator are implemented in **Blood** (`blood 0.0.23`), compiling to a single ~3.8 MiB native binary (`bin/devbench`, gitignored and built via `./build.sh`) linking only `libc.so.6` (with dynamic `dlopen` bridges for `libnvidia-ml.so.1`, `libX11.so.6`, and `libXtst.so.6`).
+  The entire DevBench CLI, IPC client, location registry, GPU guard, isolated session runner, NVR build/test ops, GPU burst analyzer, shader coverage auditor, NVR counter parser, parallel 2560×1440 visual diff/heatmap renderer, and streaming self-contained HTML scorecard generator are implemented in **Blood** (`blood 0.0.23`), compiling to a single native binary (`bin/devbench`, gitignored and built via `./build.sh`) linking only `libc.so.6` (with dynamic `dlopen` bridges for `libnvidia-ml.so.1`, `libX11.so.6`, and `libXtst.so.6`).
 - **Pillar 1 — Companion IPC DLL (`companion/src/dllmain.cpp`, `companion/src/offsets.hpp`, `docs/re-offsets.md`):**
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 21 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
 - **Pillar 2 — Persistent Isolated Runner & GPU Guard (`src/runner.blood`, `src/gpu_guard.blood`, `src/locations.blood`, `src/nvr_ops.blood`):**
@@ -23,11 +23,16 @@ All 10 iconic zones are live-verified on real hardware (GTX 980 Ti, 2560×1440 H
 ## Quick Start
 
 ```bash
+# Set this to the actual renderer worktree containing your edits.
+SRC="$HOME/Projects/nier-vulkan-renderer"
+
 # Build native companion DLL + Vulkan profiler layer + Blood CLI binary (bin/devbench)
 ./build.sh
 
-# Run Blood typecheck, lints, and native test suite (90 tests)
-blood check && blood lint && blood test --release
+# Run the type checker, linter and native test suite
+blood check
+blood lint
+blood test --release
 
 # Opt-in hardware Vulkan + Khronos Validation / SyncVal 21-burst stress test
 DISPLAY=:0 DEVBENCH_TEST_VULKAN=1 blood test --release src/vulkan_layer_tests.blood
@@ -47,21 +52,68 @@ DISPLAY=:0 DEVBENCH_TEST_VULKAN=1 blood test --release src/vulkan_layer_tests.bl
 ./bin/devbench abba --a stock --b live-v31 --locations amusement_park,flooded_city,forest_kingdom,abandoned_factory --pairs 1
 
 # Multi-zone shader coverage discovery & Khronos VVL + SyncVal
-./bin/devbench discover --build live-v31 --locations all
+./bin/devbench discover --src "$SRC" --build live-v31 --locations all
 ./bin/devbench vvl --build live-v31 --locations amusement_park,flooded_city,forest_kingdom,abandoned_factory
 
 # Offline analysis of saved profiler bursts, shader coverage, counter logs, and frame logs
 ./bin/devbench analyze profile <path/to/burst.done>
-./bin/devbench analyze discover --src ~/Projects/nier-vulkan-renderer --prof-dir <prof_dir>
+./bin/devbench analyze discover --src "$SRC" --prof-dir <prof_dir>
 ./bin/devbench analyze counters --dxvk <d3d11.log> --stderr <steam-524220.log>
 
+# Historical renderer datasets, using readers from the selected revision
+./bin/devbench analyze paired --src "$SRC" <trial-directory>
+./bin/devbench analyze verify-results --src "$SRC" <release-results>
+./bin/devbench analyze windows --src "$SRC" <saved-window-directory>
+
 # Build / test NVR & generate self-contained HTML scorecard
-./bin/devbench test-nvr
-./bin/devbench build-nvr --name candidate-v32
+./bin/devbench test-nvr --src "$SRC"
+TAG="candidate-$(date -u +%Y%m%d-%H%M%S)"
+./bin/devbench build-nvr --src "$SRC" --name "$TAG"
 ./bin/devbench report ~/.local/state/nier-devbench/runs/<run-dir>
 ```
 
+The historical readers use the selected renderer's Python scripts. The paired
+reader supports `--before`, `--after`, `--start` and `--stop`. The release checker
+accepts `--partial` for incomplete grids and checks the existing summary. The
+window reader summarizes a private copy and discards generated CSVs.
+
+## Agent workflow and evidence
+
+Use the [local agent policy](agents/policy.md) and [installation instructions](agents/README.md).
+Builds, tests and shader discovery require an explicit renderer source directory.
+For a nested checkout use the renderer directory itself, such as `$PWD/nvr23`.
+DevBench records the Git revision, local changes and a digest of the actual source
+files. Builds and tests compare the isolated copy against that digest.
+
+- `test-nvr` runs the standard renderer suite. Add `--gpu` for the synthetic GPU tests or
+  `--dxvk` to rebuild the patched DXVK source tree and run its optional checks. Both can be combined.
+  Inherited `NVR_TEST_*` environment settings are cleared, including private replay paths.
+- `build-nvr` uses the installed baseline DLLs by default. Use `--dxvk` for bridge changes.
+  DLLs left in the source checkout are ignored.
+- Sessions and benchmarks accept `stock`, `live-v31` and intact candidates from
+  `build-nvr`. Use a fresh name to rebuild a historical candidate without evidence.
+  DevBench checks both ABBA arms before starting the game.
+
+DevBench prints an evidence ID on stderr and keeps normal stdout available for scripts.
+For example, set `ID` to the ID from the relevant command and check the claim.
+
+```bash
+./bin/devbench verify "$ID" --command test-nvr --src "$SRC"
+./bin/devbench verify "$ID" --command build-nvr --src "$SRC" --build "$TAG"
+./bin/devbench verify "$ID" --command abba --src "$SRC" --build "$TAG"
+```
+
+Each example expects its own ID. Verification checks the expected command, successful
+exit, stored output and any recorded artifacts or staged builds. With `--src` it
+also compares the checkout path, revision, status and source contents. Check the
+returned arguments for flags, locations and coverage before making a claim.
+The evidence directory under `~/.local/state/nier-devbench/` holds `<ID>.json`
+and `<ID>.out`. A failed run cannot verify as successful. Help, argument errors
+and rejected preflight checks do not produce success records. Offline analysis
+proves which command ran and what it returned. Verify the original run ID separately
+to establish the provenance of its inputs.
+
 ## Guardrails
 
-- Never modifies `/home/flippy/.local/share/Steam/steamapps/common/NieRAutomata/`, real Steam saves, `/home/flippy/.local/share/nier-vulkan-2.1`, or `/home/flippy/Projects/nier-vulkan-renderer`.
+- Builds and benchmark sessions leave `/home/flippy/.local/share/Steam/steamapps/common/NieRAutomata/`, real Steam saves, `/home/flippy/.local/share/nier-vulkan-2.1`, and `/home/flippy/Projects/nier-vulkan-renderer` unchanged.
 - All persistent caches, warm prefixes, staged builds, and run outputs live under `/home/flippy/.local/state/nier-devbench/`.

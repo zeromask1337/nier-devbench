@@ -22,6 +22,7 @@ pub const EXE_SHA256: str = "09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e8
 pub const LEAK_LIMIT: u64 = 8388608
 
 pub struct RunnerPaths {
+    pub expected_source: str = ""
     pub state_root: str = STATE_ROOT
     pub archive: str = ARCHIVE
     pub game: str = GAME
@@ -227,12 +228,14 @@ pub fn check_leak_status(src_dir: str, status_bytes: [u8], limit: u64 = LEAK_LIM
 }
 
 pub fn scan_leaks(src_dir: str, limit: u64 = LEAK_LIMIT) needs { std.sys.Process, HostBridge } fails { DevError } {
+    // Porcelain paths are relative to the repository even for a nested renderer.
+    let top = checked_run(runner_command(["git", "rev-parse", "--show-toplevel"], src_dir, Map.new()))?
     let cmd = std.sys.command("git")
-    cmd.args = ["--no-optional-locks", "status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z"]
+    cmd.args = ["--no-optional-locks", "status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z", "--", "."]
     cmd.cwd = src_dir.clone()
     let output = std.sys.run_bytes(cmd, std.u64.MAX) catch { e => fail io_to_dev(e) }
     if output.status != std.sys.Exit.Code(0) || output.truncated { fail runtime_err("git status failed in $src_dir") }
-    check_leak_status(src_dir, output.stdout, limit)?
+    check_leak_status(top.trim_end(), output.stdout, limit)?
 }
 
 pub fn copy_route_fixtures(src: str, work: str, archive: str)
@@ -255,13 +258,17 @@ priv fn list_strict(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fail
     listing.entries
 }
 
+priv fn excluded_source_entry(name: str) -> bool {
+    name.starts_with(".run.") ||
+        runner_has([".git", "build", "rebuilt", "bin", "deps", "__pycache__", "results"], name)
+}
+
 priv fn copy_tree(src: str, dest: str, checkout: bool) needs { std.sys.Fs, HostBridge } fails { DevError } {
     if host_stat(src)?.is_dir == 0 { fail value_err("Missing or redirected directory $src") }
     make_dirs(dest)?
     for entry in list_strict(src)? {
         let name = entry.name
-        if checkout && (name.starts_with(".run.") ||
-            runner_has([".git", "build", "rebuilt", "bin", "deps", "__pycache__", "results"], name)) { continue }
+        if checkout && excluded_source_entry(name) { continue }
         let path = "$src/$name"
         let out = "$dest/$name"
         match entry.kind {
@@ -317,7 +324,7 @@ priv fn nvr_suite(src: str, work: str, mut env: Map<str, str>, paths: RunnerPath
 }
 
 // The shared lock covers the whole workspace lifetime, including publication.
-priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: RunnerPaths) -> str
+priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: RunnerPaths, gpu: bool = false) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
     let cache = state_dir(paths.state_root, ["cache"])?
     if is_relative_to(cache, src) { fail value_err("NVR source must not contain the build cache") }
@@ -339,17 +346,31 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
     let work = "$temp/nvr"
     env.insert("TMPDIR", temp.clone())
     copy_tree(src, work, true)?
+    if !paths.expected_source.is_empty() && tree_digest(work, true)? != paths.expected_source {
+        fail runtime_err("The isolated copy does not match the recorded renderer source")
+    }
     let include = "${paths.lab}/dev/usr/include"
     if host_stat("$include/vulkan")?.is_dir != 0 { env.insert("CPLUS_INCLUDE_PATH", include.clone()) }
     for script in ["./build.sh", "./bridge/build-layer.sh"] {
         let _ = checked_run(runner_command([script.clone()], work, env))?
     }
-    let .Some(dest) = target else { return nvr_suite(src, work, mut env, paths)? }
-    let bridge = if host_stat("$src/bridge/bin/d3d11.dll")?.is_file != 0 { src.clone() } else { paths.live.clone() }
+    // Unverified binaries in the checkout must never silently become part of a candidate.
+    let bridge = paths.live.clone()
     if rebuild_dxvk {
-        let _ = env.remove("CPLUS_INCLUDE_PATH")
-        let _ = checked_run(runner_command(["./bridge/build.sh", "$work/bridge/bin"], work, env))?
+        let dxvk_env = env.clone()
+        let _ = dxvk_env.remove("CPLUS_INCLUDE_PATH")
+        if target.is_none() { dxvk_env.insert("BUILD_DIR", "$temp/dxvk") }
+        let _ = checked_run(runner_command(["./bridge/build.sh", "$work/bridge/bin"], work, dxvk_env))?
+        if target.is_none() { env.insert("NVR_TEST_DXVK", "$temp/dxvk/nvr-dxvk") }
         bridge = work.clone()
+    }
+    let .Some(dest) = target else {
+        let result = nvr_suite(src, work, mut env, paths)?
+        if gpu {
+            result.push(checked_run(runner_command(["./tests/gpu.sh"], work, env))?)
+            result.push("\nPASS synthetic Vulkan GPU tests")
+        }
+        return result
     }
     let stage = "${paths.state_root}/builds/.stage-${uuid_hex()?}"
     std.sys.Fs.create_dir_mode(stage, 0o700) catch { e => fail io_to_dev(e) }
@@ -369,12 +390,15 @@ pub fn build_nvr(src_dir: str, stage_name: str, rebuild_dxvk: bool, paths: Runne
     nvr_workspace(src, .Some(move target), rebuild_dxvk, paths)?
 }
 
-pub fn test_nvr(src_dir: str, paths: RunnerPaths) -> str
+@derive(Copy)
+pub struct TestOptions { pub gpu: bool = false, pub dxvk: bool = false }
+
+pub fn test_nvr(src_dir: str, paths: RunnerPaths, options: TestOptions = TestOptions {}) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
     let src = validate_source(src_dir, paths)?
     scan_leaks(src)?
     defer scan_leaks(src)?
-    nvr_workspace(src, .None, false, paths)?
+    nvr_workspace(src, .None, options.dxvk, paths, options.gpu)?
 }
 
 priv fn runner_has(values: [str], value: str) -> bool {

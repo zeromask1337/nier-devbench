@@ -1,0 +1,110 @@
+namespace devbench
+
+priv fn fixture_source(src: str) needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    fixture_checkout(src)?
+    let commands: Vec<Vec<str>> = [["init", "-q"], ["add", "."], ["-c", "user.name=DevBench", "-c", "user.email=test@example.invalid",
+                    "-c", "core.hooksPath=/dev/null", "commit", "-q", "--no-gpg-sign", "-m", "fixture"]]
+    for args in commands {
+        let cmd = std.sys.command("git")
+        cmd.args = args.clone()
+        cmd.cwd = src.clone()
+        let _ = checked_run(cmd)?
+    }
+}
+
+test "evidence binds the dirty source, checkout, exit, command, output and artifacts" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let src = "$root/nvr"
+        fixture_source(src)?
+        fixture_file("$src/dirty", "abc")?
+        let args: Vec<str> = ["test-nvr", "--src", src.clone()]
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        assert record.source.is_some()
+        let output = "test output"
+        record.output_sha256 = text_digest(output)
+        let failed = save_record(record, output, paths)?
+        assert (try verify_evidence(failed, "test-nvr", .Some(src.clone()), .None, paths)).is_err()
+        record_result(cmd, mut record, output)?
+        record_artifact(mut record, "$src/dirty")?
+        let id = save_record(record, output, paths)?
+        assert verify_evidence(id, "test-nvr", .Some(src.clone()), .None, paths)?.contains("dirty")
+        assert (try verify_evidence(id, "build-nvr", .None, .None, paths)).is_err()
+        assert (try verify_evidence(id, "test-nvr", .Some(root.clone()), .None, paths)).is_err()
+        assert (try verify_evidence(id, "test-nvr", .None, .Some("unrelated"), paths)).is_err()
+        assert (try verify_evidence("../invalid", "test-nvr", .None, .None, paths)).is_err()
+        fixture_file("$src/build.sh", "changed")?
+        assert (try verify_evidence(id, "test-nvr", .Some(src.clone()), .None, paths)).is_err()
+        assert (try record_result(cmd, mut record, output)).is_err()
+        fixture_file("$src/dirty", "def")?
+        assert (try verify_evidence(id, "test-nvr", .None, .None, paths)).is_err()
+        fixture_file("$src/dirty", "abc")?
+        fixture_file("$root/state/evidence/$id.out", "other")?
+        assert (try load_record(id, "test-nvr", paths)).is_err()
+        fixture_file("$root/state/evidence/$id.out", output)?
+        fixture_file("$root/state/evidence/$id.json", "{}")?
+        assert (try load_record(id, "test-nvr", paths)).is_err()
+    }
+}
+
+test "only verified stages can enter sessions and benchmark evidence chains" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let src = "$root/nvr"
+        fixture_source(src)?
+        let stage = "$root/state/builds/demo"
+        fixture_file("$stage/run.sh", "data")?
+        let abba: Vec<str> = ["abba", "--a", "stock", "--b", "demo", "--locations", "all"]
+        let bench = parse_command(abba)?
+        assert (try begin_record(bench, abba, paths)).is_err()
+        let args: Vec<str> = ["build-nvr", "--src", src.clone(), "--name", "demo"]
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        record_result(cmd, mut record, stage)?
+        record.output_sha256 = text_digest(stage)
+        let id = save_record(record, stage, paths)?
+        assert resolve_build("demo", paths)? == .Some(stage.clone())
+        assert resolve_build(stage, paths)? == .Some(stage.clone())
+        assert (try verify_evidence(id, "build-nvr", .Some(src.clone()), .Some("wrong"), paths)).is_err()
+        assert verify_evidence(id, "build-nvr", .Some(src.clone()), .Some("demo"), paths)?.contains("demo")
+        let run = begin_record(bench, abba, paths)?
+        let report = "$root/summary.json"
+        fixture_file(report, "{}")?
+        record_result(bench, mut run, report)?
+        run.output_sha256 = text_digest(report)
+        let run_id = save_record(run, report, paths)?
+        assert verify_evidence(run_id, "abba", .Some(src.clone()), .Some("demo"), paths)?.contains(id)
+        fixture_file("$stage/run.sh", "edit")?
+        assert (try resolve_build("demo", paths)).is_err()
+        assert (try verify_evidence(run_id, "abba", .None, .None, paths)).is_err()
+        fixture_file("$stage/run.sh", "data")?
+        fixture_file("$root/state/evidence/builds/demo", run_id)?
+        assert (try resolve_build("demo", paths)).is_err()
+    }
+}
+
+test "source fingerprints use the isolated copy exclusions" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let src = "$root/nvr"
+        fixture_checkout(src)?
+        fixture_file("$src/results/report.txt", "skip")?
+        fixture_file("$src/bridge/bin/demo.dll", "skip")?
+        fixture_file("$src/extra untracked", "a")?
+        copy_tree(src, "$root/copy", true)?
+        assert tree_digest(src, true)? == tree_digest("$root/copy", true)?
+        fixture_file("$src/extra untracked", "b")?
+        assert tree_digest(src, true)? != tree_digest("$root/copy", true)?
+        host_symlink("$src/run.sh", "$src/redirection")?
+        assert (try tree_digest(src, true)).is_err()
+    }
+}

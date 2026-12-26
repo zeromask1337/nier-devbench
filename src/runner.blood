@@ -248,15 +248,11 @@ pub fn save_session(session: SessionInfo, paths: RunnerPaths) needs { std.sys.Fs
     std.sys.Fs.write_atomic("$dir/active.json", std.json.encode_pretty(session)) catch { e => fail io_to_dev(e) }
 }
 
-pub fn resolve_build(build: str, paths: RunnerPaths) -> Option<str> needs { HostBridge } fails { DevError } {
+pub fn resolve_build(build: str, paths: RunnerPaths) -> Option<str> needs { std.sys.Fs, HostBridge } fails { DevError } {
     if build == "stock" { return .None }
     if build == "live-v31" { return .Some(paths.live.clone()) }
-    let path = expand_home(build)
-    if !std.path.is_abs(path) { path = "${paths.state_root}/builds/$path" }
-    if !safe_absolute(path)? || host_stat(path)?.is_dir == 0 || host_stat("$path/run.sh")?.is_file == 0 {
-        fail value_err("Invalid staged NVR build $build")
-    }
-    .Some(move path)
+    let stage = stage_record(build, paths)?
+    .Some("${paths.state_root}/builds/${stage.name}")
 }
 
 pub fn clean_env(env: Map<str, str>) -> Map<str, str> {
@@ -1119,6 +1115,13 @@ priv fn prepare_work(session: SessionInfo, source: Option<str>, options: Map<str
     if source is .Some(src) {
         let nvr_dir = "${paths.state_root}/sessions/${session.id}/nvr"
         copy_runtime(src, nvr_dir, .None, .None, paths.live)?
+        if src != paths.live {
+            let stage = stage_record(session.build, paths)?
+            let record = load_record(stage.evidence, "build-nvr", paths)?
+            if tree_digest(nvr_dir, false)? != record.stage_sha256 {
+                fail runtime_err("Staged renderer changed during session preparation")
+            }
+        }
         if fsr_needs_menu(options) {
             if options.get_view("NIER_FSR") is .Some(mode) {
                 std.sys.write_text("$nvr_dir/fsr-mode.txt", mode.to_owned()) catch { e => fail io_to_dev(e) }

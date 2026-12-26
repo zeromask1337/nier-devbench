@@ -5,9 +5,11 @@ test "cli parses commands and rejects invalid options" {
         "session start --build stock --vvl --capture --profile", "session stop", "session status",
         "camera motion run_forward --seconds 12", "camera lock", "camera get", "camera unlock", "state",
         "sweep --build live-v31 --locations all --motion still,orbit360 --seconds 10",
-        "abba --a stock --b live-v31 --locations all --pairs 2", "discover --locations all",
-        "vvl --locations desert_center", "build-nvr --dxvk", "test-nvr --src .",
+        "abba --a stock --b live-v31 --locations all --pairs 2", "discover --src . --locations all",
+        "vvl --locations desert_center", "build-nvr --src . --dxvk", "test-nvr --src . --gpu --dxvk", "verify ID --command test-nvr --src .",
         "report runs", "diff a.png b.png --out output",
+        "analyze paired --src . data --before 0 --after 4 --start 0 --stop 4",
+        "analyze verify-results --src . --partial grid", "analyze windows --src . data",
     ] {
         let _ = parse_command(line.split(" "))?
     }
@@ -19,7 +21,8 @@ test "cli parses commands and rejects invalid options" {
     let .Camera(.Set { lock: enabled, .. }) = parse_command("camera set --eye 1,2,3 --target 3,2,1".split(" "))?
         else { fail value_err("Expected camera set") }
     assert enabled
-    for line in ["sweep --build stock --locations all --motion unknown", "camera motion unknown",
+    for line in ["build-nvr", "test-nvr", "discover --locations all", "verify ID",
+                 "sweep --build stock --locations all --motion unknown", "camera motion unknown",
                  "sweep --locations all", "warp city --pos 1,2", "camera motion still --duration 0",
                  "abba --a stock --b live-v31 --locations all --pairs 0", "analyze discover --src .",
                  "analyze discover --src . --prof-dir . city=a", "analyze discover --src . missing",
@@ -67,7 +70,7 @@ test "cli top level and nested help" {
         assert code == 0 && message.contains("devbench")
         if line.starts_with("-") {
             for name in ["warp", "state", "camera", "session", "sweep", "abba", "discover", "vvl", "build-nvr",
-                         "test-nvr", "compare", "report", "diff", "analyze"] { assert message.contains(name) }
+                         "test-nvr", "compare", "report", "diff", "analyze", "verify"] { assert message.contains(name) }
         }
     }
 }
@@ -323,5 +326,32 @@ test "cli capture publishes a lossless 1440p PNG and removes PPM and marker" {
         let frame = visual_load(path)?
         assert frame.w == 2560 && frame.h == 1440
         assert std.bytes.load_u32_le(frame.pixels, 0) == 0xff2a2a2a
+    }
+}
+
+test "historical analysis uses the selected checkout and preserves input datasets" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let src = "$root/nvr"
+        let trial = "$root/one trial"
+        let printer = "import sys\nprint('|'.join(sys.argv[1:]))\n"
+        fixture_file("$src/tools/paired.py", printer)?
+        fixture_file("$src/tools/verify_results.py", printer)?
+        for name in ["frames.csv.gz", "targets.csv", "windows.csv", "nvml.csv"] {
+            fixture_file("$trial/$name", "input")?
+        }
+        let output = analyze_saved(.Paired { src: src.clone(), directory: trial.clone(),
+            before: .Some("A"), after: .Some("B"), start: .Some(1), stop: .Some(3) })?
+        assert output.trim() == "$trial|--paired|A|B|--start=1|--stop=3"
+        assert (try analyze_saved(.Paired { src: src.clone(), directory: trial.clone(),
+            before: .Some("A"), after: .None, start: .None, stop: .None })).is_err()
+        let grid = analyze_saved(.VerifyResults { src: src.clone(), directory: trial.clone(), partial: true })?
+        assert grid.trim() == "--root|$trial|--partial"
+        let simulate = "import sys, pathlib\np=pathlib.Path(sys.argv[1])\nassert (p/'nvml.csv').read_text()=='input'\n(p/'nvml.csv').write_text('new')\nprint('ok')\n"
+        fixture_file("$src/tools/analyze.py", simulate)?
+        assert analyze_saved(.Windows { src: src.clone(), directory: trial.clone() }, "$root/state")?.trim() == "ok"
+        assert std.sys.Fs.read_text("$trial/nvml.csv")? == "input"
     }
 }

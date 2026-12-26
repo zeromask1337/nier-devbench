@@ -45,6 +45,26 @@ priv enum SessionAction { Start, Stop, Status }
 
 @derive(cli.Command)
 priv enum AnalysisCommand {
+    /// Check saved observer windows and optionally resample A/B pairs
+    Paired {
+        src: str
+        @cli.Command(positional: true) directory: str
+        before: Option<str>
+        after: Option<str>
+        start: Option<u64>
+        stop: Option<u64>
+    }
+    /// Validate the renderer release grid and its existing summary table
+    VerifyResults {
+        src: str
+        @cli.Command(positional: true) directory: str
+        partial: bool
+    }
+    /// Summarize a saved gate and courtyard dataset in a private copy
+    Windows {
+        src: str
+        @cli.Command(positional: true) directory: str
+    }
     /// Analyze a saved profiler burst
     Profile { @cli.Command(positional: true) path: str, tag: Option<str> }
     /// Rank uncovered shaders in saved bursts
@@ -131,13 +151,24 @@ priv enum DevCommand {
         json: bool
     }
     /// Rank shaders missing NVR coverage
-    Discover { @cli.Command(default: "stock") build: str, run: BenchmarkArgs }
+    Discover { @cli.Command(default: "stock") build: str, src: str, run: BenchmarkArgs }
     /// Run with Vulkan validation enabled
     Vvl { @cli.Command(default: "live-v31") build: str, run: BenchmarkArgs }
     /// Build and stage a renderer
-    BuildNvr { src: Option<str>, name: Option<str>, dxvk: bool }
+    BuildNvr { src: str, name: Option<str>, dxvk: bool }
     /// Run the renderer test suite
-    TestNvr { src: Option<str> }
+    TestNvr {
+        src: str
+        @cli.Command(help: "Also run synthetic Vulkan GPU tests") gpu: bool
+        @cli.Command(help: "Rebuild DXVK and test its patched sources") dxvk: bool
+    }
+    /// Verify a recorded command, its artifacts and an optional current checkout
+    Verify {
+        @cli.Command(positional: true) id: str
+        command: str
+        src: Option<str>
+        build: Option<str>
+    }
     /// Generate an offline HTML report
     Report { @cli.Command(positional: true) run_dir: str, out: Option<str> }
     /// Compare screenshots and render 2× crops
@@ -221,8 +252,47 @@ priv fn add_burst(mut profiles: Map<str, Vec<CoverageProfile>>, location: str, m
     }
 }
 
-priv fn analyze_saved(cmd: AnalysisCommand) -> str needs { std.sys.Fs } fails { DevError } {
+// These legacy formats belong to the selected renderer revision. Keep their
+// readers behind typed commands and never hand a caller's shell text to a runner.
+priv fn legacy_reader(src: str, tool: str, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, HostBridge } fails { DevError } {
+    let root = host_realpath(expand_home(src))?
+    let path = "$root/tools/$tool.py"
+    if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Missing renderer tool $path") }
+    let argv: Vec<str> = ["python3", "-B", path]
+    for arg in args { argv.push(arg.clone()) }
+    checked_run(runner_command(argv, root, tool_env()))?
+}
+
+priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
     match cmd {
+        .Paired { src, directory, before, after, start, stop } => {
+            let args: Vec<str> = [host_realpath(directory)?]
+            if before.is_some() != after.is_some() { fail value_err("Supply both --before and --after") }
+            if before is .Some(a) && after is .Some(b) {
+                args.push("--paired")
+                args.push(a.clone())
+                args.push(b.clone())
+            }
+            if start is .Some(i) { args.push("--start=$i") }
+            if stop is .Some(i) { args.push("--stop=$i") }
+            legacy_reader(src, "paired", args)?
+        },
+        .VerifyResults { src, directory, partial } => {
+            let args: Vec<str> = ["--root", host_realpath(directory)?]
+            if partial { args.push("--partial") }
+            legacy_reader(src, "verify_results", args)?
+        },
+        .Windows { src, directory } => {
+            let dir = state_dir(state_root, ["cache", "windows-${uuid_hex()?}"])?
+            defer remove_runner_tree(dir)?
+            let root = host_realpath(directory)?
+            for name in ["frames.csv.gz", "targets.csv", "windows.csv", "nvml.csv"] {
+                copy_regular("$root/$name", "$dir/$name")?
+            }
+            legacy_reader(src, "analyze", [dir.clone()])?
+        },
         .Profile { path, tag } => analyze_profile_json(load_profile(path, tag)?)?,
         .Counters { dxvk, stderr } => collect_counters_json(dxvk, stderr, Map.new())?,
         .Tail { prof_dir, start_mono_ns, end_mono_ns } => {
@@ -424,6 +494,7 @@ priv fn parse_opt_map(base: Vec<str>, extra: Vec<str> = []) -> Map<str, str> fai
 }
 
 priv struct BenchmarkPlan {
+    discover_src: str = ""
     command: str
     builds: Vec<str>
     arm_options: Vec<Map<str, str>> = []
@@ -706,7 +777,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 add_burst(mut profiles, row.location, .Shaders { rows: profile.shaders.clone() })
             }
         }
-        summary.discover = .Some(analyze_coverage(profiles, NvrCoverageCatalog.scan(DEFAULT_SOURCE)?)?)
+        summary.discover = .Some(analyze_coverage(profiles, NvrCoverageCatalog.scan(plan.discover_src)?)?)
     }
     if plan.command == "abba" && !summary.results.is_empty() {
         let doc = std.json.Value.parse(std.json.encode(summary)) catch { e => fail json_to_dev(e) }
@@ -731,7 +802,7 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             let ob = parse_opt_map(run.opt, opt_b)?
             ("abba", run.clone(), [a.clone(), b.clone(), b.clone(), a.clone()], [oa.clone(), ob.clone(), ob, oa])
         },
-        .Discover { run, build } => ("discover", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
+        .Discover { run, build, .. } => ("discover", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
         .Vvl { run, build } => ("vvl", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
         _ => fail value_err("Expected a benchmark command"),
     }
@@ -741,6 +812,7 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         out: args.out ?? "${paths.state_root}/runs/$name-${std.time.wall_ns()}",
         profile: name == "discover", keep_steam: args.keep_steam, stabilize: args.stabilize,
     }
+    if cmd is .Discover { src, .. } { plan.discover_src = src.clone() }
     if cmd is .Abba { pairs, a, b, opt_a, opt_b, .. } {
         plan.repeats = pairs
         plan.arm_tags = ["a", "b", "b", "a"]
@@ -774,7 +846,7 @@ priv fn cli_paths() -> RunnerPaths needs { std.sys.Fs } {
     paths
 }
 
-priv fn dispatch(cmd: DevCommand) -> str
+priv fn dispatch(cmd: DevCommand, expected_source: str = "") -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     match cmd {
@@ -809,9 +881,16 @@ priv fn dispatch(cmd: DevCommand) -> str
                 let now = std.time.local(std.sys.Clock.wall()) catch { e => fail io_to_dev(e) }
                 tag = std.time.format_civil(now, "nvr-%Y%m%d-%H%M%S")
             }
-            build_nvr(src.clone() ?? DEFAULT_SOURCE, tag, dxvk, cli_paths())?
+            let paths = cli_paths()
+            paths.expected_source = expected_source.clone()
+            build_nvr(src, tag, dxvk, paths)?
         },
-        .TestNvr { src } => test_nvr(src.clone() ?? DEFAULT_SOURCE, cli_paths())?,
+        .TestNvr { src, gpu, dxvk } => {
+            let paths = cli_paths()
+            paths.expected_source = expected_source.clone()
+            test_nvr(src, paths, TestOptions { gpu, dxvk })?
+        },
+        .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths())?,
         .Report { run_dir, out } => generate_html_report(run_dir, out)?,
         .Diff { png_a, png_b, out, label_a, label_b, crop_size, num_crops } =>
             comparison_to_json(compare_images(png_a, png_b, out, ComparisonOptions {

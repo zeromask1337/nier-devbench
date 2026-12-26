@@ -287,8 +287,8 @@ test "runner scope and build path injection" {
         host_symlink("$root/live", "$root/builds/redirect")?
         assert (try resolve_build("../live", paths)).is_err()
         assert (try resolve_build("redirect", paths)).is_err()
-        assert resolve_build("demo", paths)? == Option.Some("$root/builds/demo")
-        assert resolve_build("$root/live", paths)? == Option.Some("$root/live")
+        assert (try resolve_build("demo", paths)).is_err()
+        assert (try resolve_build("$root/live", paths)).is_err()
         assert !is_pid_owned(0, "fake")
         assert scope_members(scope_name(TEST_SID, "gs")?)?.is_empty()
     }
