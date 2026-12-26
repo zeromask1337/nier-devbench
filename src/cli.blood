@@ -101,7 +101,7 @@ priv struct TimingArgs {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "devbench", version: "0.2.0", about: "NieR DevBench · renderer benchmark tools")
+@cli.Command(name: "devbench", version: "0.3.0", about: "NieR DevBench · renderer benchmark tools")
 priv enum DevCommand {
     /// Jump to a catalog location and wait for gameplay
     Warp {
