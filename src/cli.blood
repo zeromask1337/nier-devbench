@@ -159,6 +159,7 @@ priv enum DevCommand {
         src: str
         name: Option<str>
         dxvk: bool
+        @cli.Command(help: "Reuse a named development Ninja tree with --dxvk") dxvk_cache: Option<str>
         @cli.Command(help: "Disable native and DXVK compiler caching for this run") no_ccache: bool
     }
     /// Run the renderer test suite
@@ -166,6 +167,7 @@ priv enum DevCommand {
         src: str
         @cli.Command(help: "Also run synthetic Vulkan GPU tests") gpu: bool
         @cli.Command(help: "Rebuild DXVK and test its patched sources") dxvk: bool
+        @cli.Command(help: "Reuse a named development Ninja tree with --dxvk") dxvk_cache: Option<str>
         @cli.Command(help: "Disable native and DXVK compiler caching for this run") no_ccache: bool
     }
     /// Verify a recorded command, its artifacts and an optional current checkout
@@ -229,6 +231,8 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
         },
         .Camera(.Set { fov: .Some(fov), .. }) if !is_finite_f64(fov) => fail value_err("Expected a finite FOV"),
         .Abba { pairs: 0, .. } => fail value_err("Expected at least one pair"),
+        .BuildNvr { dxvk, dxvk_cache, .. } | .TestNvr { dxvk, dxvk_cache, .. } =>
+            validate_dxvk_cache(dxvk, dxvk_cache)?,
         .Sweep { timing, warmup, .. } | .Abba { timing, warmup, .. } => {
             check_duration(timing.seconds)?
             if !is_finite_f64(warmup) || warmup < 0.0 || warmup * 1.0e9 >= std.i64.MAX.to_f64() {
@@ -889,7 +893,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             path
         },
         .Compare { run_a, run_b, json } => compare_runs(run_a, run_b, json)?,
-        .BuildNvr { src, name, dxvk, no_ccache } => {
+        .BuildNvr { src, name, dxvk, dxvk_cache, no_ccache } => {
             let tag = name.clone() ?? ""
             if tag.is_empty() {
                 let now = std.time.local(std.sys.Clock.wall()) catch { e => fail io_to_dev(e) }
@@ -897,13 +901,13 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             }
             let paths = cli_paths()
             paths.expected_source = expected_source.clone()
-            build_nvr_cached(src, tag, dxvk, paths, NvrCacheOptions { no_ccache }, mut cache)?
+            build_nvr_cached(src, tag, dxvk, paths, NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
-        .TestNvr { src, gpu, dxvk, no_ccache } => {
+        .TestNvr { src, gpu, dxvk, dxvk_cache, no_ccache } => {
             let paths = cli_paths()
             paths.expected_source = expected_source.clone()
             test_nvr_cached(src, paths, TestOptions { gpu, dxvk },
-                NvrCacheOptions { no_ccache }, mut cache)?
+                NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
         .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths())?,
         .Report { run_dir, out } => generate_html_report(run_dir, out)?,

@@ -179,6 +179,106 @@ test "nvr isolated build stages a whitelist and suite requires both shader targe
     }
 }
 
+test "nvr DXVK cache is opt-in, private and shared only by matching builds" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let src = "$root/checkout"
+        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/lab", archive: "$root/archive" }
+        fixture_runtime(src, paths)?
+        let report = NvrCacheReport {}
+        let dev = NvrCacheOptions { dxvk_cache: .Some("dev") }
+        fixture_routes(paths.archive)?
+        fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
+        fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
+        fixture_file("$src/.gitignore", "bridge/bin/\n")?
+        let _ = checked_run(runner_command(["git", "init", "-q"], src, Map.new()))?
+        fixture_file("$src/build.sh", r#"#!/bin/sh
+set -eu
+[ -z "${BUILD_DIR:-}" ]
+mkdir build
+touch build/nvr.so build/nvr.json
+"#)?
+        fixture_file("$src/bridge/build-layer.sh", r#"#!/bin/sh
+set -eu
+[ -z "${BUILD_DIR:-}" ]
+mkdir -p bridge/shading/build
+touch bridge/shading/build/nier.so bridge/shading/build/nier.json
+"#)?
+        fixture_file("$src/bridge/build.sh", r#"#!/bin/sh
+set -eu
+[ "$SOURCE_DATE_EPOCH" = "${EXPECTED_EPOCH:-0}" ]
+mkdir -p "$1"
+cat bridge/input > "$1/d3d11.dll"
+printf '%s' "${BUILD_DIR:-clean}" > "$1/dxgi.dll"
+touch "$1/screen.bin"
+if [ -n "${BUILD_DIR:-}" ]; then
+    [ ! -f "$BUILD_DIR/object" ] || echo hit > "$1/screen.bin"
+    mkdir -p "$BUILD_DIR/nvr-dxvk"
+    cp bridge/input "$BUILD_DIR/nvr-dxvk/current"
+    touch "$BUILD_DIR/object"
+fi
+"#)?
+        fixture_file("$src/bridge/input", "first")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+            std.sys.Env.Test.set("BUILD_DIR", "$root/untrusted")
+            let clean = build_nvr(src, "clean", true, paths)?
+            assert std.sys.Fs.read_text("$clean/bridge/bin/dxgi.dll")? == "clean"
+            assert !std.sys.Fs.exists("$root/state/cache/dxvk-objects")?
+            assert (try test_nvr_cached(src, paths, TestOptions {}, dev, mut report)).is_err()
+            assert (try build_nvr_cached(src, "missing", true, paths, dev, mut report)).is_err()
+            fixture_file("$src/bridge/sync-source.py", "v1")?
+            assert (try build_nvr_cached(src, "no-dxvk", false, paths, dev, mut report)).is_err()
+            assert (try build_nvr_cached(src, "escape", true, paths, NvrCacheOptions { dxvk_cache: .Some("../dev") }, mut report)).is_err()
+
+            let a = build_nvr_cached(src, "a", true, paths, dev, mut report)?
+            let dir = std.sys.Fs.read_text("$a/bridge/bin/dxgi.dll")?
+            assert report.dxvk_cache == dir && !report.native && !report.bridge
+            assert dir.starts_with("$root/state/cache/dxvk-objects/dev/")
+            assert (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o700
+            assert std.sys.Fs.read_text("$a/bridge/bin/screen.bin")?.is_empty()
+            fixture_file("$src/bridge/input", "second")?
+            let b = build_nvr_cached(src, "b", true, paths, dev, mut report)?
+            assert std.sys.Fs.read_text("$b/bridge/bin/dxgi.dll")? == dir
+            assert std.sys.Fs.read_text("$b/bridge/bin/screen.bin")?.trim() == "hit"
+            assert std.sys.Fs.read_text("$b/bridge/bin/d3d11.dll")? == "second"
+            assert std.sys.Fs.read_text("$a/bridge/bin/d3d11.dll")? == "first"
+            assert !std.sys.Fs.exists("$src/build")? && !std.sys.Fs.exists("$root/untrusted")?
+
+            fixture_file("$src/tests/run.sh", r#"#!/bin/sh
+set -eu
+[ "$(cat "$NVR_TEST_DXVK/current")" = second ]
+if flock -n "$NVR_TEST_DXVK/../.devbench-lock" true; then exit 1; fi
+echo "PASS authored shaders and available AO tap rewrites vulkan1.2"
+echo "PASS authored shaders and available AO tap rewrites vulkan1.3"
+"#)?
+            let result = test_nvr_cached(src, paths, TestOptions { dxvk: true }, dev, mut report)?
+            assert report.dxvk_cache == dir && result.contains("vulkan1.3")
+            std.sys.Env.Test.set("SOURCE_DATE_EPOCH", "1700000000")
+            std.sys.Env.Test.set("EXPECTED_EPOCH", "1700000000")
+            let _ = build_nvr_cached(src, "release-epoch", true, paths, dev, mut report)?
+            assert report.dxvk_cache != dir
+            std.sys.Env.Test.set("SOURCE_DATE_EPOCH", "")
+            std.sys.Env.Test.set("EXPECTED_EPOCH", "")
+            let fd = host_flock_open("$dir/.devbench-lock", false, true)?
+            let busy = try build_nvr_cached(src, "busy", true, paths, dev, mut report)
+            close_runner_fd(fd)
+            assert busy.is_err() && !std.sys.Fs.exists("$root/state/builds/busy")?
+            std.sys.Fs.remove_tree("$dir/nvr-dxvk")?
+            host_symlink(src, "$dir/nvr-dxvk")?
+            assert (try build_nvr_cached(src, "linked", true, paths, dev, mut report)).is_err()
+            let other = build_nvr_cached(src, "other", true, paths, NvrCacheOptions { dxvk_cache: .Some("alt") }, mut report)?
+            assert std.sys.Fs.read_text("$other/bridge/bin/screen.bin")?.is_empty()
+            fixture_file("$src/bridge/sync-source.py", "v2")?
+            let changed = build_nvr_cached(src, "changed", true, paths, dev, mut report)?
+            assert std.sys.Fs.read_text("$changed/bridge/bin/dxgi.dll")? != dir
+        }
+    }
+}
+
 test "nvr compiler cache detects renderer support, honors opt-outs and reports per-run outcomes" {
     provide { std.sys.Host, HostBridge } {
         let t = std.r#test.TempDir.new()?

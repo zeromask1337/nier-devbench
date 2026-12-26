@@ -137,6 +137,12 @@ pub fn validate_stage_name(name: str) -> str fails { DevError } {
     name.clone()
 }
 
+pub fn validate_dxvk_cache(rebuild: bool, cache: Option<str>) fails { DevError } {
+    if cache is .Some(name) {
+        if !rebuild { fail value_err("--dxvk-cache requires --dxvk") }
+        if !valid_build_name(name) { fail value_err("Expected a single, non-hidden DXVK cache name") }
+    }
+}
 
 priv fn expand_home(path: str) -> str {
     if path == "~" { return HOME }
@@ -326,6 +332,7 @@ priv fn nvr_suite(src: str, work: str, mut env: Map<str, str>, paths: RunnerPath
 }
 
 pub struct NvrCacheOptions {
+    pub dxvk_cache: Option<str> = .None
     pub no_ccache: bool = false
 }
 
@@ -341,6 +348,7 @@ pub struct NvrCacheReport {
     pub bridge_cc: str = ""
     pub hits: Option<u64> = .None
     pub misses: Option<u64> = .None
+    pub dxvk_cache: str = ""
     pub reason: str = ""
 }
 
@@ -441,6 +449,33 @@ priv fn collect_ccache_stats(temp: str, mut report: NvrCacheReport) needs { std.
     report.misses = .Some(misses)
 }
 
+// MinGW can timestamp the DLL export directory even when the final strip
+// step zeros the PE header timestamp. Use the same epoch for links and reuse.
+priv fn dxvk_epoch(env: Map<str, str>) -> str {
+    let epoch = env.get("SOURCE_DATE_EPOCH") ?? ""
+    if epoch.is_empty() { "0" } else { epoch }
+}
+
+// Always let the renderer verify and patch its upstream archives. Only the
+// synchronized source and Ninja work tree survive the disposable workspace.
+priv fn dxvk_object_dir(cache: str, name: str, env: Map<str, str>, src: str, work: str, report: NvrCacheReport) -> str
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let sync = "$work/bridge/sync-source.py"
+    if host_stat(sync)?.is_file == 0 { fail value_err("--dxvk-cache requires bridge/sync-source.py") }
+    let recipe = digest_file("$work/bridge/build.sh")?
+    let helper = digest_file(sync)?
+    let context = "$src\0$recipe\0$helper\0${report.bridge_compiler}\0${report.bridge_cc}"
+    context.push("\0SOURCE_DATE_EPOCH=${dxvk_epoch(env)}")
+    for key in ["PATH", "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"] {
+        context.push("\0${env.get(key) ?? ""}")
+    }
+    let id = std.enc.hex_32(std.crypto.sha256(context))
+    let dir = state_dir(cache, ["dxvk-objects", name.clone(), id])?
+    for entry in [".nvr-lock", ".devbench-lock", "nvr-dxvk", "nvr-dxvk/build"] {
+        if !safe_absolute("$dir/$entry")? { fail value_err("Redirected DXVK build path $dir/$entry") }
+    }
+    dir
+}
 
 // The shared lock covers the whole workspace lifetime, including publication.
 priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: RunnerPaths,
@@ -470,6 +505,14 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
         fail runtime_err("The isolated copy does not match the recorded renderer source")
     }
     configure_ccache(cache, temp, work, rebuild_dxvk, options.no_ccache, mut env, mut report)?
+    let guard = -1i32
+    if options.dxvk_cache is .Some(name) {
+        report.dxvk_cache = dxvk_object_dir(cache, name, env, src, work, report)?
+        // The bridge's .nvr-lock protects Ninja. Retain the outer lock until
+        // the suite has finished reading its synchronized source as well.
+        guard = host_flock_open("${report.dxvk_cache}/.devbench-lock", false, true)?
+    }
+    defer { if guard >= 0 { close_runner_fd(guard) } }
     defer collect_ccache_stats(temp, mut report)
     let include = "${paths.lab}/dev/usr/include"
     if host_stat("$include/vulkan")?.is_dir != 0 { env.insert("CPLUS_INCLUDE_PATH", include.clone()) }
@@ -481,9 +524,11 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
     if rebuild_dxvk {
         let dxvk_env = env.clone()
         let _ = dxvk_env.remove("CPLUS_INCLUDE_PATH")
-        if target.is_none() { dxvk_env.insert("BUILD_DIR", "$temp/dxvk") }
+        dxvk_env.insert("SOURCE_DATE_EPOCH", dxvk_epoch(env))
+        let objects = if report.dxvk_cache.is_empty() { "$temp/dxvk" } else { report.dxvk_cache.clone() }
+        if target.is_none() || !report.dxvk_cache.is_empty() { dxvk_env.insert("BUILD_DIR", objects.clone()) }
         let _ = checked_run(runner_command(["./bridge/build.sh", "$work/bridge/bin"], work, dxvk_env))?
-        if target.is_none() { env.insert("NVR_TEST_DXVK", "$temp/dxvk/nvr-dxvk") }
+        if target.is_none() { env.insert("NVR_TEST_DXVK", "$objects/nvr-dxvk") }
         bridge = work.clone()
     }
     let .Some(dest) = target else {
@@ -507,6 +552,7 @@ pub fn build_nvr_cached(src_dir: str, stage_name: str, rebuild_dxvk: bool, paths
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
     report = NvrCacheReport {}
     let _ = validate_stage_name(stage_name)?
+    validate_dxvk_cache(rebuild_dxvk, options.dxvk_cache)?
     let src = validate_source(src_dir, paths)?
     let builds = state_dir(paths.state_root, ["builds"])?
     let target = "$builds/$stage_name"
@@ -521,6 +567,7 @@ pub fn test_nvr_cached(src_dir: str, paths: RunnerPaths, options: TestOptions, c
                         mut report: NvrCacheReport) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
     report = NvrCacheReport {}
+    validate_dxvk_cache(options.dxvk, cache.dxvk_cache)?
     let src = validate_source(src_dir, paths)?
     scan_leaks(src)?
     defer scan_leaks(src)?

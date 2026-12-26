@@ -148,6 +148,29 @@ build and test evidence reports the selected modes, compiler identities,
 cache paths and per-command hits and misses when available. Missing counts
 mean no statistics log was produced. Older receipts remain verifiable.
 
+### Reuse a DXVK workspace
+
+With `--dxvk`, add `--dxvk-cache NAME` to keep a development Ninja tree.
+Use a stable cache name and a fresh candidate name. For example, after
+setting `SRC` to the intended checkout, run the following commands.
+
+```bash
+DB="$HOME/Projects/nier-devbench/bin/devbench"
+"$DB" test-nvr --src "$SRC" --dxvk --dxvk-cache iteration
+TAG="candidate-$(date -u +%Y%m%d-%H%M%S)"
+"$DB" build-nvr --src "$SRC" --name "$TAG" --dxvk --dxvk-cache iteration
+```
+
+DevBench separates trees by checkout, bridge recipe, cross compilers and
+build settings under `~/.local/state/nier-devbench/cache/dxvk-objects`.
+The DXVK link uses `SOURCE_DATE_EPOCH=0` by default for reproducible DLLs.
+An explicit epoch is honored and selects a separate tree.
+A lock protects each tree through source tests. The renderer rechecks
+archives, applies patches and synchronizes sources. Candidates still use
+separate stages. Named trees have no automatic size limit. Retire unused
+trees when idle. For a fresh bridge build, omit `--dxvk-cache` and add
+`--no-ccache`. Using both flags together permits Ninja to reuse existing objects.
+
 ### Verify an invocation
 
 DevBench prints an evidence ID on stderr and keeps normal stdout available for scripts.

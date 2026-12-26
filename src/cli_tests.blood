@@ -7,6 +7,7 @@ test "cli parses commands and rejects invalid options" {
         "sweep --build live-v31 --locations all --motion still,orbit360 --seconds 10",
         "abba --a stock --b live-v31 --locations all --pairs 2", "discover --src . --locations all",
         "vvl --locations desert_center", "build-nvr --src . --dxvk", "test-nvr --src . --gpu --dxvk", "verify ID --command test-nvr --src .",
+        "build-nvr --src . --dxvk --dxvk-cache v33", "test-nvr --src . --gpu --dxvk --dxvk-cache checks",
         "build-nvr --src . --no-ccache", "test-nvr --src . --no-ccache",
         "report runs", "diff a.png b.png --out output",
         "analyze paired --src . data --before 0 --after 4 --start 0 --stop 4",
@@ -23,6 +24,8 @@ test "cli parses commands and rejects invalid options" {
         else { fail value_err("Expected camera set") }
     assert enabled
     for line in ["build-nvr", "test-nvr", "discover --locations all", "verify ID",
+                 "build-nvr --src . --dxvk-cache dev", "test-nvr --src . --dxvk-cache dev",
+                 "build-nvr --src . --dxvk --dxvk-cache ../bad", "test-nvr --src . --dxvk --dxvk-cache /bad",
                  "sweep --build stock --locations all --motion unknown", "camera motion unknown",
                  "sweep --locations all", "warp city --pos 1,2", "camera motion still --duration 0",
                  "abba --a stock --b live-v31 --locations all --pairs 0", "analyze discover --src .",
