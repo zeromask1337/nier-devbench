@@ -5,6 +5,7 @@ namespace telemetry
 // the declared widths. The downstream table is private to each device.
 priv extern service VK {
     @c_symbol("db_registry") fn registry() -> std.ffi.CFn<fn()>
+    fn idle_target(cmd: u64, op: u32, group: u64) -> u64 = "db_idle_target"
     // Compiler atomics for zero-initialized memory shared with driver threads.
     fn key_load(addr: u64, order: i32) -> u64 = "__atomic_load_8"
     fn key_store(addr: u64, val: u64, order: i32) = "__atomic_store_8"

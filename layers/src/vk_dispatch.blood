@@ -25,28 +25,42 @@ priv fn forward_call(op: u32, fp: u64, a: [u64]) -> i32 needs { VK } {
     0
 }
 
-// The idle path runs only on a matching live device outside a burst.
-// Each worker generally records to a different command buffer. Spread
-// those counters over cache lines. Collisions remain correct atomically.
-// The leaf callbacks have fixed argument counts, no allocation and no
-// runtime state. Re-enter the regular guarded ABI for the recorder,
-// including any other device or a driver with no cached entry.
-@inline
-priv fn idle_target(op: u32, handle: u64) -> u64 needs { std.Unsafe, VK } {
-    let base = VK.registry().raw()
-    let key = rd64(handle)
-    if key == 0 || VK.key_load(base + FAST_KEY, ACQUIRE) != key { return 0 }
-    let node = rd64(base, FAST_NODE)
-    let fp = rd64(node, driver_offset(op))
-    if fp != 0 && op <= OP_CmdDispatchIndirect {
-        let group = if op == OP_CmdDraw || op == OP_CmdDrawIndirect ||
-            op == OP_CmdDrawIndirectCount || op == OP_CmdDrawIndirectCountKHR { IDLE_DRAWS }
-            else if op <= OP_CmdDrawIndexedIndirectCountKHR { IDLE_INDEXED }
-            else { IDLE_DISPATCHES }
-        let shard = ((handle >> 6) ^ (handle >> 12)) & (SHARDS - 1)
-        let _ = VK.add(node + COUNTERS + 64 * shard + group, 1, RELAXED)
-    }
-    fp
+// Root just the idle lookup for the separate LLVM pass in build.sh.
+// The shared library never enters main. Its callbacks call VK.idle_target.
+pub fn main() {
+    let _ = idle_entry(0, 0, 0)
+}
+
+@c_fn("db_idle_ir", signal_safe: true)
+priv fn idle_entry(cmd: u64, op: u32, group: u64) -> u64 {
+    idle_lookup(cmd, op, group)
+}
+
+// A matching live device pins the node and its immutable driver table.
+// Use byte offsets into these fixed allocations. A miss goes through the
+// regular guarded ABI before touching the recorder or another device.
+@c_fn("db_idle_lookup")
+priv fn idle_lookup(handle: u64, op: u32, group: u64) -> u64 {
+    provide { std.Unsafe } { provide { VK } {
+        if handle == 0 { return 0 }
+        let base = VK.registry().raw()
+        let key = rd64(handle)
+        if key == 0 || VK.key_load(base.wrapping_add(FAST_KEY), ACQUIRE) != key { return 0 }
+        let slot = base.wrapping_add(FAST_NODE)
+        if slot == 0 { return 0 }
+        let node = rd64(slot)
+        let entry = node.wrapping_add(driver_offset(op))
+        if entry == 0 { return 0 }
+        let fp = rd64(entry)
+        if fp != 0 && op <= OP_CmdDispatchIndirect {
+            // Different command buffers usually land on separate cache
+            // lines. The atomic increment keeps collisions exact.
+            let shard = ((handle >> 6) ^ (handle >> 12)) & (SHARDS - 1)
+            let line = node.wrapping_add(COUNTERS + 64 * shard)
+            let _ = VK.add(line.wrapping_add(group), 1, RELAXED)
+        }
+        fp
+    } }
 }
 
 // A pass-level profile needs totals, while a detailed profile requires
@@ -102,7 +116,7 @@ priv fn profile_draw(op: u32, cmd: u64, n: u32, instances: u32, first: u32, offs
 priv fn idle_draw(cmd: u64, n: u32, count: u32, first: u32, instance: u32) {
     provide { std.Unsafe } { provide { VK } {
         if cmd == 0 { return }
-        let fp = idle_target(OP_CmdDraw, cmd)
+        let fp = VK.idle_target(cmd, OP_CmdDraw, IDLE_DRAWS)
         if fp == 0 && profile_draw(OP_CmdDraw, cmd, n, count, first, 0, instance) { return }
         if fp != 0 { VK.v5(fp, cmd, n.to_u64(), count.to_u64(), first.to_u64(), instance.to_u64()) }
         else {
@@ -116,7 +130,7 @@ priv fn idle_draw(cmd: u64, n: u32, count: u32, first: u32, instance: u32) {
 priv fn idle_indexed(cmd: u64, n: u32, count: u32, first: u32, offset: i32, instance: u32) {
     provide { std.Unsafe } { provide { VK } {
         if cmd == 0 { return }
-        let fp = idle_target(OP_CmdDrawIndexed, cmd)
+        let fp = VK.idle_target(cmd, OP_CmdDrawIndexed, IDLE_INDEXED)
         if fp == 0 && profile_draw(OP_CmdDrawIndexed, cmd, n, count, first, offset, instance) { return }
         if fp != 0 {
             VK.v6(fp, cmd, n.to_u64(), count.to_u64(), first.to_u64(), offset.to_u32().to_u64(), instance.to_u64())
@@ -131,7 +145,11 @@ priv fn idle_indexed(cmd: u64, n: u32, count: u32, first: u32, offset: i32, inst
 priv fn idle_command(op: u32, args: [u64]) {
     provide { std.Unsafe } { provide { VK } {
         if args[0] == 0 { return }
-        let fp = idle_target(op, args[0])
+        let group = if op == OP_CmdDrawIndirect || op == OP_CmdDrawIndirectCount ||
+            op == OP_CmdDrawIndirectCountKHR { IDLE_DRAWS }
+            else if op <= OP_CmdDrawIndexedIndirectCountKHR { IDLE_INDEXED }
+            else { IDLE_DISPATCHES }
+        let fp = VK.idle_target(args[0], op, group)
         if fp == 0 { VK.instrument(VK.command_entry().raw(), op, args) }
         else { let _ = forward_call(op, fp, args) }
     } }

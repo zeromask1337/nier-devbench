@@ -25,7 +25,8 @@ The original runner was verified in all 10 zones on real hardware (GTX 980 Ti, 2
 ## Quick Start
 
 All three production components use Blood 0.0.23. On Linux x86-64 the profiler
-links with the system C driver, GNU ld and the GCC atomic support archive.
+uses LLVM and Clang for the idle lookup, then links with the system C driver,
+GNU ld and the GCC atomic support archive. The tested LLVM version is 23.1.5.
 The [Windows cross-build](companion/README.md) uses LLVM, Clang and MinGW-w64.
 Builds use `flock`. Independent ABI tests use C++ clients. See the
 [port and measurements](docs/blood-native.md) for the scope of the rewrite,
@@ -46,6 +47,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --release
 (cd companion/core && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --release)
 ./tests/build.sh
 ./tests/windows-build.sh
+./tests/idle.sh  # C++20 client, concurrent counters and layer build checks
 
 # Opt-in hardware Vulkan + Khronos Validation / SyncVal 21-burst stress test
 # Requires Vulkan and X11 development headers, G++, glslangValidator,

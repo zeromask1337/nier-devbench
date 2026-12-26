@@ -29,8 +29,11 @@ TypeScript. Those files remain outside the three applications.
    with import checks and the MinGW link retained on every build.
 4. The integration branch `compute-wins/blood-native` adds these results and
    updates the build instructions. See the [quick start](../README.md#quick-start).
+5. **Idle draw fix** on `compute-wins/blood-idle-draw`. Medium overall
+   compute impact and medium risk. The [follow-up](#idle-draw-fix) removes
+   the one-worker regression and adds a checked LLVM step to the layer build.
 
-## Measurements against the previous Blood and C++ build
+## Original port measurements against the previous Blood and C++ build
 
 The fixtures ran on Linux x86-64 with an i5-11400F and Blood 0.0.23. The
 reported CPU and memory figures are medians after one warm-up pair and five
@@ -56,8 +59,9 @@ were present. This test bypasses the Vulkan loader.
 The separate driver fixture called the real shared library through Vulkan
 layer negotiation. Timing sums worker CPU time and divides by total draws.
 With logging armed between bursts, counters are split over cache lines by
-command buffer. This helped concurrent workers and added **3.75 ns per
-draw with one worker**. When disabled, the layer returns the next driver's
+command buffer. The original port helped concurrent workers and added
+3.75 ns per draw with one worker. The [idle draw fix](#idle-draw-fix)
+addresses that regression. When disabled, the layer returns the next driver's
 entry point directly. The active tests repeat one drawing command in a
 single pass for 100,000 ordinary or 16,000 detailed draws. They exclude pass
 end and file publication. This favors batching. Pipeline changes, competing
@@ -91,6 +95,48 @@ The final build used 33.9% less CPU than the mixed baseline. The LLVM
 cache saved 54.8% compared with the same port rebuilding that object on
 every invocation. These figures apply to unchanged inputs. A change to
 Windows IR still requires compilation.
+
+## Idle draw fix
+
+The original Blood build called several helpers and the compiler atomic
+library on each draw between profiling bursts. The fix compiles the lookup
+as one small function. Direct draws supply their counter offset up front.
+The loader still checks the device key with acquire ordering. Every counted
+call still performs a relaxed atomic increment, even when command buffers
+share a cache line. Frame collection and active recording are unchanged.
+
+The same mock driver and original library binaries ran alongside the fix.
+All six run orders rotated twice per block, with three blocks and one
+warm-up round per block. Each cell is the median of 36 measurements, in
+worker CPU nanoseconds per call. Workers were pinned to logical CPUs 2–5.
+One worker made a million calls. Four workers made 500,000 calls each.
+
+| Idle operation | Mixed `a3263e3` | Blood `32c60db` | Fixed | CPU saved vs. Blood |
+| --- | ---: | ---: | ---: | ---: |
+| Draw, one worker | 8.22 | 11.60 | 7.33 | 36.8% |
+| Draw, four workers | 102.62 | 12.75 | 7.59 | 40.4% |
+| Indexed draw, one worker | 8.53 | 12.34 | 7.81 | 36.7% |
+| Indexed draw, four workers | 88.84 | 13.11 | 8.04 | 38.7% |
+
+The fixed one-worker draw beat the mixed build in 33 of 36 rounds and
+the initial Blood build in 35. Timing varies with clocks and system load.
+The disabled control still returned the downstream driver pointer directly.
+Pass-level and detailed burst outputs matched after validating and removing
+process IDs, with 8 and 32,008 timestamps respectively. These fixtures
+measure profiler overhead. No live game frame rate was measured.
+
+The [layer build](../layers/build.sh) uses LLVM to inline the two compiler
+atomics in the lookup. It checks the signature, operation widths, ordering
+and dependencies before linking. Blood 0.0.23 and LLVM 23.1.5 were tested.
+An incompatible compiler can stop the build. Run [the idle regression
+test](../tests/idle.sh) after compiler updates. It checks missed lookups,
+four simultaneous writers on one counter line, concurrent frame drains,
+cache reuse, corrupted objects and rejection of changed memory ordering.
+
+The extra object is cached under `layers/build`. With warm compiler caches,
+five rotating trials measured median CPU costs of 0.400 s for the previous
+layer build, 0.462 s for the fixed build with reuse and 1.314 s when forcing
+the lookup to recompile. Both fixed paths produced identical shared libraries.
 
 ## What to check when changing the native interfaces
 
