@@ -32,6 +32,9 @@ TypeScript. Those files remain outside the three applications.
 5. **Idle draw fix** on `compute-wins/blood-idle-draw`. Medium overall
    compute impact and medium risk. The [follow-up](#idle-draw-fix) removes
    the one-worker regression and adds a checked LLVM step to the layer build.
+6. **Layer archive reuse** on `compute-wins/blood-layer-reuse`. High impact
+   for [unchanged layer builds](#layer-archive-reuse) and low risk. It
+   preserves the optimized library and removes the repeat-build overhead.
 
 ## Original port measurements against the previous Blood and C++ build
 
@@ -137,6 +140,37 @@ The extra object is cached under `layers/build`. With warm compiler caches,
 five rotating trials measured median CPU costs of 0.400 s for the previous
 layer build, 0.462 s for the fixed build with reuse and 1.314 s when forcing
 the lookup to recompile. Both fixed paths produced identical shared libraries.
+The next change addresses the 62 ms difference in that run.
+
+## Layer archive reuse
+
+Blood still prelinked and archived the Vulkan layer when all 53 compilation
+units were cached. [The build script](../layers/build.sh) now reuses the
+2.26 MiB static archive and the idle lookup object independently. It checks
+the package sources, build script, compiler settings, CPU features, toolchain
+and cached file digests. The symbol check and final link run on every build.
+Source changes invalidate the cache. A damaged artifact is rebuilt separately.
+Unrecognized tool dependencies and custom compiler or standard library
+paths can disable reuse. To force both steps, remove
+`layers/build/{profiler,idle}.key` before rebuilding.
+
+The same three builds ran in all six orders twice on this host with two
+Blood jobs and warm compiler caches. These are medians of 12 unchanged
+standalone layer builds per revision after warm-up. CPU includes child
+processes. Compare revisions within this run because host conditions varied
+between runs.
+
+| Layer build | CPU | Elapsed |
+| --- | ---: | ---: |
+| Before the idle fix, `32c60db` | 274.7 ms | 225.1 ms |
+| Idle fix, `4f0e93b` | 317.8 ms | 256.4 ms |
+| Idle fix with archive reuse | 75.1 ms | 68.0 ms |
+
+Archive reuse saved 76.4% of CPU time versus the idle fix alone. Four
+alternating trials with the layer cache keys removed measured about 968 ms
+of CPU time for both versions. All libraries built with the draw fix matched
+byte for byte. [The regression test](../tests/idle.sh) exercises concurrent
+repair, source discovery, symbol checks and failed links.
 
 ## What to check when changing the native interfaces
 

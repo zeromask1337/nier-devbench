@@ -1,22 +1,56 @@
 #!/usr/bin/env bash
-# Build the actual idle lookup, then exercise its ABI and build guards.
+# Exercise the Blood layer's idle ABI and both cached compilation outputs.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-cd "$tmp"
+mkdir "$tmp/layers" "$tmp/broken"
+cd "$tmp/layers"
 cp -R "$root"/layers/{build.sh,layer.map,package.blood,registry.ld,src} .
 ./build.sh
 "${CXX:-g++}" -std=c++20 -O2 -Wall -Wextra -Werror -pthread "$root/tests/idle.cpp" build/idle.o -o fixture
 ./fixture
-sha256sum devbench_prof.so build/idle.{key,o} > previous
-inode=$(stat -c %i build/idle.o)
-./build.sh
-[[ $(stat -c %i build/idle.o) == "$inode" ]]
-sha256sum --check previous
+sha256sum devbench_prof.so build/idle.{key,o} build/profiler.{key,a} > previous
+idle=$(stat -c %i build/idle.o)
+archive=$(stat -c %i build/profiler.a)
+# The link must run even on a hit, without rebuilding either input.
+rm devbench_prof.so
+BLOOD_JOBS=1 ./build.sh
+[[ $(stat -c %i build/idle.o) == "$idle" && $(stat -c %i build/profiler.a) == "$archive" ]]
+sha256sum --check --quiet previous
+
+# Cache hits still validate the idle object's imports.
+ln -s /bin/false "$tmp/broken/llvm-nm"
+if PATH="$tmp/broken:$PATH" ./build.sh > symbol.log 2>&1; then
+    echo 'Skipped symbol validation on a cache hit' >&2
+    exit 1
+fi
+grep -q 'idle lookup must depend only' symbol.log
+sha256sum --check --quiet previous
+
+# Blood discovers new sources outside src as well.
+printf 'invalid source\n' > extra.blood
+if ./build.sh > extra.log 2>&1; then
+    echo 'Reused the archive despite an invalid new source' >&2
+    exit 1
+fi
+grep -q extra.blood extra.log
+rm extra.blood
+sha256sum --check --quiet previous
+
+# Repair only the damaged artifact, including when two builders race.
 printf 'damaged\n' > build/idle.o
 ./build.sh
-sha256sum --check previous
+[[ $(stat -c %i build/profiler.a) == "$archive" ]]
+sha256sum --check --quiet previous
+idle=$(stat -c %i build/idle.o)
+printf 'damaged\n' > build/profiler.a
+./build.sh &
+other=$!
+./build.sh
+wait "$other"
+[[ $(stat -c %i build/idle.o) == "$idle" ]]
+sha256sum --check --quiet previous
 
 # An unexpected memory order must invalidate the cache and stop the link.
 # Preserve the previously published layer and last known good object.
@@ -26,5 +60,19 @@ if ./build.sh > negative.log 2>&1; then
     exit 1
 fi
 grep -q 'Unexpected Blood idle lookup IR' negative.log
-sha256sum --check previous
-echo 'Idle lookup, colliding counters, reuse, corruption and compiler guards passed'
+sha256sum --check --quiet previous
+cp "$root/layers/src/vk_dispatch.blood" src/
+
+# Change the archive outside the lookup. A failed link must publish neither
+# new inputs nor a new library. A retry must pick up the changed constant.
+sed -i 's/DEVBENCH_PROF_DIR/DEVBENCH_TEST_NEW_DIR/g' src/vk_loader.blood
+echo 'invalid linker map' > layer.map
+if ./build.sh > link.log 2>&1; then
+    echo 'Unexpectedly linked with an invalid version script' >&2
+    exit 1
+fi
+sha256sum --check --quiet previous
+cp "$root/layers/layer.map" .
+./build.sh
+grep -aq DEVBENCH_TEST_NEW_DIR devbench_prof.so
+echo 'Idle lookup, collisions, archive and object reuse, repair, compiler and link guards passed'
