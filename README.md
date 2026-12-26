@@ -104,6 +104,11 @@ reader supports `--before`, `--after`, `--start` and `--stop`. The release check
 accepts `--partial` for incomplete grids and checks the existing summary. The
 window reader summarizes a private copy and discards generated CSVs.
 
+Saved profiles use the burst's first frame and frame count to seek into
+ordered native layer logs. Other CSV layouts use the sequential reader.
+An unfinished final frame is ignored. The event and shader readers reuse
+field storage across rows.
+
 ## Agent workflow and evidence
 
 Use the [local agent policy](agents/policy.md) and [installation instructions](agents/README.md).

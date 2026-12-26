@@ -1,5 +1,10 @@
 namespace devbench
 
+priv fn classify_pass(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u64),
+    previous: str, ordinal: u64) -> str {
+    classify_pass_with_screen(e, shaders, extent, extent, previous, ordinal)
+}
+
 priv fn park_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/captures")?
     std.sys.write_text("/captures/frames-123.csv", r#"frame,mono_ns,dt_ms,present_ms,swap_w,swap_h
@@ -317,4 +322,54 @@ test "profile keeps intervening fog out of R27 and R29 and recognizes a direct M
     assert classify_pass(e, [row], scene, "R27", 0) == "R27"
     let resolve = ProfileEvent { samples: 8, draws: 0, resolve: 2, ..e }
     assert classify_pass(resolve, Vec.new<view ShaderUse>(), scene, "R26", 0) == "R29"
+}
+
+test "profile seeks sparse native frame windows without counting an unfinished row" {
+    provide { std.sys.MemFs } {
+        let csv = std.bytes.Bytes.new()
+        csv.push_str("$FRAME_CSV_HEADER\n")
+        for i in 0..8000u64 {
+            csv.push_u64(i * 2)
+            csv.push_str(",123,1.25,0,-1,0,0,0,0,0,2560,1440\n")
+        }
+        csv.push_str("16000,123,1.25,0,-1,0,0,0,0,0,2560,1440")
+        std.sys.Fs.write_atomic("frames.csv", csv.view_of())?
+        for first in [0u64, 4096, 9958, 15994] {
+            let rows = read_frames("frames.csv", first + 1, .Some(4))?
+            assert rows.len() == 2 && rows[0].frame == first + 2 && rows[1].frame == first + 4
+            assert rows[0].dt_ms == 1.25 && rows[1].result == -1 && rows[1].swap_w == 2560
+        }
+        assert read_frames("frames.csv", 15996, .None)?.len() == 2
+        assert read_frames("frames.csv", 15999, .Some(3))?.is_empty()
+        assert read_frames("frames.csv", 500, .Some(0))?.is_empty()
+    }
+}
+
+test "profile frame windows keep quoted exported columns and reject malformed rows" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("frames.csv", "\"dt_ms\",\"frame\"\r\n1,\"3\"\r\n\r\n2.5,\"8\"\r\n3,11\r\n")?
+        let rows = read_frames("frames.csv", 6, .Some(5))?
+        assert rows.len() == 1 && rows[0].frame == 8 && rows[0].dt_ms == 2.5
+        let label = "a".repeat(16383)
+        std.sys.write_text("frames.csv", "${label}Ω,frame\n1,3\n2,8\n")?
+        assert read_frames("frames.csv", 8, .Some(1))?[0].frame == 8
+        for bad in ["mono_ns", "mono_ns\n1\n", "frame,draws\n1\n", "frame,draws\nx,1\n", "frame,draws\n1,x\n"] {
+            std.sys.write_text("frames.csv", bad)?
+            assert (try read_frames("frames.csv", 1, .Some(1))).is_err()
+        }
+        std.sys.write_text("frames.csv", "")?
+        assert read_frames("frames.csv", 1, .Some(1))?.is_empty()
+    }
+}
+
+test "profile CSV scratch keeps strings owned and retains final completed burst records" {
+    provide { std.sys.MemFs } {
+        park_fixture()?
+        std.sys.write_text("/captures/park.events.csv", "event,op,frame\n1,\"render\",11\n3,draw,11")?
+        std.sys.write_text("/captures/park.shaders.csv", "event,fs_sha,vs_sha\n1,\"alpha\",\n3,,beta")?
+        let data = load_profile("/captures/park.done", .None)?
+        assert data.events.len() == 2 && data.events[0].op == "render" && data.events[1].op == "draw"
+        assert data.shaders.len() == 2 && data.shaders[0].fs_sha == .Some("alpha")
+        assert data.shaders[0].vs_sha == .Some("") && data.shaders[1].vs_sha == .Some("beta")
+    }
 }

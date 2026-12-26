@@ -284,8 +284,8 @@ priv fn profile_object(path: str) -> Map<str, std.json.Value> needs { std.sys.Fs
 }
 
 // Layer CSV fields are scalar. Borrow their bytes until a string is retained by a row.
-priv fn csv_cells(line: view str) -> Vec<view str> {
-    let cells = Vec.with_capacity<view str>(32)
+priv fn csv_cells_into(line: view str, mut cells: Vec<view str>) {
+    cells.clear()
     let start = 0u64
     while start <= line.len() {
         if start < line.len() && line.byte(start) == '"' {
@@ -301,55 +301,71 @@ priv fn csv_cells(line: view str) -> Vec<view str> {
             start = stop + 1
         }
     }
+}
+
+priv fn csv_cells(line: view str, capacity: u64 = 32) -> Vec<view str> {
+    let cells = Vec.with_capacity<view str>(capacity)
+    csv_cells_into(line, mut cells)
     cells
 }
 
-priv struct BurstRows {
-    frames: Vec<ProfileFrame> = []
-    events: Vec<ProfileEvent> = []
-    shaders: Vec<ShaderUse> = []
-}
-
-priv fn profile_csv(path: str, kind: str, first: u64, count: Option<u64>) -> BurstRows needs { std.sys.Fs } fails { DevError } {
+priv fn profile_csv<T>(path: str, parse: ([view str], [view str]) -> T fails E)
+    -> Vec<T> needs { std.sys.Fs } fails { DevError, E } {
     let source = profile_text(path)?
     let lines = source.lines_views()
-    let rows = BurstRows {}
-    if lines.is_empty() { return rows }
-    let live = kind == "frames"
-    let capacity = std.num.min(lines.len() - 1, count ?? lines.len())
-    match kind {
-        "events" => rows.events.reserve(capacity),
-        "shaders" => rows.shaders.reserve(capacity),
-        _ => rows.frames.reserve(capacity),
-    }
+    if lines.is_empty() { return Vec.new<T>() }
+    let rows = Vec.with_capacity<T>(lines.len() - 1)
     let keys = csv_cells(lines[0])
+    let cells = Vec.with_capacity<view str>(keys.len())
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        csv_cells_into(lines[i], mut cells)
+        if cells.len() != keys.len() { fail value_err("Incomplete row in $path") }
+        rows.push(parse(keys, cells)?)
+    }
+    rows
+}
+
+// Only the native layer's ordered frame log supports seeking by frame number.
+// Exported logs with other headers keep the existing sequential parser.
+priv const FRAME_CSV_HEADER: str = "frame,mono_ns,dt_ms,present_ms,result,indexed,draws,dispatches,passes,pipelines,swap_w,swap_h"
+
+priv fn profile_frames(path: str, first: u64, count: Option<u64>) -> Vec<ProfileFrame>
+    needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let rows = Vec.new<ProfileFrame>()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let reader = FrameReader { offset: 0, stop: std.sys.Fs.size(fd)? }
+    let .Some(header) = frame_line(mut reader, fd, true)? else { return rows }
+    let keys = csv_cells(header)
     let frame_col = keys.len()
     for i in 0..keys.len() {
         if keys[i] == "frame" { frame_col = i }
     }
-    if live && frame_col == keys.len() { fail value_err("Missing frame column in $path") }
-    for i in 1..lines.len() {
-        if live && i + 1 == lines.len() && !source.ends_with("\n") { break }
-        if lines[i].is_empty() { continue }
-        let cells = csv_cells(lines[i])
-        if live && frame_col < cells.len() {
+    if frame_col == keys.len() { fail value_err("Missing frame column in $path") }
+    if first > 0 && header == FRAME_CSV_HEADER {
+        seek_frame_window(mut reader, fd, frame_col, { v => (std.num.parse_u64(v) ?? std.u64.MAX) < first })?
+    }
+    while frame_line(mut reader, fd)? is .Some(line) {
+        if line.is_empty() { continue }
+        let cells = csv_cells(line, keys.len())
+        if frame_col < cells.len() {
             let frame = profile_uint(cells[frame_col])?
             if frame < first { continue }
             if count is .Some(n) && frame - first >= n { break }
         }
         if cells.len() != keys.len() { fail value_err("Incomplete row in $path") }
-        match kind {
-            "events" => rows.events.push(ProfileEvent.parse(keys, cells)?),
-            "shaders" => rows.shaders.push(ShaderUse.parse(keys, cells)?),
-            _ => rows.frames.push(ProfileFrame.parse(keys, cells)?),
-        }
+        rows.push(ProfileFrame.parse(keys, cells)?)
     }
     rows
 }
 
 pub fn read_frames(path: str, first_frame: u64, count: Option<u64>) -> Vec<ProfileFrame>
     needs { std.sys.Fs } fails { DevError } {
-    profile_csv(path, "frames", first_frame, count)?.frames
+    profile_frames(path, first_frame, count) catch {
+        std.sys.IoError { .. } => fail io_err("Cannot read $path"),
+        _ => ?,
+    }
 }
 
 pub fn load_profile(path: str, tag: Option<str>) -> ProfileData needs { std.sys.Fs } fails { DevError } {
@@ -358,8 +374,8 @@ pub fn load_profile(path: str, tag: Option<str>) -> ProfileData needs { std.sys.
         stem.strip_suffix(".meta.json") ?? stem.clone()
     }
     let meta = profile_object("$base.meta.json")?
-    let events = profile_csv("$base.events.csv", "events", 0, .None)?.events
-    let shaders = profile_csv("$base.shaders.csv", "shaders", 0, .None)?.shaders
+    let events = profile_csv<ProfileEvent>("$base.events.csv", ProfileEvent.parse)?
+    let shaders = profile_csv<ShaderUse>("$base.shaders.csv", ShaderUse.parse)?
     let root = std.path.parent(base) ?? "."
     let frames = Vec.new<ProfileFrame>()
     if profile_field(meta, "pid") is .Some(pid) {
@@ -393,11 +409,6 @@ priv fn stock_pass(n: u64) -> str {
         26 => "R26", 27 => "R27", 29 => "R29", 32 => EFFECTS, 50 => "R50", 53 => "R53",
         _ => "Other",
     }
-}
-
-pub fn classify_pass(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u64),
-    previous: str, ordinal: u64) -> str {
-    classify_pass_with_screen(e, shaders, extent, extent, previous, ordinal)
 }
 
 pub fn classify_pass_with_screen(e: ProfileEvent, shaders: [view ShaderUse], extent: (u64, u64),

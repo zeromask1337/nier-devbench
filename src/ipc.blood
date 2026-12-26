@@ -336,32 +336,41 @@ pub struct FrameRow {
 priv struct FrameReader {
     offset: u64
     stop: u64
-    data: str = ""
+    block_size: u64 = 16384
+    data: Vec<u8> = []
     pos: u64 = 0
 }
 
-priv fn FrameReader.line(mut r: FrameReader, fd: std.os.Fd) -> Option<str>
+priv fn frame_line(mut r: FrameReader, fd: std.os.Fd, allow_partial_header: bool = false) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
-    let line = ""
+    // Assemble the row before decoding. A UTF-8 column name in an exported
+    // header can straddle two reads.
+    let line = std.bytes.Bytes.new()
     loop {
-        if (try r.data.find_from("\n", r.pos)) is .Ok(i) {
-            line.push(r.data[r.pos..i])
-            r.offset += i + 1 - r.pos
-            r.pos = i + 1
-            return .Some(line.trim())
+        let i = r.data.view_of().find_byte(r.pos, r.data.len(), '\n')
+        line.push_bytes(r.data.view_of()[r.pos..i])
+        r.offset += i - r.pos
+        r.pos = i
+        if i < r.data.len() {
+            r.offset += 1
+            r.pos += 1
+            break
         }
-        line.push(r.data[r.pos..r.data.len()])
-        r.offset += r.data.len() - r.pos
-        if r.offset >= r.stop { return .None }
-        let block = std.sys.Fs.read_exact_at(fd, r.offset, std.num.min(16384, r.stop - r.offset))?
-        r.data = std.text.from_utf8(block) catch { std.Malformed { .. } => fail value_err("Invalid frame log") }
+        if r.offset >= r.stop {
+            if allow_partial_header && !line.is_empty() { break }
+            return .None
+        }
+        r.data = std.sys.Fs.read_exact_at(fd, r.offset, std.num.min(r.block_size, r.stop - r.offset))?
         r.pos = 0
     }
+    let row = std.text.from_utf8(line.into_vec()) catch { std.Malformed { .. } => fail value_err("Invalid frame log") }
+    if row.ends_with("\r") { return .Some(row[0..row.len() - 1].clone()) }
+    .Some(move row)
 }
 
 // Frame logs contain only numeric fields, which can optionally be CSV quoted.
 priv fn frame_fields(line: str) -> Vec<str> {
-    let values = line.split(",")
+    let values = line.trim().split(",")
     if line.contains("\"") {
         for value in mut values {
             if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
@@ -404,34 +413,42 @@ priv fn frame_row(header: Vec<str>, values: Vec<str>, mono: i64) -> FrameRow fai
     row
 }
 
-priv fn read_frame_log(path: str, start: i64, end: i64, mut rows: Vec<FrameRow>)
+priv fn seek_frame_window(mut reader: FrameReader, fd: std.os.Fd, col: u64, before: str -> bool)
     needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let stop = std.sys.Fs.size(fd)?
-    let reader = FrameReader { offset: 0, stop }
-    let .Some(first) = reader.line(fd)? else { return }
-    let header = first.split(",")
-    let .Some(col) = header.find_index { key => key == "mono_ns" } else { return }
-
     // Only advance low past a complete row known to precede the window.
+    let stop = reader.stop
     let low = reader.offset
     let high = stop
-    while high > low + 65536 {
+    // Each probe needs only the end of one record and the next complete row.
+    // Narrow the search interval to one page before switching to sequential reads.
+    while high > low + 4096 {
         let mid = low + (high - low) / 2
-        let probe = FrameReader { offset: mid, stop }
-        let _ = probe.line(fd)?
-        if probe.line(fd)? is .Some(record) {
+        let probe = FrameReader { offset: mid, stop, block_size: 512 }
+        let _ = frame_line(mut probe, fd)?
+        if frame_line(mut probe, fd)? is .Some(record) {
             let values = frame_fields(record)
-            if col < values.len() && (std.num.parse_i64(values[col]) ?? std.i64.MAX) < start {
+            if col < values.len() && before(values[col]) {
                 low = probe.offset
                 continue
             }
         }
         high = mid
     }
-    reader = FrameReader { offset: low, stop }
-    while reader.line(fd)? is .Some(line) {
+    if low > reader.offset { reader = FrameReader { offset: low, stop } }
+}
+
+priv fn read_frame_log(path: str, start: i64, end: i64, mut rows: Vec<FrameRow>)
+    needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stop = std.sys.Fs.size(fd)?
+    let reader = FrameReader { offset: 0, stop }
+    let .Some(first) = frame_line(mut reader, fd)? else { return }
+    let header = first.trim().split(",")
+    let .Some(col) = header.find_index { key => key == "mono_ns" } else { return }
+
+    seek_frame_window(mut reader, fd, col, { v => (std.num.parse_i64(v) ?? std.i64.MAX) < start })?
+    while frame_line(mut reader, fd)? is .Some(line) {
         let values = frame_fields(line)
         if values.len() < header.len() || values[col].is_empty() { continue }
         let mono = std.num.parse_i64(values[col]) ?? fail value_err("Invalid frame mono_ns")
