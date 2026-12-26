@@ -1,35 +1,73 @@
 #!/usr/bin/env bash
-# Offline regression checks for CLI publication.
+# Offline regression checks for CLI reuse and publication.
 set -euo pipefail
 base=$(cd "$(dirname "$0")/.." && pwd -P)
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
-cd "$temp"
+mkdir "$temp/work"
+cd "$temp/work"
 
-# An identical CLI can be built while test-nvr holds the shared lock. A
-# different one can only replace it after the lock has been released.
-mkdir bin layers companion
-cp "$base/build.sh" .
-ln -s /bin/true layers/build.sh
-ln -s /bin/true companion/build.sh
-mkdir companion/build
+# Use the actual toolchain identities, with a cheap, observable stand-in for
+# compiler output. Keep the locked package outside the project source tree.
+mkdir -p bin layers companion/build tools
+cp "$base/tools/build-cache.sh" tools/
+cp "$base"/{build.sh,package.blood,package.lock} .
+cp /bin/true layers/build.sh
+cp /bin/true companion/build.sh
 touch companion/build/xinput1_4.dll layers/devbench_prof.{so,json}
-cat > bin/blood <<'EOF'
-#!/usr/bin/env bash
-set -eu
-[[ $1 == build && $2 == --release && $3 == -o ]]
-cp "$TEST_CLI" "$4"
-EOF
-chmod +x bin/blood
-export PATH="$PWD/bin:$PATH" NVR_BENCH_LOCK="$PWD/test.lock" TEST_CLI=/bin/true
+export BLOOD_CACHE_DIR="$temp/store" NVR_BENCH_LOCK="$temp/test.lock" TEST_CLI=/bin/true
+dep="$BLOOD_CACHE_DIR/v1/pkgs/$(sed -n 's/.*blake3:\([0-9a-f]*\)"/\1/p' package.lock)"
+mkdir -p "$dep"
+touch "$dep/package.blood"
+# shellcheck disable=SC2329 # The child build calls the compiler.
+blood() {
+    if [[ $1 != build ]]; then command blood "$@"; return; fi
+    [[ $2 == --release && $3 == -o ]] || return 1
+    echo build >> calls
+    cp "$TEST_CLI" "$4"
+}
+export -f blood
+
 ./build.sh >/dev/null
 inode=$(stat -c '%i' bin/devbench)
-flock -s test.lock ./build.sh >/dev/null
-[[ $(stat -c '%i' bin/devbench) == "$inode" ]]
+# Reuse under the benchmark lock, including after a worker-count change.
+BLOOD_JOBS=1 flock -s "$NVR_BENCH_LOCK" ./build.sh >/dev/null
+[[ $(<calls) == build ]]
+DEVBENCH_FORCE_REBUILD=1 flock -s "$NVR_BENCH_LOCK" ./build.sh >/dev/null
+[[ $(wc -l < calls) == 2 && $(stat -c '%i' bin/devbench) == "$inode" ]]
+
+# A different executable cannot be published while a benchmark is active.
+# A failed replacement must not certify the old bytes for the new inputs.
 export TEST_CLI=/bin/false
-if flock -s test.lock ./build.sh >blocked.log 2>&1; then exit 1; fi
+touch extra.blood
+if flock -s "$NVR_BENCH_LOCK" ./build.sh >blocked.log 2>&1; then exit 1; fi
 grep -q 'DevBench is busy' blocked.log
 cmp bin/devbench /bin/true
 ./build.sh >/dev/null
 cmp bin/devbench /bin/false
-echo "CLI publication checks passed"
+
+# Locked dependency changes, corrupted outputs and missing execute permission.
+export TEST_CLI=/bin/true
+echo changed >> "$dep/package.blood"
+./build.sh >/dev/null
+cmp bin/devbench /bin/true
+cp /bin/false bin/devbench
+./build.sh >/dev/null
+cmp bin/devbench /bin/true
+chmod -x bin/devbench
+./build.sh >/dev/null
+[[ -x bin/devbench ]]
+
+# Losing an input must bypass the shortcut. Serialize competing builders.
+rm "$dep/package.blood"
+export TEST_CLI=/bin/false
+./build.sh >/dev/null
+cmp bin/devbench /bin/false
+touch "$dep/package.blood"
+rm calls
+./build.sh >/dev/null &
+other=$!
+./build.sh >/dev/null
+wait "$other"
+[[ $(<calls) == build ]]
+echo "CLI reuse, forced build, lock, input changes, repair and concurrent publication passed"

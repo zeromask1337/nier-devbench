@@ -32,6 +32,11 @@ Builds use `flock`. Independent ABI tests use C++ clients. See the
 [port and measurements](docs/blood-native.md) for the scope of the rewrite,
 validation limits and performance tradeoffs.
 
+Unchanged builds verify the saved compiler outputs before reusing them.
+Keep [the shared build helper](tools/build-cache.sh) with the component
+directories. Run `DEVBENCH_FORCE_REBUILD=1 ./build.sh` to bypass DevBench's
+reuse checks for all three products. Blood's own compiler cache stays enabled.
+
 ```bash
 # Set this to the actual renderer worktree containing your edits.
 SRC="$HOME/Projects/nier-vulkan-renderer"

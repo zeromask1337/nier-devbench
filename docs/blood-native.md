@@ -38,6 +38,12 @@ TypeScript. Those files remain outside the three applications.
 7. **Forced layer builds** on `compute-wins/blood-forced-build`. Medium
    impact and low risk. The [idle lookup build](#forced-layer-builds)
    now links only the Blood IR file that defines the callback.
+8. **Windows source checks** on `compute-wins/blood-companion-reuse`.
+   High repeat-build impact and low risk. Verify the COFF object before
+   requesting IR. The import check and DLL link still run.
+9. **CLI reuse** on `compute-wins/blood-final`. High repeat-build impact
+   and medium risk. [The build](#release-build-reuse) checks the package
+   store and system link inputs before skipping compilation.
 
 ## Original port measurements against the previous Blood and C++ build
 
@@ -199,6 +205,44 @@ The change saved 14.9% of CPU time and 18.9% of elapsed time. Unchanged
 builds stayed near 78 ms of CPU time. In four additional pairs with empty
 Blood caches, each build compiled 53 units. Elapsed time improved in only
 two pairs, so a first-build speedup remains unproven.
+
+## Release build reuse
+
+The [build scripts](../build.sh) share [source and tool checks](../tools/build-cache.sh).
+Content hashes include newly discovered Blood files and manifests. The
+Windows and layer builds also check exports or link the current linker
+metadata. A changed Windows source can still reuse the COFF object if it
+emits identical IR. The independent `--check` fixture always regenerates IR.
+
+The CLI checks its locked package sources, compiler and shared libraries,
+CPU flags, Clang search paths, startup objects and Linux link libraries.
+A separate build lock serializes competing CLI builds. Even after a forced
+compile, an identical binary keeps its inode. Replacing a different one
+still requires the benchmark lock. A failed replacement leaves the old
+cache record in place.
+
+Run `DEVBENCH_FORCE_REBUILD=1 ./build.sh` to force all three compiler
+steps, or set it on an individual component build. This leaves Blood's
+own caches intact. The scripts rebuild on missing inputs, unsupported
+library paths or incomplete tool checks. The CLI shortcut uses the Blood
+0.0.23 package store layout and GNU find with `-files0-from`. Review the
+dependency checks when changing compiler or linker configurations.
+
+On the i5-11400F with two Blood jobs and warm compiler caches, the
+three versions ran in all six orders twice. The table shows medians
+over 12 unchanged release builds per version. CPU includes child processes.
+Peak RSS is the largest individual process in each build, so it excludes
+the combined memory of concurrent workers.
+
+| Whole release build | CPU | Elapsed | Peak process RSS |
+| --- | ---: | ---: | ---: |
+| Previous build, `431c775` | 1,892.9 ms | 1,227.4 ms | 264.6 MiB |
+| Windows source checks, `dafab30` | 1,137.6 ms | 741.3 ms | 264.1 MiB |
+| Windows and CLI reuse | 201.2 ms | 170.5 ms | 55.2 MiB |
+
+Every build relinked both libraries. The CLI, Vulkan layer and Windows
+DLL matched the previous revision byte for byte. These savings apply
+to the release build with unchanged inputs.
 
 ## What to check when changing the native interfaces
 
