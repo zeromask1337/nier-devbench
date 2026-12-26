@@ -6,6 +6,8 @@ if (( $# > 1 )) || [[ -n ${1:-} && $1 != --check ]]; then
     exit 2
 fi
 mkdir -p build
+exec 8>>build/companion.lock
+flock -x 8
 work=$(mktemp -d "$PWD/build/.control.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
@@ -56,10 +58,15 @@ src="$PWD/src"
     mingw=(x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror
         -static-libgcc -static-libstdc++ -static '-Wl,--enable-stdcall-fixup,--no-insert-timestamp'
         -B"$target/bin" -idirafter "$target/include" -L"$target/lib")
-    "${mingw[@]}" -shared "$src/dllmain.cpp" "$src/codec.cpp" control.obj "$src/xinput1_4.def" \
+    # Keep both native translation units reusable across Blood changes.
+    # Always relink the freshly checked Windows callback object.
+    for name in dllmain codec; do
+        bash ../../../tools/cache-cxx.sh "$name" "$src/$name.cpp" "${mingw[@]}" -shared
+    done
+    "${mingw[@]}" -shared ../dllmain.o ../codec.o control.obj "$src/xinput1_4.def" \
         -o xinput1_4.dll -lws2_32 -lkernel32 -luser32
     if [[ ${1:-} == --check && -n ${DEVBENCH_TEST_WINE:-} ]]; then
-        "${mingw[@]}" "$src/../tests/control.cpp" "$src/codec.cpp" control.obj -o check.exe
+        "${mingw[@]}" "$src/../tests/control.cpp" ../codec.o control.obj -o check.exe
         bash "$src/../tests/windows.sh" "$DEVBENCH_TEST_WINE"
     fi
 )

@@ -30,24 +30,8 @@ blood build telemetry --release --emit staticlib --rt-prefix db_runtime \
 flags=(-std=c++20 -O2 -Wall -Wextra -fPIC -pthread -fvisibility=hidden)
 (
     cd "$work"
-    g++ "${flags[@]}" -I. "${includes[@]}" -E ../../devbench_prof.cpp -o adapter.ii
+    bash ../../../tools/cache-cxx.sh adapter ../../devbench_prof.cpp g++ "${flags[@]}" -I. "${includes[@]}"
 )
-key=$(
-    {
-        printf '%s\n' "${flags[@]}"
-        stat -Lc '%n %i %s %y' "$(command -v g++)" "$(g++ -print-prog-name=cc1plus)"
-        cat "$work/adapter.ii"
-    } | sha256sum
-)
-# Verify the object too. A partial copy or interruption between the two
-# renames must never make a stale adapter look like a cache hit.
-if [[ ! -s build/adapter.o || ! -f build/adapter.key ||
-      $(<build/adapter.key) != "$key $(sha256sum < build/adapter.o)" ]]; then
-    g++ "${flags[@]}" -c "$work/adapter.ii" -o "$work/adapter.o"
-    printf '%s %s\n' "$key" "$(sha256sum < "$work/adapter.o")" > "$work/adapter.key"
-    mv -f -- "$work/adapter.o" build/adapter.o
-    mv -f -- "$work/adapter.key" build/adapter.key
-fi
 # A driver thread can outlive a Vulkan instance. Keep the embedded runtime's
 # pthread exit callbacks mapped until process exit.
 g++ -shared -pthread -Wl,-z,defs,-z,relro,-z,now,-z,nodelete,--exclude-libs,ALL \
