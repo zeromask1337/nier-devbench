@@ -1,0 +1,35 @@
+namespace devbench
+
+test "host resolves dynamic entry points and rejects missing driver functions" {
+    provide { std.Unsafe } { provide { NvmlApi, X11Api } {
+        // Use the host's C library so this runs without a display or a GPU.
+        let lib = NvmlApi.open(c"libc.so.6", 1)
+        assert lib != 0
+        defer { let _ = NvmlApi.close(lib) }
+        assert NvmlApi.lifecycle(nvml_symbol(lib, c"getpid")?) > 0
+        assert (try nvml_symbol(lib, c"nvmlInit_v2")).is_err()
+        assert (try x11_symbol(lib, c"XOpenDisplay")).is_err()
+        assert !X11Api.handler().is_null()
+    } }
+}
+
+test "host WM_CLASS requires a complete field and never reads past the property" {
+    provide { std.Unsafe } {
+        let data = std.ffi.Ptr.from_raw<u8>(c"steam_app_524220".as_ptr())
+        assert x11_has_class(data, 17, "steam_app_524220")
+        assert !x11_has_class(data, 15, "steam_app_524220")
+        assert !x11_has_class(data, 17, "steam_app_52422")
+        assert !x11_has_class(data, 0, "steam_app_524220")
+    }
+}
+
+test "host closed display refuses key input, grabs and focus" {
+    provide { std.Unsafe } { provide { X11Api } {
+        let closed = X11Connection {}
+        assert x11_query_focus(closed).valid == 0
+        assert (try x11_grab(closed)).is_err()
+        assert (try x11_key_event(closed, "Return", 1)).is_err()
+        assert (try x11_ungrab(closed)).is_err()
+        x11_close(closed)
+    } }
+}

@@ -1,8 +1,12 @@
 namespace devbench
 
+priv layer DevbenchRuntime = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlApi, LiveNvml, std.tasks.PoolTasks,
+    X11Api, LiveWindowIO, LiveCompanionReader, LiveSessionRuntime
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
-              LiveCompanionReader, LiveSessionRuntime } {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
         let cmd = parse_command(std.os.args()) catch {
             cli.Usage { message, usage, code, kind } => return cli.report(.{ message, usage, code, kind }),
             DevError { message, .. } => {
@@ -23,5 +27,5 @@ pub fn main() -> u8 {
             },
         }
         0u8
-    }
+    } }
 }

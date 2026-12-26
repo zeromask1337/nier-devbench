@@ -1,0 +1,209 @@
+namespace devbench
+
+// Xlib's Window, Atom and KeySym are unsigned long on this Linux x64 host.
+// Dynamic entry points stay private, so an offline command needs neither
+// libX11 nor libXtst at load time.
+priv extern service X11Api {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(lib: u64) -> i32 = "dlclose"
+    @c_symbol("devbench_x11_ignore_error") fn handler() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @indirect fn error_handler(fp: u64, callback: u64) -> u64
+    @indirect fn open_display(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect fn display_call(fp: u64, display: u64) -> i32
+    @indirect fn root_window(fp: u64, display: u64) -> u64
+    @indirect fn atom(fp: u64, display: u64, name: std.ffi.CStr, existing: i32) -> u64
+    @indirect fn property(fp: u64, display: u64, window: u64, atom: u64, offset: i64, size: i64,
+                          remove: i32, requested: u64, mut kind: u64, mut bits: i32,
+                          mut count: u64, mut rest: u64, mut data: u64) -> i32
+    @indirect fn free_property(fp: u64, data: u64) -> i32
+    @indirect fn input_focus(fp: u64, display: u64, mut focus: u64, mut revert: i32) -> i32
+    @indirect fn geometry(fp: u64, display: u64, window: u64, mut root: u64, mut x: i32, mut y: i32,
+                          mut width: u32, mut height: u32, mut border: u32, mut depth: u32) -> i32
+    @indirect fn key_sym(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect fn key_code(fp: u64, display: u64, symbol: u64) -> u8
+    @indirect fn sync(fp: u64, display: u64, discard: i32) -> i32
+    @indirect fn fake_key(fp: u64, display: u64, code: u32, down: i32, delay: u64) -> i32
+}
+
+// A private game window can disappear between X calls. Reject an incomplete
+// focus query without allowing Xlib's default error handler to abort cleanup.
+@c_fn("devbench_x11_ignore_error")
+priv fn x11_ignore_error(_display: u64, _error: u64) -> i32 { 0 }
+
+@derive(Copy)
+pub struct HostX11Focus {
+    pub valid: i32 = 0
+    pub wid: u64 = 0
+    pub pid: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub is_nier_class: i32 = 0
+}
+
+// GameWindow owns the connection. Calls borrow its validated table so XTest,
+// the focus checks and the server grab all use exactly the same display.
+pub struct X11Connection {
+    priv x11: u64 = 0
+    priv xtst: u64 = 0
+    priv display: u64 = 0
+    priv root: u64 = 0
+    priv set_handler: u64 = 0
+    priv previous: u64 = 0
+    priv close_display: u64 = 0
+    priv atom: u64 = 0
+    priv property: u64 = 0
+    priv free_property: u64 = 0
+    priv input_focus: u64 = 0
+    priv geometry: u64 = 0
+    priv key_sym: u64 = 0
+    priv key_code: u64 = 0
+    priv grab: u64 = 0
+    priv ungrab: u64 = 0
+    priv sync: u64 = 0
+    priv fake_key: u64 = 0
+}
+
+priv fn x11_probe_display(name: std.ffi.CStr) -> bool needs { X11Api } {
+    let lib = X11Api.open(c"libX11.so.6", 1)
+    if lib == 0 { return false }
+    defer { let _ = X11Api.close(lib) }
+    let open = X11Api.symbol(lib, c"XOpenDisplay")
+    let close = X11Api.symbol(lib, c"XCloseDisplay")
+    if open == 0 || close == 0 { return false }
+    let display = X11Api.open_display(open, name)
+    if display == 0 { return false }
+    let _ = X11Api.display_call(close, display)
+    true
+}
+
+priv fn x11_symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { X11Api } fails { DevError } {
+    let addr = X11Api.symbol(lib, name)
+    if addr == 0 { fail runtime_err("X11 entry point unavailable: ${name.to_str() ?? "unknown"}") }
+    addr
+}
+
+priv fn x11_open(name: std.ffi.CStr) -> X11Connection needs { X11Api } fails { DevError } {
+    let lib = X11Api.open(c"libX11.so.6", 1)
+    if lib == 0 { fail runtime_err("Cannot load X11") }
+    errdefer { let _ = X11Api.close(lib) }
+    let xtst = X11Api.open(c"libXtst.so.6", 1)
+    if xtst == 0 { fail runtime_err("Cannot load XTest") }
+    errdefer { let _ = X11Api.close(xtst) }
+    let open = x11_symbol(lib, c"XOpenDisplay")?
+    let root = x11_symbol(lib, c"XDefaultRootWindow")?
+    let connection = X11Connection {
+        x11: lib, xtst,
+        set_handler: x11_symbol(lib, c"XSetErrorHandler")?,
+        close_display: x11_symbol(lib, c"XCloseDisplay")?,
+        atom: x11_symbol(lib, c"XInternAtom")?,
+        property: x11_symbol(lib, c"XGetWindowProperty")?,
+        free_property: x11_symbol(lib, c"XFree")?,
+        input_focus: x11_symbol(lib, c"XGetInputFocus")?,
+        geometry: x11_symbol(lib, c"XGetGeometry")?,
+        key_sym: x11_symbol(lib, c"XStringToKeysym")?,
+        key_code: x11_symbol(lib, c"XKeysymToKeycode")?,
+        grab: x11_symbol(lib, c"XGrabServer")?,
+        ungrab: x11_symbol(lib, c"XUngrabServer")?,
+        sync: x11_symbol(lib, c"XSync")?,
+        fake_key: x11_symbol(xtst, c"XTestFakeKeyEvent")?,
+    }
+    connection.display = X11Api.open_display(open, name)
+    if connection.display == 0 { fail runtime_err("Cannot open private Gamescope X display") }
+    connection.previous = X11Api.error_handler(connection.set_handler, X11Api.handler().raw())
+    connection.root = X11Api.root_window(root, connection.display)
+    connection
+}
+
+priv fn x11_close(c: X11Connection) needs { X11Api } {
+    if c.display == 0 { return }
+    let _ = X11Api.display_call(c.close_display, c.display)
+    let _ = X11Api.error_handler(c.set_handler, c.previous)
+    let _ = X11Api.close(c.xtst)
+    let _ = X11Api.close(c.x11)
+}
+
+priv fn x11_has_class(data: std.ffi.Ptr<u8>, count: u64, target: str) -> bool needs { std.Unsafe } {
+    let pos = 0u64
+    while pos < count {
+        let end = pos
+        while end < count && data.read_at(end) != 0 { end += 1 }
+        if end - pos == target.len() {
+            let i = 0u64
+            while i < target.len() && data.read_at(pos + i) == target.byte(i) { i += 1 }
+            if i == target.len() { return true }
+        }
+        pos = end + 1
+    }
+    false
+}
+
+priv fn x11_property(c: X11Connection, window: u64, name: std.ffi.CStr, bits: i32) -> u64
+    needs { X11Api, std.Unsafe } {
+    let atom = X11Api.atom(c.atom, c.display, name, 1)
+    if atom == 0 { return 0 }
+    let kind = 0u64
+    let format = 0i32
+    let count = 0u64
+    let rest = 0u64
+    let data = 0u64
+    let status = X11Api.property(c.property, c.display, window, atom, 0, 128, 0, 0,
+                                 mut kind, mut format, mut count, mut rest, mut data)
+    if data == 0 { return 0 }
+    defer { let _ = X11Api.free_property(c.free_property, data) }
+    if status != 0 || count == 0 || format != bits { return 0 }
+    // Xlib represents format 32 with native unsigned longs, even on LP64.
+    if bits == 32 { return std.ffi.Ptr.from_raw<u64>(data).read() }
+    // The request limit is 128 four-byte units. WM_CLASS is a sequence of NUL-terminated fields.
+    if count > 512 || rest != 0 { return 0 }
+    if x11_has_class(std.ffi.Ptr.from_raw<u8>(data), count, "steam_app_524220") { 1 } else { 0 }
+}
+
+priv fn x11_query_focus(c: X11Connection) -> HostX11Focus needs { X11Api, std.Unsafe } {
+    if c.display == 0 { return HostX11Focus {} }
+    let wid = x11_property(c, c.root, c"_NET_ACTIVE_WINDOW", 32)
+    if wid == 0 { return HostX11Focus {} }
+    let focus = 0u64
+    let revert = 0i32
+    let _ = X11Api.input_focus(c.input_focus, c.display, mut focus, mut revert)
+    if focus != wid { return HostX11Focus {} }
+    let pid = x11_property(c, wid, c"_NET_WM_PID", 32)
+    if pid == 0 { return HostX11Focus {} }
+    let class_ok = x11_property(c, wid, c"WM_CLASS", 8)
+    let result = HostX11Focus { wid, pid, is_nier_class: class_ok.to_i32() }
+    let root = 0u64
+    let x = 0i32
+    let y = 0i32
+    let border = 0u32
+    let depth = 0u32
+    if X11Api.geometry(c.geometry, c.display, wid, mut root, mut x, mut y,
+                       mut result.width, mut result.height, mut border, mut depth) != 0 {
+        result.valid = 1
+    }
+    result
+}
+
+priv fn x11_grab(c: X11Connection) needs { X11Api } fails { DevError } {
+    if c.display == 0 { fail runtime_err("Cannot grab Gamescope X server") }
+    let _ = X11Api.display_call(c.grab, c.display)
+}
+
+priv fn x11_ungrab(c: X11Connection) needs { X11Api } fails { DevError } {
+    if c.display == 0 { fail runtime_err("Cannot ungrab Gamescope X server") }
+    let _ = X11Api.display_call(c.ungrab, c.display)
+    let _ = X11Api.sync(c.sync, c.display, 0)
+}
+
+priv fn x11_key_event(c: X11Connection, name: str, down: i32) needs { X11Api } fails { DevError } {
+    if c.display == 0 { fail runtime_err("XTest input failed") }
+    provide { std.mem.Arena } {
+        let key = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail value_err("Invalid key") }
+        let symbol = X11Api.key_sym(c.key_sym, key)
+        if symbol == 0 { fail value_err(name) }
+        let code = X11Api.key_code(c.key_code, c.display, symbol)
+        if code == 0 { fail value_err(name) }
+        if X11Api.fake_key(c.fake_key, c.display, code.to_u32(), down, 0) == 0 {
+            fail runtime_err("XTest input failed")
+        }
+    }
+}

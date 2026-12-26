@@ -1,0 +1,40 @@
+namespace devbench
+
+test "host POSIX preserves timestamps, inode identity and link boundaries" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let file = t.join("file")?
+        let hard = t.join("hard")?
+        let soft = t.join("soft")?
+        assert host_stat(file)?.exists == 0
+        std.sys.write_text(file, "abc")?
+        assert host_stat("$file/missing")?.exists == 0
+        host_link(file, hard)?
+        host_symlink(file, soft)?
+        let st = host_stat(file)?
+        assert st.is_file == 1 && st.is_symlink == 0 && st.size == 3
+        assert host_stat(t.path())?.is_dir == 1
+        assert host_stat(soft)?.is_symlink == 1 && host_stat(soft)?.is_file == 0
+        assert host_samefile(soft, hard)? && host_realpath(soft)? == host_realpath(file)?
+        for stamp in [-17i64, 1740000000111222333i64] {
+            host_utime_ns(file, stamp)?
+            assert host_stat(hard)?.mtime_ns == stamp
+        }
+        assert (try host_stat("$file\0bad")).is_err()
+        assert (try host_realpath("$file\0bad")).is_err()
+        assert (try host_utime_ns("$file/missing", 0)).is_err()
+    }
+}
+
+test "host pipe poll distinguishes no data and EOF from a failed descriptor" {
+    provide { HostBridge } {
+        let fds = host_ready_pipe()?
+        let buf = Vec.filled<u8>(64, 0)
+        assert host_poll_read(fds[0], 1, mut buf) == 0
+        assert HostBridge.close_fd(fds[1]) == 0
+        assert host_poll_read(fds[0], 1, mut buf) == 0
+        assert HostBridge.close_fd(fds[0]) == 0
+        assert host_poll_read(fds[0], 1, mut buf) < 0
+    }
+}

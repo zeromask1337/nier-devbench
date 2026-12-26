@@ -1,0 +1,153 @@
+namespace devbench
+
+// Only this set of driver calls is shareable between the gate's two workers.
+// The owner resolves the entry points once, before the first sample.
+priv shareable extern service NvmlApi {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(lib: u64) -> i32 = "dlclose"
+    @indirect fn lifecycle(fp: u64) -> i32
+    @indirect fn device(fp: u64, index: u32, mut out: u64) -> i32
+    @indirect fn util(fp: u64, device: u64, mut out: NvmlUtil) -> i32
+    @indirect fn memory(fp: u64, device: u64, mut out: NvmlMemory) -> i32
+    @indirect fn sensor(fp: u64, device: u64, sensor: u32, mut out: u32) -> i32
+    @indirect fn value(fp: u64, device: u64, mut out: u32) -> i32
+    @indirect fn mask(fp: u64, device: u64, mut out: u64) -> i32
+}
+
+@repr(C) @derive(Copy)
+priv struct NvmlUtil { gpu: u32 = 0, memory: u32 = 0 }
+@repr(C) @derive(Copy)
+priv struct NvmlMemory { total: u64 = 0, free: u64 = 0, used: u64 = 0 }
+
+pub struct NvmlHandle {
+    priv lib: u64
+    priv device: u64
+    priv shutdown: u64
+    priv util: u64
+    priv memory: u64
+    priv clock: u64
+    priv temperature: u64
+    priv power: u64
+    priv pstate: u64
+    priv throttle: u64
+}
+
+priv fn nvml_symbol(lib: u64, name: std.ffi.CStr) -> u64 needs { NvmlApi } fails { DevError } {
+    let addr = NvmlApi.symbol(lib, name)
+    if addr == 0 { fail runtime_err("NVML entry point unavailable: ${name.to_str() ?? "unknown"}") }
+    addr
+}
+
+priv fn nvml_open(index: u32) -> NvmlHandle needs { NvmlApi } fails { DevError } {
+    let lib = NvmlApi.open(c"libnvidia-ml.so.1", 1) // RTLD_LAZY | RTLD_LOCAL
+    if lib == 0 { fail runtime_err("NVML initialization failed for GPU $index") }
+    errdefer { let _ = NvmlApi.close(lib) }
+    let init = nvml_symbol(lib, c"nvmlInit_v2")?
+    let shutdown = nvml_symbol(lib, c"nvmlShutdown")?
+    let get_device = nvml_symbol(lib, c"nvmlDeviceGetHandleByIndex_v2")?
+    if NvmlApi.lifecycle(init) != 0 { fail runtime_err("NVML initialization failed for GPU $index") }
+    errdefer { let _ = NvmlApi.lifecycle(shutdown) }
+    let device = 0u64
+    if NvmlApi.device(get_device, index, mut device) != 0 || device == 0 {
+        fail runtime_err("NVML initialization failed for GPU $index")
+    }
+    NvmlHandle {
+        lib, device, shutdown,
+        util: nvml_symbol(lib, c"nvmlDeviceGetUtilizationRates")?,
+        memory: nvml_symbol(lib, c"nvmlDeviceGetMemoryInfo")?,
+        clock: nvml_symbol(lib, c"nvmlDeviceGetClockInfo")?,
+        temperature: nvml_symbol(lib, c"nvmlDeviceGetTemperature")?,
+        power: nvml_symbol(lib, c"nvmlDeviceGetPowerUsage")?,
+        pstate: nvml_symbol(lib, c"nvmlDeviceGetPerformanceState")?,
+        throttle: nvml_symbol(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons")?,
+    }
+}
+
+priv fn nvml_close(s: NvmlHandle) needs { NvmlApi } {
+    let _ = NvmlApi.lifecycle(s.shutdown)
+    let _ = NvmlApi.close(s.lib)
+}
+
+@derive(Copy)
+pub struct HostNvmlSample {
+    pub mono_ns: i64
+    pub gpu_pct: u32
+    pub mem_busy_pct: u32
+    pub vram_mib: u64
+    pub core_mhz: u32
+    pub mem_mhz: u32
+    pub temp_c: u32
+    pub power_mw: u32
+    pub pstate: u32
+    pub throttle_mask: u64
+    pub probe_ns: i64
+}
+
+priv fn empty_nvml() -> HostNvmlSample {
+    HostNvmlSample {
+        mono_ns: 0, gpu_pct: 0, mem_busy_pct: 0, vram_mib: 0, core_mhz: 0, mem_mhz: 0,
+        temp_c: 0, power_mw: 0, pstate: 0, throttle_mask: 0, probe_ns: 0,
+    }
+}
+
+priv fn decode_nvml(raw: HostNvmlSample) -> NvmlSample {
+    NvmlSample {
+        mono_ns: raw.mono_ns, gpu_pct: raw.gpu_pct, mem_busy_pct: raw.mem_busy_pct,
+        vram_mib: raw.vram_mib, core_mhz: raw.core_mhz, mem_mhz: raw.mem_mhz,
+        temp_c: raw.temp_c, power_w: raw.power_mw.to_f64() / 1000.0, pstate: raw.pstate,
+        throttle_mask: raw.throttle_mask, probe_ns: raw.probe_ns,
+    }
+}
+
+priv fn nvml_read(s: NvmlHandle) -> NvmlSample needs { NvmlApi } fails { DevError } {
+    let util = NvmlUtil {}
+    let memory = NvmlMemory {}
+    let sample = empty_nvml()
+    let start = std.perf.now_ns()
+    if NvmlApi.util(s.util, s.device, mut util) != 0 ||
+       NvmlApi.memory(s.memory, s.device, mut memory) != 0 ||
+       NvmlApi.sensor(s.clock, s.device, 0, mut sample.core_mhz) != 0 ||
+       NvmlApi.sensor(s.clock, s.device, 2, mut sample.mem_mhz) != 0 ||
+       NvmlApi.sensor(s.temperature, s.device, 0, mut sample.temp_c) != 0 ||
+       NvmlApi.value(s.power, s.device, mut sample.power_mw) != 0 ||
+       NvmlApi.value(s.pstate, s.device, mut sample.pstate) != 0 ||
+       NvmlApi.mask(s.throttle, s.device, mut sample.throttle_mask) != 0 {
+        fail runtime_err("NVML read failed")
+    }
+    sample.mono_ns = start.to_i64()
+    sample.gpu_pct = util.gpu
+    sample.mem_busy_pct = util.memory
+    sample.vram_mib = memory.used >> 20
+    sample.probe_ns = (std.perf.now_ns() - start).to_i64()
+    decode_nvml(sample)
+}
+
+// Keep the raw foreign call capability at the program root. Workers may only
+// request NVML operations with the entry points validated during open.
+pub shareable service NvmlWorker {
+    fn open(index: u32) -> NvmlHandle fails { DevError }
+    fn close(handle: NvmlHandle)
+    fn read(handle: NvmlHandle) -> NvmlSample fails { DevError }
+}
+
+priv layer LiveNvml: NvmlWorker needs { NvmlApi } {
+    fn open(index: u32) -> NvmlHandle fails { DevError } { nvml_open(index)? }
+    fn close(handle: NvmlHandle) { nvml_close(handle) }
+    fn read(handle: NvmlHandle) -> NvmlSample fails { DevError } { nvml_read(handle)? }
+}
+
+pub linear struct NvmlSampler { priv handle: NvmlHandle }
+
+pub fn NvmlSampler.open(index: u32 = 0) -> NvmlSampler needs { NvmlWorker } fails { DevError } {
+    NvmlSampler { handle: NvmlWorker.open(index)? }
+}
+
+pub fn NvmlSampler.close(move s: NvmlSampler) needs { NvmlWorker } {
+    let NvmlSampler { handle } = move s
+    NvmlWorker.close(handle)
+}
+
+pub fn NvmlSampler.read(s: NvmlSampler) -> NvmlSample needs { NvmlWorker } fails { DevError } {
+    NvmlWorker.read(s.handle)?
+}

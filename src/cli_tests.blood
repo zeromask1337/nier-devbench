@@ -94,8 +94,7 @@ test "cli measurement excludes warmup and post-window presents" {
 }
 
 test "cli abba order comparison cleanup counters and interruption" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
-              LiveCompanionReader, LiveSessionRuntime } {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let root = tmp.path()
@@ -151,7 +150,7 @@ test "cli abba order comparison cleanup counters and interruption" {
             { mut _manager => stops += 1; .Err(runtime_err("stop failed")) },
             { _keep => releases += 1; .Err(runtime_err("release failed")) }) else { fail runtime_err("Expected interruption") }
         assert e.message == "interrupted" && stops == 5 && releases == 2
-    }
+    } }
 }
 
 test "cli abba keeps Steam and saves unmatched samples without a comparison" {
@@ -210,8 +209,7 @@ test "cli releases Steam on failed launch and reports cleanup failures after suc
 }
 
 test "cli compare dispatch reads two run paths in text and JSON modes" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
-              LiveCompanionReader, LiveSessionRuntime } {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
         provide { std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/before")?
             std.sys.write_text("/before/summary.json", r#"{"results":[{"location":"park","fps":50}]}"#)?
@@ -223,12 +221,11 @@ test "cli compare dispatch reads two run paths in text and JSON modes" {
             let table = dispatch(parse_command(["compare", "/before", "/after.json"])?)?
             assert table == format_compare_report(report) && table.contains("Geomean FPS")
         }
-    }
+    } }
 }
 
 test "cli diff and report dispatch" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
-              LiveCompanionReader, LiveSessionRuntime } {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let png = tmp.join("shot.png")?
@@ -245,12 +242,11 @@ test "cli diff and report dispatch" {
         assert dispatch(parse_command(["report", tmp.path(), "--out", html.clone()])?)? == html
         let page = std.sys.Fs.read_text(html)?
         assert page.contains("data:image/png;base64,") && page.contains("PSNR ∞")
-    }
+    } }
 }
 
 test "cli analyze dispatch across saved bursts logs and frames" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlWorker, std.tasks.PoolTasks,
-              LiveCompanionReader, LiveSessionRuntime } {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
         provide { std.sys.MemFs } {
             park_fixture()?
             std.sys.write_text("/captures/park.done", "ok")?
@@ -273,7 +269,7 @@ test "cli analyze dispatch across saved bursts logs and frames" {
             assert frames.get("count")?.as_u64() == .Some(2)
             assert frames.get("first_frame")?.as_u64() == .Some(11) && frames.get("last_frame")?.as_u64() == .Some(12)
         }
-    }
+    } }
 }
 
 test "cli rejected capture cleans up both temporary files" {

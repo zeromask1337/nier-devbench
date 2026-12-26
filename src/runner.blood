@@ -520,7 +520,7 @@ pub fn latest_frame(prof_dir: str) -> Option<PresentFrame> needs { std.sys.Fs, H
 // Keep the grab, focus query and XTest event on the same connection. The
 // window and PID are pinned together on the first successful query.
 pub struct GameWindow {
-    priv handle: u64
+    priv handle: X11Connection
     priv server_pid: u64
     priv gs_unit: str
     priv game_unit: str
@@ -530,38 +530,23 @@ pub struct GameWindow {
 
 pub service WindowIO {
     fn owned(pid: u64, unit: str) -> bool
-    fn query(handle: u64) -> HostX11Focus
-    fn grab(handle: u64) fails { DevError }
-    fn ungrab(handle: u64) fails { DevError }
-    fn key(handle: u64, name: str, down: i32) fails { DevError }
+    fn query(handle: X11Connection) -> HostX11Focus
+    fn grab(handle: X11Connection) fails { DevError }
+    fn ungrab(handle: X11Connection) fails { DevError }
+    fn key(handle: X11Connection, name: str, down: i32) fails { DevError }
     fn frame(dir: str) -> Option<PresentFrame> fails { DevError }
 }
 
-pub layer LiveWindowIO: WindowIO needs { std.sys.Fs, HostBridge } {
+pub layer LiveWindowIO: WindowIO needs { std.sys.Fs, HostBridge, X11Api, std.Unsafe } {
     fn owned(pid: u64, unit: str) -> bool { is_pid_owned(pid, unit) }
-    fn query(handle: u64) -> HostX11Focus {
-        let focus = HostX11Focus { valid: 0, wid: 0, pid: 0, width: 0, height: 0, is_nier_class: 0 }
-        if HostBridge.x11_query_focus(handle, mut focus) != 0 { focus.valid = 0 }
-        focus
-    }
-    fn grab(handle: u64) fails { DevError } {
-        if HostBridge.x11_grab(handle) != 0 { fail runtime_err("Cannot grab Gamescope X server") }
-    }
-    fn ungrab(handle: u64) fails { DevError } {
-        if HostBridge.x11_ungrab_sync(handle) != 0 { fail runtime_err("Cannot ungrab Gamescope X server") }
-    }
-    fn key(handle: u64, name: str, down: i32) fails { DevError } {
-        provide { std.mem.Arena } {
-            let code = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail value_err("Invalid key") }
-            let rc = HostBridge.x11_key_event(handle, code, down)
-            if rc == -2 { fail value_err(name) }
-            if rc != 0 { fail runtime_err("XTest input failed") }
-        }
-    }
+    fn query(handle: X11Connection) -> HostX11Focus { x11_query_focus(handle) }
+    fn grab(handle: X11Connection) fails { DevError } { x11_grab(handle)? }
+    fn ungrab(handle: X11Connection) fails { DevError } { x11_ungrab(handle)? }
+    fn key(handle: X11Connection, name: str, down: i32) fails { DevError } { x11_key_event(handle, name, down)? }
     fn frame(dir: str) -> Option<PresentFrame> fails { DevError } { latest_frame(dir)? }
 }
 
-pub fn GameWindow.open(session: SessionInfo) -> GameWindow needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
+pub fn GameWindow.open(session: SessionInfo) -> GameWindow needs { std.sys.Fs, std.sys.Env, X11Api } fails { DevError } {
     let display = private_display(session.display.clone() ?? "", std.sys.Env.var("DISPLAY") ?? "")?
     let gs_unit = scope_name(session.id, "gs")?
     let game_unit = scope_name(session.id, "game")?
@@ -569,15 +554,14 @@ pub fn GameWindow.open(session: SessionInfo) -> GameWindow needs { std.sys.Fs, s
     if !is_pid_owned(server_pid, gs_unit) { fail runtime_err("Private Gamescope process is gone") }
     provide { std.mem.Arena } {
         let name = std.ffi.CStr.from_str(display) catch { std.Malformed { .. } => fail value_err("Invalid X display") }
-        let handle = HostBridge.x11_open(name)
-        if handle == 0 { fail runtime_err("Cannot open private Gamescope X display") }
+        let handle = x11_open(name)?
         GameWindow { handle, server_pid, gs_unit, game_unit }
     }
 }
 
-pub fn GameWindow.close(mut window: GameWindow) needs { HostBridge } {
-    HostBridge.x11_close(window.handle)
-    window.handle = 0
+pub fn GameWindow.close(mut window: GameWindow) needs { X11Api } {
+    x11_close(window.handle)
+    window.handle = X11Connection {}
 }
 
 pub fn GameWindow.geometry(mut window: GameWindow) -> Option<(u64, u64)> needs { WindowIO } fails { DevError } {
@@ -594,11 +578,10 @@ pub fn GameWindow.geometry(mut window: GameWindow) -> Option<(u64, u64)> needs {
 }
 
 priv fn key_event(mut window: GameWindow, name: str, down: i32) needs { WindowIO } fails { DevError } {
-    let handle = window.handle
-    WindowIO.grab(handle)?
-    defer WindowIO.ungrab(handle)?
+    WindowIO.grab(window.handle)?
+    defer WindowIO.ungrab(window.handle)?
     if window.geometry()?.is_none() { fail runtime_err("Private game window lost focus. Input cancelled.") }
-    WindowIO.key(handle, name, down)?
+    WindowIO.key(window.handle, name, down)?
 }
 
 pub fn GameWindow.tap(mut window: GameWindow, name: str) needs { WindowIO, std.sys.Clock } fails { DevError } {
@@ -764,10 +747,10 @@ priv fn navigate(mut session: SessionInfo, mut window: GameWindow, opts: Bootstr
 }
 
 pub fn bootstrap(mut session: SessionInfo, opts: BootstrapOptions)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, HostBridge, CompanionReader } fails { DevError } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, X11Api, WindowIO, CompanionReader } fails { DevError } {
     let window = GameWindow.open(session)?
     defer window.close()
-    provide { LiveWindowIO } { navigate(mut session, mut window, opts)? }
+    navigate(mut session, mut window, opts)?
 }
 
 priv fn detach_runner(move child: std.sys.IoChild) -> u64 needs { std.sys.Process } fails { DevError } {
@@ -851,7 +834,7 @@ priv fn spawn_scope(session: SessionInfo, role: str, launch: RunnerCommand) -> u
     detach_runner(move child)?
 }
 
-priv fn log_display(text: str, host: str) -> Option<str> needs { HostBridge } fails { DevError } {
+priv fn log_display(text: str, host: str) -> Option<str> needs { X11Api } fails { DevError } {
     if !text.contains("vblank:") { return .None }
     let chunks = text.split("Starting Xwayland on :")
     let candidate = ""
@@ -865,7 +848,7 @@ priv fn log_display(text: str, host: str) -> Option<str> needs { HostBridge } fa
     let display = private_display(candidate, host)?
     provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(display) catch { std.Malformed { .. } => fail value_err("Invalid display") }
-        if HostBridge.x11_probe_display(cs) == 0 { return .None }
+        if !x11_probe_display(cs) { return .None }
     }
     .Some(move display)
 }
@@ -880,9 +863,8 @@ priv fn launch_gamescope(session: SessionInfo, paths: RunnerPaths, fd: i32) -> u
 }
 
 priv fn start_gamescope(mut session: SessionInfo, paths: RunnerPaths)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
-    let fds = Vec.filled<i32>(2, -1)
-    if HostBridge.pipe(mut fds) != 0 { fail io_err("Cannot open Gamescope ready pipe") }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, HostBridge, X11Api } fails { DevError } {
+    let fds = host_ready_pipe()?
     let reader = fds[0]
     defer close_runner_fd(reader)
     session.gamescope_pid = .Some(launch_gamescope(session, paths, fds[1])?)
@@ -890,7 +872,7 @@ priv fn start_gamescope(mut session: SessionInfo, paths: RunnerPaths)
     let host = std.sys.Env.var("DISPLAY") ?? ""
     let buf = Vec.filled<u8>(1024, 0)
     while runner_ms() - start < 25000 {
-        let n = HostBridge.poll_read(reader, 200, mut buf, std.ffi.CSize.from_u64(1024))
+        let n = host_poll_read(reader, 200, mut buf)
         if n > 0 {
             let raw = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch {
                 std.Malformed { .. } => fail runtime_err("Invalid Gamescope ready message")
@@ -963,9 +945,8 @@ pub service SessionRuntime {
     fn stop(unit: str, child: u64) fails { DevError }
 }
 
-// At the application root provide std.sys.Host, HostBridge, std.sys.ProcSys,
-// a CompanionReader (or NoCompanionReader), and LiveSessionRuntime.
-pub layer LiveSessionRuntime: SessionRuntime needs { std.sys.ProcSys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, HostBridge, CompanionReader } {
+// Wire the live session under the root runtime together with the private display bindings.
+pub layer LiveSessionRuntime: SessionRuntime needs { std.sys.ProcSys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, HostBridge, X11Api, WindowIO, CompanionReader } {
     fn audio_start(mut audio: AudioSinkGuard) fails { DevError } { audio.start()? }
     fn audio_stop(mut audio: AudioSinkGuard) fails { DevError } { audio.stop()? }
     fn steam(paths: RunnerPaths) fails { DevError } { ensure_steam(paths)? }

@@ -319,16 +319,16 @@ priv layer ScriptedScreen: WindowIO, CompanionReader, ScreenControl {
     fn reset(s: ScreenScript) { script.with_mutex { mut v => v = s.clone() } }
     fn read() -> ScreenScript { script.with_mutex { mut v => v.clone() } }
     fn owned(pid: u64, _unit: str) -> bool { script.with_mutex { mut v => pid == 70 || v.owned } }
-    fn query(_handle: u64) -> HostX11Focus {
+    fn query(_handle: X11Connection) -> HostX11Focus {
         script.with_mutex { mut v =>
             v.queries += 1
             HostX11Focus { valid: if v.valid { 1 } else { 0 }, wid: if v.queries > v.mismatch_after { 42 } else { 41 },
                 pid: 60, width: 2560, height: 1440, is_nier_class: 1 }
         }
     }
-    fn grab(_handle: u64) { script.with_mutex { mut v => v.grabbed = true } }
-    fn ungrab(_handle: u64) { script.with_mutex { mut v => v.grabbed = false; v.ungrabs += 1 } }
-    fn key(_handle: u64, name: str, down: i32) fails { DevError } {
+    fn grab(_handle: X11Connection) { script.with_mutex { mut v => v.grabbed = true } }
+    fn ungrab(_handle: X11Connection) { script.with_mutex { mut v => v.grabbed = false; v.ungrabs += 1 } }
+    fn key(_handle: X11Connection, name: str, down: i32) fails { DevError } {
         script.with_mutex { mut v =>
             if !v.grabbed { fail runtime_err("XTest called outside server grab") }
             v.events += 1
@@ -350,7 +350,7 @@ priv layer ScriptedScreen: WindowIO, CompanionReader, ScreenControl {
 }
 
 priv fn fixture_window() -> GameWindow {
-    GameWindow { handle: 1, server_pid: 70, gs_unit: "gs", game_unit: "game" }
+    GameWindow { handle: X11Connection {}, server_pid: 70, gs_unit: "gs", game_unit: "game" }
 }
 
 test "runner startup stall and frozen swapchain never send input" {
@@ -572,20 +572,20 @@ test "runner verifies protected files on stop and rejects invalid settings" {
 }
 
 test "runner production services can stop an empty session and validate input offline" {
-    provide { std.sys.Host, HostBridge, std.sys.ProcSys, NoCompanionReader, LiveSessionRuntime } {
+    provide { std.Unsafe } { provide { std.sys.Host, HostBridge, std.sys.ProcSys, X11Api,
+                                     LiveWindowIO, NoCompanionReader, LiveSessionRuntime } {
         let t = std.r#test.TempDir.new()?
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
         let manager = SessionManager { paths: RunnerPaths { state_root: root.clone() } }
         assert !manager.stop(true)?.active
         assert (try manager.start("stock", StartOptions { retries: -1 })).is_err()
-    }
+    } }
 }
 
 test "runner detached subprocess inherits ready descriptor and releases it on exit" {
     provide { std.sys.Host, HostBridge, std.sys.ProcSys } {
-        let fds = Vec.filled<i32>(2, -1)
-        assert HostBridge.pipe(mut fds) == 0
+        let fds = host_ready_pipe()?
         let reader = fds[0]
         let writer = fds[1]
         defer close_runner_fd(reader)
@@ -598,7 +598,7 @@ test "runner detached subprocess inherits ready descriptor and releases it on ex
             detach_runner(move child)?
         }
         let buf = Vec.filled<u8>(1024, 0)
-        let n = HostBridge.poll_read(reader, 2000, mut buf, std.ffi.CSize.from_u64(1024))
+        let n = host_poll_read(reader, 2000, mut buf)
         reap_scope(pid)?
         assert n > 0
         assert private_display(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()])?, ":0")? == ":123"

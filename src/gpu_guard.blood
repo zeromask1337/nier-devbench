@@ -15,41 +15,6 @@ pub struct NvmlSample {
     probe_ns: i64 = 0
 }
 
-pub linear struct NvmlSampler { priv handle: u64 }
-
-pub fn NvmlSampler.open(index: u32 = 0) -> NvmlSampler needs { HostBridge } fails { DevError } {
-    let handle = HostBridge.nvml_open(index)
-    if handle == 0 { fail runtime_err("NVML initialization failed for GPU $index") }
-    NvmlSampler { handle }
-}
-
-pub fn NvmlSampler.close(move s: NvmlSampler) needs { HostBridge } {
-    let NvmlSampler { handle } = move s
-    HostBridge.nvml_close(handle)
-}
-
-pub fn NvmlSampler.read(s: NvmlSampler) -> NvmlSample needs { HostBridge } fails { DevError } {
-    let raw = empty_nvml()
-    if HostBridge.nvml_read(s.handle, mut raw) != 0 { fail runtime_err("NVML read failed") }
-    decode_nvml(raw)
-}
-
-priv fn empty_nvml() -> HostNvmlSample {
-    HostNvmlSample {
-        mono_ns: 0, gpu_pct: 0, mem_busy_pct: 0, vram_mib: 0, core_mhz: 0, mem_mhz: 0,
-        temp_c: 0, power_mw: 0, pstate: 0, throttle_mask: 0, probe_ns: 0,
-    }
-}
-
-priv fn decode_nvml(raw: HostNvmlSample) -> NvmlSample {
-    NvmlSample {
-        mono_ns: raw.mono_ns, gpu_pct: raw.gpu_pct, mem_busy_pct: raw.mem_busy_pct,
-        vram_mib: raw.vram_mib, core_mhz: raw.core_mhz, mem_mhz: raw.mem_mhz,
-        temp_c: raw.temp_c, power_w: raw.power_mw.to_f64() / 1000.0, pstate: raw.pstate,
-        throttle_mask: raw.throttle_mask, probe_ns: raw.probe_ns,
-    }
-}
-
 @derive(std.Json, std.Eq)
 pub struct PmonEntry { pid: i64, sm: i64, mem: i64, command: str }
 
@@ -267,39 +232,25 @@ pub fn warmup_gpu(seconds: f64, sample_interval_s: f64 = 0.5) -> WarmupReport
     report
 }
 
-// HostBridge also exposes non-shareable resources. Bind just the NVML functions
-// for the shareable probe layer. Only reads run on worker threads.
-pub shareable extern service NvmlWorker {
-    fn open(index: u32) -> u64 = "devbench_nvml_open"
-    fn close(handle: u64) = "devbench_nvml_close"
-    fn read(handle: u64, mut out: HostNvmlSample) -> i32 = "devbench_nvml_read"
-}
-
 pub struct GpuDevice { ignore_pids: Vec<i64> = [], index: u32 = 0 }
 
-priv struct ProbeContext { handle: u64, device: GpuDevice }
-
-priv fn start_gpu(device: GpuDevice) -> ProbeContext needs { NvmlWorker } fails { DevError } {
-    let handle = NvmlWorker.open(device.index)
-    if handle == 0 { fail runtime_err("NVML initialization failed for GPU ${device.index}") }
-    ProbeContext { handle, device: device.clone() }
+priv fn start_gpu(state: GpuDevice) -> NvmlHandle needs { NvmlWorker } fails { DevError } {
+    NvmlWorker.open(state.index)?
 }
 
-priv fn stop_gpu(ctx: ProbeContext) needs { NvmlWorker } {
-    NvmlWorker.close(ctx.handle)
+priv fn stop_gpu(handle: NvmlHandle) needs { NvmlWorker } {
+    NvmlWorker.close(handle)
 }
 
 /// Provide LiveGpuProbe(move device) under HostBridge, NvmlWorker, std.sys.Host
 /// and std.tasks.PoolTasks. The layer owns one NVML session across windows.
 pub layer LiveGpuProbe(move state: GpuDevice): GpuProbe
     needs { NvmlWorker, std.sys.Fs, std.sys.Process } fails { DevError } {
-    let ctx: ProbeContext = start_gpu(state)?
-    defer stop_gpu(ctx)
+    let handle: NvmlHandle = start_gpu(state)?
+    defer stop_gpu(handle)
     fn sample(full: bool) -> GateSampleReport fails { DevError } {
-        let active = if full { sample_pmon(ctx.device.ignore_pids, ctx.device.index.to_i64())? } else { Vec.new<PmonEntry>() }
-        let raw = empty_nvml()
-        if NvmlWorker.read(ctx.handle, mut raw) != 0 { fail runtime_err("NVML read failed") }
-        validate_sample(decode_nvml(raw), active, active_compilers()?)
+        let active = if full { sample_pmon(state.ignore_pids, state.index.to_i64())? } else { Vec.new<PmonEntry>() }
+        validate_sample(NvmlWorker.read(handle)?, active, active_compilers()?)
     }
 }
 
