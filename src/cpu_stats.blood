@@ -1,0 +1,158 @@
+namespace devbench
+
+@derive(std.Json)
+pub struct ThreadCpuBucket {
+    pub ms_per_frame: f64 = 0.0
+    pub util_pct: f64 = 0.0
+    pub cpu_ms: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ThreadCpuDetail {
+    pub tid: u64
+    pub comm: str
+    pub ms_per_frame: f64
+    pub util_pct: f64
+    pub cpu_ms: f64
+}
+
+@derive(std.Json)
+pub struct CpuWindowStats {
+    pub pid: u64 = 0
+    pub main: ThreadCpuBucket = ThreadCpuBucket {}
+    pub render: ThreadCpuBucket = ThreadCpuBucket {}
+    pub dxvk_cs: ThreadCpuBucket = ThreadCpuBucket {}
+    pub total: ThreadCpuBucket = ThreadCpuBucket {}
+    @std.Json(omit_empty) pub top_threads: Vec<ThreadCpuDetail> = []
+}
+
+pub struct CpuSnapshot {
+    pub pid: u64
+    pub mono_ns: i64
+    pub threads: Map<u64, (str, u64)>
+}
+
+pub fn parse_proc_stat_ticks(stat_line: str) -> Option<(str, u64)> {
+    // comm can contain spaces and unbalanced parentheses. Field 3 is the state.
+    let open = stat_line.find("(") ?? stat_line.len()
+    let close = stat_line.rfind(")") ?? 0
+    if close <= open || close + 1 >= stat_line.len() || !std.text.is_ascii_space(stat_line.byte(close + 1)) {
+        return .None
+    }
+    let fields = stat_line[close + 1..stat_line.len()].split_whitespace()
+    if fields.len() < 13 { return .None }
+    let user = std.num.parse_u64(fields[11]) catch { _ => return .None }
+    let system = std.num.parse_u64(fields[12]) catch { _ => return .None }
+    if user > std.u64.MAX - system { return .None }
+    .Some((stat_line[open + 1..close].clone(), user + system))
+}
+
+priv fn mentions_game(pid: u64) -> bool needs { std.sys.Fs } {
+    for name in ["comm", "cmdline"] {
+        let text = std.sys.Fs.read_text("/proc/$pid/$name") ?? ""
+        if to_lower_ascii(text).contains("nierautomata") { return true }
+    }
+    false
+}
+
+pub fn find_game_pid(session: SessionInfo) -> Option<u64> needs { std.sys.Fs } {
+    if session.pid is .Some(pid) && mentions_game(pid) { return .Some(pid) }
+    let unit = scope_name(session.id, "game") ?? ""
+    if !unit.is_empty() {
+        for pid in scope_members(unit) ?? [] {
+            if mentions_game(pid) { return .Some(pid) }
+        }
+    }
+    session.pid
+}
+
+pub fn snapshot_process_cpu(pid: u64, mono_ns: i64, proc_root: str = "/proc") -> CpuSnapshot
+    needs { std.sys.Fs } {
+    let dir = "$proc_root/$pid/task"
+    let tasks = std.sys.Fs.list(dir) ?? []
+    let threads = Map.with_capacity<u64, (str, u64)>(tasks.len())
+    for task in tasks {
+        let tid = std.num.parse_u64(task.name) ?? 0
+        if tid == 0 { continue }
+        // Threads can disappear between readdir and stat. The kernel also
+        // supplies comm in stat, so most samples only need one file per task.
+        let line = std.sys.Fs.read_text("$dir/$tid/stat") ?? ""
+        let .Some((comm, ticks)) = parse_proc_stat_ticks(line) else { continue }
+        let name = if comm.is_empty() { (std.sys.Fs.read_text("$dir/$tid/comm") ?? "").trim_end() }
+            else { comm.clone() }
+        threads.insert(tid, (name, ticks))
+    }
+    CpuSnapshot { pid, mono_ns, threads }
+}
+
+priv fn ThreadCpuBucket.add(mut bucket: ThreadCpuBucket, detail: ThreadCpuDetail) {
+    bucket.cpu_ms += detail.cpu_ms
+    bucket.ms_per_frame += detail.ms_per_frame
+    bucket.util_pct += detail.util_pct
+}
+
+priv fn render_thread(name: str) -> bool {
+    name.contains("render") || name == "dxvk-submit" || name == "dxvk-queue"
+}
+
+// Threads are in descending CPU order. A Wine launcher can be idle for the
+// entire window, leaving the game threads with only the executable name.
+priv fn cpu_main_tid(pid: u64, threads: Vec<ThreadCpuDetail>) -> u64 {
+    let named = 0u64
+    let game = 0u64
+    for thread in threads {
+        if thread.tid == pid { return pid }
+        let name = to_lower_ascii(thread.comm)
+        if named == 0 && name == "main" { named = thread.tid }
+        if game == 0 && name.contains("nierautomata") && !render_thread(name) && !name.starts_with("dxvk-cs") {
+            game = thread.tid
+        }
+    }
+    if named != 0 { named } else { game }
+}
+
+pub fn compute_cpu_stats(before: CpuSnapshot, after: CpuSnapshot, frames: u64, duration_s: f64,
+    clk_tck: f64 = 100.0) -> Option<CpuWindowStats> {
+    // A missing baseline would count the entire process lifetime as new work.
+    if before.pid != after.pid || before.threads.is_empty() || after.threads.is_empty() || frames == 0 ||
+        !is_finite_f64(duration_s) || duration_s <= 0.0 || !is_finite_f64(clk_tck) || clk_tck <= 0.0 {
+        return .None
+    }
+    let stats = CpuWindowStats { pid: after.pid }
+    let has_render_thread = false
+    for i in 0..after.threads.len() {
+        let tid = after.threads.keys_view()[i]
+        let (comm, ticks) = after.threads.values_view()[i]
+        let start = if before.threads.get_view(tid) is .Some(prior) { prior.1 } else { 0u64 }
+        // An explicitly named idle render thread still rules out guessing a
+        // different thread from the ranking.
+        if render_thread(to_lower_ascii(comm)) { has_render_thread = true }
+        if ticks <= start { continue }
+        let cpu_ms = (ticks - start).to_f64() * 1000.0 / clk_tck
+        let detail = ThreadCpuDetail { tid, comm: comm.clone(), cpu_ms,
+            ms_per_frame: cpu_ms / frames.to_f64(), util_pct: 100.0 * (cpu_ms / 1000.0) / duration_s }
+        stats.total.add(detail)
+        stats.top_threads.push(move detail)
+    }
+    stats.top_threads.sort_by { a, b =>
+        if a.cpu_ms == b.cpu_ms { a.tid.cmp(b.tid) } else { b.cpu_ms.cmp(a.cpu_ms) }
+    }
+    let main_tid = cpu_main_tid(after.pid, stats.top_threads)
+    let game: Option<u64> = .None
+    let wine: Option<u64> = .None
+    for i in 0..stats.top_threads.len() {
+        let thread = stats.top_threads[i]
+        let name = to_lower_ascii(thread.comm)
+        if thread.tid == main_tid { stats.main.add(thread) }
+        else if name.starts_with("dxvk-cs") { stats.dxvk_cs.add(thread) }
+        else if render_thread(name) { stats.render.add(thread) }
+        else if game.is_none() && name.contains("nierautomata") { game = .Some(i) }
+        else if wine.is_none() && name.contains("wine") { wine = .Some(i) }
+    }
+    if !has_render_thread {
+        if game is .Some(i) { stats.render.add(stats.top_threads[i]) }
+        else if wine is .Some(i) { stats.render.add(stats.top_threads[i]) }
+    }
+    stats.top_threads.truncate(6)
+    .Some(move stats)
+}

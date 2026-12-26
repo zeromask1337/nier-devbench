@@ -87,6 +87,7 @@ priv layer ScriptedGpu(move script: Vec<str>): GpuProbe {
         if i >= script.len() { fail runtime_err("Unexpected sample") }
         match script[i] {
             "desktop" => validate_sample(good_gpu(), gpu_desktop()),
+            "competitor" => validate_sample(good_gpu(), gpu_desktop("other-game")),
             "compiler" => validate_sample(good_gpu(), [], ["112 clang"]),
             "clean" => validate_sample(good_gpu()),
             _ => fail runtime_err("Probe failed"),
@@ -159,7 +160,10 @@ priv layer PeriodicGpu(move mode: str): GpuProbe, ProbeSignal {
         if full { return validate_sample(good_gpu()) }
         signal.notify_all()
         if mode == "broken" { fail runtime_err("Monitoring failed") }
-        if count.fetch_add(1, .SeqCst) == 0 { return validate_sample(good_gpu(), [], ["112 clang"]) }
+        if count.fetch_add(1, .SeqCst) == 0 {
+            if mode == "desktop" { return validate_sample(good_gpu(), gpu_desktop("Hyprland")) }
+            return validate_sample(good_gpu(), [], ["112 clang"])
+        }
         validate_sample(good_gpu())
     }
     fn wait() -> bool { signal.wait_timeout(2000000000) }
@@ -243,4 +247,111 @@ test "gpu NVML sample keeps units and full throttle mask" {
     assert sample.power_w == 145.125
     assert sample.throttle_mask == 0x100000000
     assert sample.mono_ns == 12123001 && sample.probe_ns == 101
+}
+
+priv layer ThermalGpu(move readings: Vec<(u32, u32)>): GpuProbe {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn sample(full: bool) -> GateSampleReport fails { DevError } {
+        let i = count.fetch_add(1, .SeqCst)
+        if full || i >= readings.len() { fail runtime_err("Unexpected warm-up probe") }
+        let (core_mhz, temp_c) = readings[i]
+        validate_sample(NvmlSample { core_mhz, temp_c, ..good_gpu() })
+    }
+}
+
+test "gpu warm-up validates timing and skips disabled probes" {
+    provide { std.sys.Clock.Test, ThermalGpu([]) } {
+        for bad in [-0.5f64, std.f64.NAN, std.f64.INFINITY] {
+            assert ((try warmup_gpu(bad)).err() ?? runtime_err("")).kind == "ValueError"
+            assert ((try warmup_gpu(0.0, bad)).err() ?? runtime_err("")).kind == "ValueError"
+            assert (try GpuGate.new(1, 0.0, 0.35, "", .Some(bad))).is_err()
+        }
+        assert (try warmup_gpu(1.0, 0.0)).is_err()
+        let report = warmup_gpu(0.0)?
+        assert report.stabilized && report.samples == 0 && report.elapsed_s == 0.0
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+test "gpu warm-up tracks extrema and stability of only the final three samples" {
+    provide { std.sys.Clock.Test, ThermalGpu([(1442, 67), (1410, 74), (1440, 76), (1429, 75)]) } {
+        let report = warmup_gpu(1.25)?
+        assert std.sys.Clock.Test.reading() == 1250000000
+        assert report.requested_s == 1.25 && report.elapsed_s == 1.25 && report.samples == 4
+        assert report.start_core_mhz == 1442 && report.end_core_mhz == 1429
+        assert report.min_core_mhz == 1410 && report.max_core_mhz == 1442
+        assert report.start_temp_c == 67 && report.end_temp_c == 75
+        assert report.min_temp_c == 67 && report.max_temp_c == 76 && report.stabilized
+        assert std.json.decode<WarmupReport>(std.json.encode(report))?.stabilized
+    }
+}
+
+test "gpu warm-up bounds unstable waits and compares two samples for short runs" {
+    provide { std.sys.Clock.Test, ThermalGpu([(1450, 70), (1420, 72)]) } {
+        let report = warmup_gpu(0.1)?
+        assert report.samples == 2 && report.stabilized && report.elapsed_s == 0.1
+    }
+    provide { std.sys.Clock.Test, ThermalGpu([(1450, 70), (1419, 70)]) } {
+        assert !warmup_gpu(0.5)?.stabilized
+    }
+    provide { std.sys.Clock.Test, ThermalGpu([(1450, 70), (1450, 73), (1450, 70)]) } {
+        assert !warmup_gpu(0.5, 0.25)?.stabilized
+        assert std.sys.Clock.Test.reading() == 500000000
+    }
+}
+
+test "gpu exhausted transient pre gate retries the window before measuring" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["desktop", "desktop", "clean", "clean"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let gate = GpuGate.new(1, 0.5, 60.0, tmp.join("bench")?)?
+        provide { std.sys.Clock.Test } {
+            let calls = 0u64
+            let window = gate.run_window() { => calls += 1; calls }?
+            assert window.ok && calls == 1 && window.attempts.len() == 2
+            assert !window.attempts[0].pre.ok && window.attempts[0].pre.history.len() == 2
+            assert window.attempts[0].retryable == .Some(true) && window.attempts[0].post.is_none()
+            assert std.sys.Clock.Test.reading() == 10500000000
+            assert can_bench(gate.lock, false)
+        }
+    }
+}
+
+test "gpu post failures use capped whole window delays and stop on exhaustion" {
+    let script = Vec.new<str>()
+    for _ in 0..6u64 { script.push("clean"); script.push("desktop") }
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(move script) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let gate = GpuGate.new()?
+        gate.lock = tmp.join("bench")?
+        provide { std.sys.Clock.Test } {
+            let times = Vec.new<u64>()
+            let window = gate.run_window() { => times.push(std.sys.Clock.Test.reading()); 1i64 }?
+            assert !window.ok && window.result.is_none() && window.attempts.len() == 6
+            assert times == [0u64, 10000000000, 22500000000, 37500000000, 52500000000, 67500000000]
+        }
+    }
+}
+
+test "gpu transient boundary uses custom window delay and non-desktop post stops immediately" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let gate = GpuGate.new(2, 0.0, 60.0, tmp.join("bench")?, .Some(3.0))?
+        provide { std.sys.Clock.Test, PeriodicGpu("desktop") } {
+            let calls = 0u64
+            let window = gate.run_window() { => calls += 1; calls }?
+            assert window.ok && window.result == .Some(2) && window.attempts.len() == 2
+            assert window.attempts[0].retryable == .Some(true)
+            assert !window.attempts[0].samples[0].ok
+            assert std.sys.Clock.Test.reading() == 3000000000
+        }
+        provide { std.sys.Clock.Test, ScriptedGpu(["clean", "competitor"]) } {
+            let window = gate.run_window() { => 1u64 }?
+            assert !window.ok && window.attempts.len() == 1
+            assert window.attempts[0].retryable == .Some(false)
+            assert std.sys.Clock.Test.reading() == 0
+        }
+    }
 }

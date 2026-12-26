@@ -204,6 +204,69 @@ pub shareable service GpuProbe {
     fn sample(full: bool) -> GateSampleReport fails { DevError }
 }
 
+@derive(std.Json)
+pub struct WarmupReport {
+    pub requested_s: f64
+    pub elapsed_s: f64
+    pub start_core_mhz: u32 = 0
+    pub end_core_mhz: u32 = 0
+    pub start_temp_c: u32 = 0
+    pub end_temp_c: u32 = 0
+    pub min_core_mhz: u32 = 0
+    pub max_core_mhz: u32 = 0
+    pub min_temp_c: u32 = 0
+    pub max_temp_c: u32 = 0
+    pub samples: u64 = 0
+    pub stabilized: bool = false
+}
+
+priv fn warmup_span(a: u32, b: u32, c: u32) -> u32 {
+    std.num.max(a, std.num.max(b, c)) - std.num.min(a, std.num.min(b, c))
+}
+
+pub fn warmup_gpu(seconds: f64, sample_interval_s: f64 = 0.5) -> WarmupReport
+    needs { GpuProbe, std.sys.Clock } fails { DevError } {
+    if !is_finite_f64(seconds) || seconds < 0.0 || seconds * 1.0e9 >= std.i64.MAX.to_f64() ||
+        !is_finite_f64(sample_interval_s) || sample_interval_s <= 0.0 {
+        fail value_err("Invalid GPU warm-up timing")
+    }
+    if seconds == 0.0 { return WarmupReport { requested_s: 0.0, elapsed_s: 0.0, stabilized: true } }
+
+    let duration = std.f64.ceil(seconds * 1.0e9).to_u64()
+    let interval = std.f64.ceil(std.num.min(seconds, sample_interval_s) * 1.0e9).to_u64()
+    let start = std.sys.Clock.now()
+    let first = GpuProbe.sample(false)?.sample
+    let report = WarmupReport {
+        requested_s: seconds, elapsed_s: 0.0, samples: 1,
+        start_core_mhz: first.core_mhz, end_core_mhz: first.core_mhz,
+        min_core_mhz: first.core_mhz, max_core_mhz: first.core_mhz,
+        start_temp_c: first.temp_c, end_temp_c: first.temp_c,
+        min_temp_c: first.temp_c, max_temp_c: first.temp_c,
+    }
+    // Duplicate the first reading until a third one is available.
+    let older = first
+    let previous = first
+    let elapsed = std.sys.Clock.now() - start
+    while elapsed < duration {
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(interval, duration - elapsed)))
+        let current = GpuProbe.sample(false)?.sample
+        report.samples += 1
+        report.min_core_mhz = std.num.min(report.min_core_mhz, current.core_mhz)
+        report.max_core_mhz = std.num.max(report.max_core_mhz, current.core_mhz)
+        report.min_temp_c = std.num.min(report.min_temp_c, current.temp_c)
+        report.max_temp_c = std.num.max(report.max_temp_c, current.temp_c)
+        report.stabilized = warmup_span(older.temp_c, previous.temp_c, current.temp_c) <= 2 &&
+            warmup_span(older.core_mhz, previous.core_mhz, current.core_mhz) <= 30
+        older = previous
+        previous = current
+        elapsed = std.sys.Clock.now() - start
+    }
+    report.end_core_mhz = previous.core_mhz
+    report.end_temp_c = previous.temp_c
+    report.elapsed_s = elapsed.to_f64() / 1.0e9
+    report
+}
+
 // HostBridge also exposes non-shareable resources. Bind just the NVML functions
 // for the shareable probe layer. Only reads run on worker threads.
 pub shareable extern service NvmlWorker {
@@ -276,22 +339,27 @@ pub fn GateWindow.evidence<T>(window: GateWindow<T>, tag: str, profile: bool = f
 }
 
 pub struct GpuGate {
-    retries: i64 = 3
+    retries: i64 = 5
     backoff: f64 = 0.5
     interval: f64 = 0.35
     lock: str = ""
+    window_backoff: f64 = 10.0
+    max_window_backoff: f64 = 15.0
 }
 
-pub fn GpuGate.new(retries: i64 = 3, backoff: f64 = 0.5, interval: f64 = 0.35, lock: str = "")
-    -> GpuGate fails { DevError } {
-    let gate = GpuGate { retries, backoff, interval, lock: lock.clone() }
+pub fn GpuGate.new(retries: i64 = 5, backoff: f64 = 0.5, interval: f64 = 0.35, lock: str = "",
+    window_backoff: Option<f64> = .None) -> GpuGate fails { DevError } {
+    let gate = GpuGate { retries, backoff, interval, lock: lock.clone(),
+        window_backoff: window_backoff ?? (if backoff == 0.0 { 0.0 } else { 10.0 }) }
     gate.check_timing()?
     gate
 }
 
 priv fn GpuGate.check_timing(g: GpuGate) fails { DevError } {
     if g.retries < 0 || !is_finite_f64(g.interval) || g.interval <= 0.0 ||
-        !is_finite_f64(g.backoff) || g.backoff < 0.0 {
+        !is_finite_f64(g.backoff) || g.backoff < 0.0 ||
+        !is_finite_f64(g.window_backoff) || g.window_backoff < 0.0 ||
+        !is_finite_f64(g.max_window_backoff) || g.max_window_backoff < 0.0 {
         fail value_err("Invalid GPU gate timing")
     }
 }
@@ -299,6 +367,13 @@ priv fn GpuGate.check_timing(g: GpuGate) fails { DevError } {
 priv fn GpuGate.pause(g: GpuGate, attempt: i64) needs { std.sys.Clock } {
     if attempt > 0 && g.backoff > 0.0 {
         let delay = g.backoff * std.f64.pow(2.0, (attempt - 1).to_f64())
+        std.sys.Clock.sleep(.{ ns: (delay * 1.0e9).to_i64() })
+    }
+}
+
+priv fn GpuGate.window_pause(g: GpuGate, attempt: i64) needs { std.sys.Clock } {
+    if attempt > 0 && g.window_backoff > 0.0 {
+        let delay = std.num.min(g.max_window_backoff, g.window_backoff + (attempt - 1).to_f64() * 2.5)
         std.sys.Clock.sleep(.{ ns: (delay * 1.0e9).to_i64() })
     }
 }
@@ -337,13 +412,16 @@ pub fn GpuGate.run_window<T>(g: GpuGate, measure: () -> T from { measure } fails
     let attempts = Vec.new<GateAttempt>()
     let attempt = 0i64
     loop {
-        g.pause(attempt)
+        g.window_pause(attempt)
         let lock = BenchLock.open(false, g.lock)?
         defer lock.close()
         let pre = g.pre_window()?
         if !pre.ok {
-            attempts.push(GateAttempt { ok: false, pre })
-            break
+            let retry = pre.retryable
+            attempts.push(GateAttempt { ok: false, pre, retryable: .Some(retry) })
+            if !retry || attempt == g.retries { break }
+            attempt += 1
+            continue
         }
         let stop = std.sync.WaitFlag.new()
         defer stop.close()

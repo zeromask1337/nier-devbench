@@ -416,6 +416,7 @@ priv struct SessionTrace {
     games: u64 = 0
     stops: Vec<str> = []
     audio_stops: u64 = 0
+    steam_stops: u64 = 0
     fail_stop: bool = false
 }
 
@@ -431,6 +432,7 @@ priv layer ScriptedSession: SessionRuntime, SessionControl {
     fn audio_start(mut audio: AudioSinkGuard) { audio.module_id = .Some(7); audio.default_sink = .Some("hardware") }
     fn audio_stop(mut _audio: AudioSinkGuard) { calls.with_mutex { mut c => c.audio_stops += 1 } }
     fn steam(_paths: RunnerPaths) {}
+    fn stop_steam() { calls.with_mutex { mut c => c.steam_stops += 1 } }
     fn gamescope(mut session: SessionInfo, _paths: RunnerPaths) { session.display = .Some(":87"); session.gamescope_pid = .Some(70) }
     fn game(_session: SessionInfo, _launch: RunnerCommand) -> u64 { calls.with_mutex { mut c => c.games += 1 }; 71 }
     fn navigate_game(mut _session: SessionInfo, _opts: BootstrapOptions) fails { DevError } {
@@ -488,6 +490,7 @@ test "runner keeps session record on incomplete scope cleanup" {
         assert (try manager.stop()).is_err()
         assert load_active_session(manager.paths)?.is_some()
         assert SessionControl.trace().stops.len() == 2
+        assert SessionControl.trace().steam_stops == 1
         assert SessionControl.trace().audio_stops == 1
     }
 }
@@ -516,6 +519,7 @@ test "runner complete stock session retries bootstrap then stops from saved JSON
         let opts = StartOptions { profile: false, high: false, companion: .Disabled }
         let session = manager.start("stock", opts)?
         assert SessionControl.trace().games == 2
+        assert SessionControl.trace().steam_stops == 0
         assert SessionControl.trace().audio_stops == 1
         let loaded = load_active_session(paths)? ?? runner_fixture("")
         assert loaded.pid == Option.Some(71u64)
@@ -541,7 +545,7 @@ test "runner complete stock session retries bootstrap then stops from saved JSON
         assert !std.sys.Fs.exists(dest)?
         assert std.sys.Fs.read_text("${paths.saves}/SlotData_0.dat")? == "real"
         let trace = SessionControl.trace()
-        assert trace.audio_stops == 2
+        assert trace.audio_stops == 2 && trace.steam_stops == 1
         assert trace.stops.len() == 4
         assert trace.stops[2] == scope_name(session.id, "game")?
         assert trace.stops[3] == scope_name(session.id, "gs")?
@@ -573,7 +577,7 @@ test "runner production services can stop an empty session and validate input of
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
         let manager = SessionManager { paths: RunnerPaths { state_root: root.clone() } }
-        assert !manager.stop()?.active
+        assert !manager.stop(true)?.active
         assert (try manager.start("stock", StartOptions { retries: -1 })).is_err()
     }
 }
@@ -616,5 +620,97 @@ test "runner reads complete cgroup components from proc" {
                 }
             }
         }
+    }
+}
+
+test "runner idle stop and explicit release honor keep_steam" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manager = SessionManager { paths: RunnerPaths { state_root: tmp.path() } }
+        save_session(runner_fixture(tmp.path()), manager.paths)?
+        assert manager.stop(true)?.stopped == Option.Some(TEST_SID)
+        assert manager.stop(true)?.stopped.is_none()
+        release_steam_scope(true)?
+        assert SessionControl.trace().steam_stops == 0
+        assert manager.stop()?.stopped.is_none()
+        assert SessionControl.trace().steam_stops == 1
+        release_steam_scope()?
+        assert SessionControl.trace().steam_stops == 2
+    }
+}
+
+test "runner final bootstrap failure releases Steam unless retained" {
+    for keep in [false, true] {
+        provide { std.sys.Host, HostBridge, ScriptedSession } {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let manager = SessionManager { paths: fixture_paths(tmp.path())? }
+            let opts = StartOptions { profile: false, high: false, companion: .Disabled, retries: 0, keep_steam: keep }
+            let failure = (try manager.start("stock", opts)).err() ?? runtime_err("")
+            assert failure.kind == "TimeoutError"
+            assert load_active_session(manager.paths)?.is_none()
+            assert SessionControl.trace().steam_stops == (if keep { 0u64 } else { 1u64 })
+        }
+    }
+}
+
+priv shareable service SteamTrace {
+    fn commands() -> Vec<str>
+    fn record(command: str)
+}
+
+priv layer SteamCommands: SteamTrace {
+    let calls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn commands() -> Vec<str> { calls.with_mutex { mut c => c.clone() } }
+    fn record(command: str) { calls.with_mutex { mut c => c.push(command.clone()) } }
+}
+
+priv layer SteamSystemctl(move mode: str): std.sys.Process needs { std.sys.Process, std.sys.Fs, SteamTrace } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let args = std.text.join(cmd.args, " ")
+        SteamTrace.record("${cmd.program} $args")
+        let status = std.sys.Exit.Code(0)
+        if args == "--user is-active --quiet $STEAM_SCOPE" && mode == "inactive" { status = std.sys.Exit.Code(3) }
+        if args == "--user stop $STEAM_SCOPE" {
+            if cmd.timeout_ns != 20000000000 { fail std.sys.IoError { path: cmd.program.clone(), kind: .Invalid } }
+            if mode == "remove" { std.sys.Fs.remove("/proc/41/cgroup")? }
+            if mode == "failed" { status = std.sys.Exit.Code(1) }
+        }
+        std.sys.Output { status, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "runner Steam cleanup only stops the dedicated scope and verifies its members left" {
+    let probe = "systemctl --user is-active --quiet nier-devbench-steam.scope"
+    let stop = "systemctl --user stop nier-devbench-steam.scope"
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/proc/40")?
+        let desktop = "0::/user.slice/nier-devbench-steam.scope-other\n"
+        std.sys.write_text("/proc/40/cgroup", desktop)?
+        std.sys.write_text("/proc/40/comm", "steam\n")?
+        provide { SteamCommands, SteamSystemctl("inactive") } {
+            stop_steam_scope()?
+            assert SteamTrace.commands() == [probe.clone()]
+        }
+        provide { SteamCommands, SteamSystemctl("active") } {
+            stop_steam_scope()?
+            assert SteamTrace.commands() == [probe.clone(), stop.clone()]
+        }
+        provide { SteamCommands, SteamSystemctl("failed") } {
+            assert (try stop_steam_scope()).is_err()
+        }
+        std.sys.Fs.make_dir_all("/proc/41")?
+        std.sys.write_text("/proc/41/cgroup", "0::/user.slice/$STEAM_SCOPE\n")?
+        provide { SteamCommands, SteamSystemctl("stuck") } {
+            assert ((try stop_steam_scope()).err() ?? runtime_err("")).message.contains("still in")
+            assert SteamTrace.commands() == [stop.clone()]
+        }
+        provide { SteamCommands, SteamSystemctl("remove") } {
+            stop_steam_scope()?
+            assert SteamTrace.commands() == [stop.clone()]
+        }
+        assert std.sys.Fs.read_text("/proc/40/cgroup")? == desktop
     }
 }

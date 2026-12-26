@@ -785,6 +785,8 @@ priv fn detach_runner(move child: std.sys.IoChild) -> u64 needs { std.sys.Proces
     }
 }
 
+pub const STEAM_SCOPE: str = "nier-devbench-steam.scope"
+
 priv fn steam_running() -> bool needs { std.sys.Process } fails { DevError } {
     let cmd = std.sys.command("pgrep")
     cmd.args = ["-x", "steam"]
@@ -799,7 +801,7 @@ pub fn ensure_steam(paths: RunnerPaths, timeout_ms: u64 = 25000)
     if steam_running()? { return }
     let dir = state_dir(paths.state_root, ["steam"])?
     let cmd = std.sys.command("systemd-run")
-    cmd.args = ["--user", "--scope", "--quiet", "--collect", "--unit=nier-devbench-steam.scope", "--", "bash", "-c",
+    cmd.args = ["--user", "--scope", "--quiet", "--collect", "--unit=$STEAM_SCOPE", "--", "bash", "-c",
         r#"Xvfb :99 -screen 0 1280x720x24 >/dev/null 2>&1 & XVPID=$!; sleep 0.5
 trap "kill $XVPID 2>/dev/null || true" EXIT
 DISPLAY=:99 WAYLAND_DISPLAY= SDL_VIDEODRIVER=x11 exec steam -silent -no-browser -nofriendsui -cef-disable-gpu -noverifyfiles >"$1" 2>&1"#,
@@ -912,14 +914,27 @@ priv fn start_gamescope(mut session: SessionInfo, paths: RunnerPaths)
     fail timeout_err("Gamescope ready-fd timed out")
 }
 
-priv fn stop_scope(unit: str) needs { std.sys.Fs, std.sys.Process } fails { DevError } {
-    if scope_members(unit)?.is_empty() { return }
+pub fn stop_steam_scope() needs { std.sys.Fs, std.sys.Process } fails { DevError } {
+    if scope_members(STEAM_SCOPE)?.is_empty() {
+        let cmd = std.sys.command("systemctl")
+        cmd.args = ["--user", "is-active", "--quiet", STEAM_SCOPE]
+        cmd.timeout_ns = 20000000000
+        let result = std.sys.Process.run_status(cmd) catch { e => fail io_to_dev(e) }
+        if result.status != std.sys.Exit.Code(0) { return }
+    }
+    stop_active_scope(STEAM_SCOPE)?
+}
+
+priv fn stop_active_scope(unit: str) needs { std.sys.Fs, std.sys.Process } fails { DevError } {
     let cmd = std.sys.command("systemctl")
     cmd.args = ["--user", "stop", unit.clone()]
     cmd.timeout_ns = 20000000000
-    let _ = std.sys.Process.run_status(cmd) catch { e => fail io_to_dev(e) }
+    let result = std.sys.Process.run_status(cmd) catch { e => fail io_to_dev(e) }
     let rest = scope_members(unit)?
     if !rest.is_empty() { fail runtime_err("Processes still in $unit: $rest") }
+    if unit == STEAM_SCOPE && result.status != std.sys.Exit.Code(0) {
+        fail runtime_err("Failed to stop $unit: ${result.stderr}")
+    }
 }
 
 // Only wait for children recorded by this process, never PIDs from active.json.
@@ -945,6 +960,7 @@ pub service SessionRuntime {
     fn audio_start(mut audio: AudioSinkGuard) fails { DevError }
     fn audio_stop(mut audio: AudioSinkGuard) fails { DevError }
     fn steam(paths: RunnerPaths) fails { DevError }
+    fn stop_steam() fails { DevError }
     fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError }
     fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError }
     fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError }
@@ -957,13 +973,18 @@ pub layer LiveSessionRuntime: SessionRuntime needs { std.sys.ProcSys, std.sys.Fs
     fn audio_start(mut audio: AudioSinkGuard) fails { DevError } { audio.start()? }
     fn audio_stop(mut audio: AudioSinkGuard) fails { DevError } { audio.stop()? }
     fn steam(paths: RunnerPaths) fails { DevError } { ensure_steam(paths)? }
+    fn stop_steam() fails { DevError } { stop_steam_scope()? }
     fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError } { start_gamescope(mut session, paths)? }
     fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError } { spawn_scope(session, "game", launch)? }
     fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError } { bootstrap(mut session, opts)? }
     fn stop(unit: str, child: u64) fails { DevError } {
-        stop_scope(unit)?
+        if !scope_members(unit)?.is_empty() { stop_active_scope(unit)? }
         reap_scope(child)?
     }
+}
+
+pub fn release_steam_scope(keep_steam: bool = false) needs { SessionRuntime } fails { DevError } {
+    if !keep_steam { SessionRuntime.stop_steam()? }
 }
 
 pub enum CompanionChoice {
@@ -983,6 +1004,7 @@ pub struct StartOptions {
     pub ipc_port: u64 = 17920
     pub options: Map<str, str> = Map.new()
     pub bootstrap_game: bool = true
+    pub keep_steam: bool = false
     pub retries: i64 = 1
     pub title_delay_ms: u64 = 12000
 }
@@ -1209,6 +1231,8 @@ pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31"
     if load_active_session(manager.paths)?.is_some() {
         fail runtime_err("An active or interrupted session already owns the prefix. Stop it first.")
     }
+    // Keep Steam across bootstrap retries, releasing it only on terminal failure.
+    errdefer { let _ = try release_steam_scope(opts.keep_steam) }
     let attempt = 0i64
     loop {
         let session = new_session(build, opts, proxy, manager.paths)?
@@ -1225,10 +1249,11 @@ pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31"
     }
 }
 
-pub fn SessionManager.stop(mut manager: SessionManager) -> StopResult
+pub fn SessionManager.stop(mut manager: SessionManager, keep_steam: bool = false) -> StopResult
     needs { std.sys.Fs, HostBridge, SessionRuntime } fails { DevError } {
     let lock = session_lock(manager.paths)?
     defer close_runner_fd(lock)
+    defer release_steam_scope(keep_steam)?
     let .Some(session) = load_active_session(manager.paths)? else { return StopResult {} }
     manager._cleanup(session)?
     StopResult { stopped: .Some(session.id.clone()) }
