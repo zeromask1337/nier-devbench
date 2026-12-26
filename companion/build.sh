@@ -37,10 +37,37 @@ sed -i 's/^@ndb_variables = external global i8$/@ndb_variables = hidden global [
 
 # Only DllMain and the seven entries in the ordinal map are external.
 exports=DllMain,$(awk '$1 ~ /^XInput/ {print $1}' src/xinput1_4.def | paste -sd,)
-llvm-link "$work"/ir/*.ll |
-    opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$exports" -o "$work/dll.bc"
-windows=(clang --target=x86_64-w64-windows-gnu -c -O3 -Wno-override-module -ffp-contract=off -fno-emulated-tls)
-"${windows[@]}" "$work/dll.bc" -o "$work/dll.obj"
+windows=(clang --no-default-config --target=x86_64-w64-windows-gnu -c -O3 -Wno-override-module -ffp-contract=off -fno-emulated-tls)
+
+# Blood emits IR even on an unchanged build. Reuse just the expensive LLVM
+# object. Keep linking, the import allowlist and the checks on every build.
+# Include the toolchain's shared libraries as well as its tiny front ends.
+object_key() {
+    sha256sum build.sh src/xinput1_4.def || return 1
+    printf '%s\0' "$exports" "${windows[@]}" "${CCC_OVERRIDE_OPTIONS:-}" "${LD_PRELOAD:-}"
+    local tool path
+    for tool in llvm-link opt clang; do
+        path=$(command -v "$tool") || return 1
+        stat -Lc '%n %i %s %y %z' "$path" || return 1
+        ldd "$path" | awk '$2 == "=>" && $3 ~ /^\// {print $3}' |
+            LC_ALL=C sort -u | xargs -r -d '\n' stat -Lc '%n %i %s %y %z' || return 1
+    done
+    (cd "$work/ir" && sha256sum -- *.ll)
+}
+
+key=
+if ! key=$(object_key | sha256sum); then key=; fi
+if [[ -n $key && -s build/dll.obj && -f build/dll.key &&
+      $(<build/dll.key) == "$key $(sha256sum < build/dll.obj)" ]]; then
+    cp build/dll.obj "$work/dll.obj"
+else
+    llvm-link "$work"/ir/*.ll |
+        opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$exports" -o "$work/dll.bc"
+    "${windows[@]}" "$work/dll.bc" -o "$work/dll.obj"
+    if [[ -n $key ]]; then
+        printf '%s %s\n' "$key" "$(sha256sum < "$work/dll.obj")" > "$work/dll.key"
+    fi
+fi
 
 # Review new dependencies explicitly. Only Windows, libgcc's stack probe,
 # UCRT and the compiler's diagnostics may be needed on a foreign thread.
@@ -92,4 +119,8 @@ root=$PWD
         bash "$root/tests/windows.sh" "$DEVBENCH_TEST_WINE"
     fi
 )
+if [[ -f "$work/dll.key" ]]; then
+    mv -f -- "$work/dll.obj" build/dll.obj
+    mv -f -- "$work/dll.key" build/dll.key
+fi
 mv -f -- "$work/xinput1_4.dll" build/xinput1_4.dll

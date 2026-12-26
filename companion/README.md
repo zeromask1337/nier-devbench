@@ -19,6 +19,11 @@ The checks also use host `g++` and `llvm-readobj`.
 BLOOD_NO_VERDICT_CACHE=1 blood test --release src/companion_build_tests.blood
 ```
 
+After emitting Windows IR, the build reuses one verified COFF object when the
+shards, export map, flags, build script and LLVM tool identities match. It
+runs the import check and DLL link every time. Run `./tests/windows-build.sh`
+from the repository root to test reuse, invalidation and failed compilation.
+
 The root companion test calls `./companion/build.sh --check`. It recompiles
 the portable callbacks for Linux from the same Windows IR and checks the
 C layouts, malformed input, motion transitions and exact JSON replies. It
