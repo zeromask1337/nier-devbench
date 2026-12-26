@@ -4,23 +4,31 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 
 ## Architecture
 
-- **Native Blood CLI & Core Engine (`package.blood`, `src/*.blood`, `c/host_bridge.c`, `bin/devbench`):**
-  The entire DevBench CLI, IPC client, location registry, GPU guard, isolated session runner, NVR build/test ops, GPU burst analyzer, shader coverage auditor, NVR counter parser, parallel 2560×1440 visual diff/heatmap renderer, and streaming self-contained HTML scorecard generator are implemented in **Blood** (`blood 0.0.23`), compiling to a single native binary (`bin/devbench`, gitignored and built via `./build.sh`) linking only `libc.so.6` (with dynamic `dlopen` bridges for `libnvidia-ml.so.1`, `libX11.so.6`, and `libXtst.so.6`).
-- **Pillar 1 — Companion IPC DLL (`companion/src/dllmain.cpp`, `companion/src/offsets.hpp`, `docs/re-offsets.md`):**
+- **Blood CLI and host services** (`package.blood`, `src/*.blood`, `bin/devbench`)
+  The CLI, isolated runner, GPU guard, renderer operations and analyzers build into a single Linux x86-64 executable. Blood uses the system libc directly for files, locks, timestamps and pipes. NVML, X11 and XTest are resolved on demand in `src/host_nvml.blood` and `src/host_x11.blood`. Offline commands need no GPU driver or display.
+- **[Companion IPC DLL](companion/README.md)** (`companion/core/src/*.blood`, `companion/src/`)
+  Blood handles the request protocol, replies, camera motion and arrival checks. C++ handles the Windows loader, engine calls, synchronization, numeric conversions and XInput.
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 21 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
-- **Pillar 2 — Persistent Isolated Runner & GPU Guard (`src/runner.blood`, `src/gpu_guard.blood`, `src/locations.blood`, `src/nvr_ops.blood`):**
+- **Persistent Isolated Runner & GPU Guard (`src/runner.blood`, `src/gpu_guard.blood`, `src/locations.blood`, `src/nvr_ops.blood`):**
   Reboot-proof state under `~/.local/state/nier-devbench/` (warm Proton 11.0 prefix, persistent DXVK/NVIDIA shader caches, disposable per-run save overlay copied read-only from real Steam saves, reflinked private launch workspace, headless Gamescope 3.17.0 + managed systemd user scopes, dedicated PipeWire null sink with strict teardown verification, automatic headless zero-GPU Steam management, state-driven title bootstrap, 1600×900 stall detection, NVML + `nvidia-smi pmon` GPU clock/throttle/competitor guard, and before/after protected-file SHA-256 integrity checks).
-- **Pillar 3 — Persistent Vulkan Profiler & Multi-Zone Shader Auditor (`layers/devbench_prof.cpp`, `src/profiler.blood`, `src/discover.blood`, `src/nvr_counters.blood`):**
+- **Vulkan profiler and shader auditor** (`layers/src/*.blood`, `layers/devbench_prof.cpp`, `src/profiler.blood`, `src/discover.blood`, `src/nvr_counters.blood`)
+  The C++ layer owns Vulkan dispatch, synchronization, query pools and recording. Blood handles request parsing, shader identification, frame and burst serialization, the sample-shading audit and chunked PPM output. The CLI converts the lossless captures to PNG.
   `VK_LAYER_LOCAL_nier_devbench` provides always-on lightweight frame/swapchain logging, unlimited repeatable per-location GPU timestamp bursts (fresh `VkQueryPool` per burst, zero residual ticks), Vulkan-spec 8× sample-shading audit, and on-demand lossless 2560×1440 swapchain PNG capture. Native Blood analyzers classify all NieR passes (`R07`, `R08/DR`, `R09`, `R10`, `R11`, `X1`, `C1`, `C2`, `R12–R16`, `R17–R25`, `R26`, `R27`, `R29`, `R32_Motion`, `R32_Effects`, `R34–R49`, `R50`, `R53`, `Barriers`, `Gaps`), cross-reference observed shaders against `nier-vulkan-renderer` (`src/` & `bridge/shading/src/`), and collect per-zone NVR 3.1 activation/fallback counters.
-- **Pillar 4 — Parallel Visual Diffs, Streaming HTML Reports & Unified CLI (`src/visual.blood`, `src/report.blood`, `src/ipc.blood`, `src/cli.blood`, `src/main.blood`):**
+- **Parallel Visual Diffs, Streaming HTML Reports & Unified CLI (`src/visual.blood`, `src/report.blood`, `src/ipc.blood`, `src/cli.blood`, `src/main.blood`):**
   Zero-dependency Blood RGB MAE / RMSE / PSNR / max-delta metrics, parallelized 2× nearest-neighbor side-by-side comparison crops + 8× diff heatmaps, streaming atomic self-contained HTML multi-location scorecards, and a unified CLI.
 
 ## Curated & Live-Verified Locations (`config/locations.json`)
 
-All 10 iconic zones are live-verified on real hardware (GTX 980 Ti, 2560×1440 High, Full 8× MSAA, FSR Off) with zero camera drift (`0.000000`) and clean ground placement:
+The original runner was verified in all 10 zones on real hardware (GTX 980 Ti, 2560×1440 High, Full 8× MSAA, FSR Off) with zero camera drift (`0.000000`) and clean ground placement:
 `amusement_park`, `city_ruins_center`, `resistance_camp`, `city_ruins_crater`, `desert_center`, `flooded_city`, `forest_kingdom`, `pascals_village`, `abandoned_factory`, `bunker`.
 
 ## Quick Start
+
+The three packages use Blood 0.0.23 on Linux x86-64. The profiler build needs
+G++ with C++20 support, Vulkan headers, `flock` and OpenSSL 3 when enabling the
+optional renderer matchers. The [companion toolchain](companion/README.md)
+also needs LLVM, Clang and MinGW-w64. See the [migration notes](docs/blood-migration.md)
+for test coverage, compute measurements and the remaining native code.
 
 ```bash
 # Set this to the actual renderer worktree containing your edits.
@@ -29,13 +37,16 @@ SRC="$HOME/Projects/nier-vulkan-renderer"
 # Build native companion DLL + Vulkan profiler layer + Blood CLI binary (bin/devbench)
 ./build.sh
 
-# Run the type checker, linter and native test suite
+# Test all three packages. Root tests alone do not include the two nested suites.
 blood check
 blood lint
-blood test --release
+BLOOD_NO_VERDICT_CACHE=1 blood test --release
+(cd layers && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --release)
+(cd companion/core && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --release)
+./tests/build.sh
 
 # Opt-in hardware Vulkan + Khronos Validation / SyncVal 21-burst stress test
-DISPLAY=:0 DEVBENCH_TEST_VULKAN=1 blood test --release src/vulkan_layer_tests.blood
+DEVBENCH_TEST_VULKAN=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release src/vulkan_layer_tests.blood
 
 # Interactive single-session control
 ./bin/devbench session start --build live-v31 --profile --capture
