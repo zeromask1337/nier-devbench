@@ -122,19 +122,21 @@ pub fn tool_env(lab: str = LAB) -> Map<str, str> needs { std.sys.Env, std.sys.Fs
     env
 }
 
-pub fn validate_stage_name(name: str) -> str fails { DevError } {
-    if name.is_empty() || name.len() > 96 || !is_ascii_alnum(name.byte(0)) {
-        fail value_err("Expected a single, non-hidden NVR stage name")
-    }
+priv fn valid_build_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 || !is_ascii_alnum(name.byte(0)) { return false }
     for i in 1..name.len() {
         let c = name.byte(i)
-        if !is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' {
-            fail value_err("Expected a single, non-hidden NVR stage name")
-        }
+        if !is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
     }
+    true
+}
+
+pub fn validate_stage_name(name: str) -> str fails { DevError } {
+    if !valid_build_name(name) { fail value_err("Expected a single, non-hidden NVR stage name") }
     if name == "live-v31" || name == "stock" { fail value_err("Reserved build name") }
     name.clone()
 }
+
 
 priv fn expand_home(path: str) -> str {
     if path == "~" { return HOME }
@@ -323,8 +325,126 @@ priv fn nvr_suite(src: str, work: str, mut env: Map<str, str>, paths: RunnerPath
     result
 }
 
+pub struct NvrCacheOptions {
+    pub no_ccache: bool = false
+}
+
+@derive(std.Json)
+pub struct NvrCacheReport {
+    pub native: bool = false
+    pub bridge: bool = false
+    pub ccache: str = ""
+    pub version: str = ""
+    pub ccache_dir: str = ""
+    pub native_compiler: str = ""
+    pub bridge_compiler: str = ""
+    pub bridge_cc: str = ""
+    pub hits: Option<u64> = .None
+    pub misses: Option<u64> = .None
+    pub reason: str = ""
+}
+
+// Probe the same PATH as the build, including the private toolchain ahead
+// of the system binaries. Never execute a relative PATH entry as a probe.
+priv fn build_tool(name: str, work: str, env: Map<str, str>) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exe = ""
+    if name.contains("/") {
+        if !name.starts_with("/") { return ("", "") }
+        exe = std.sys.which(name, .BinaryOnly) ?? ""
+    } else {
+        for dir in (env.get("PATH") ?? "").split(":") {
+            if !dir.starts_with("/") { continue }
+            exe = std.sys.which("$dir/$name", .BinaryOnly) ?? ""
+            if !exe.is_empty() { break }
+        }
+    }
+    if exe.is_empty() { return ("", "") }
+    let cmd = runner_command([exe.clone(), "--version"], work, env)
+    cmd.timeout_ns = 3000000000
+    let version = checked_run(cmd) ?? ""
+    (std.sys.Fs.resolve(exe) ?? exe.clone(), version.split("\n")[0].trim())
+}
+
+priv fn compiler_identity(name: str, work: str, env: Map<str, str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (path, version) = build_tool(name, work, env)
+    if path.is_empty() { return name.clone() }
+    "$path ($version)"
+}
+
+priv fn configure_ccache(cache: str, temp: str, work: str, dxvk: bool, disable: bool,
+                         mut env: Map<str, str>, mut report: NvrCacheReport)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, HostBridge } fails { DevError } {
+    let disabled = disable || env.contains("CCACHE_DISABLE")
+    let native = (env.get("NVR_CCACHE") ?? "") != "0"
+    let bridge = dxvk && (env.get("NVR_BRIDGE_CCACHE") ?? "") != "0"
+    // Never inherit a remote backend, relaxed hash checks or a global stats log.
+    for key in env.keys() {
+        if key.starts_with("CCACHE_") { let _ = env.remove(key) }
+    }
+    env.insert("NVR_CCACHE", "0")
+    env.insert("NVR_BRIDGE_CCACHE", "0")
+    env.insert("CCACHE_DISABLE", "1")
+    let cxx = env.get("CXX") ?? ""
+    report.native_compiler = compiler_identity(if cxx.is_empty() { "g++" } else { cxx }, work, env)
+    if dxvk {
+        report.bridge_compiler = compiler_identity("x86_64-w64-mingw32-g++", work, env)
+        report.bridge_cc = compiler_identity("x86_64-w64-mingw32-gcc", work, env)
+    }
+    if disabled || (!native && !bridge) { report.reason = "disabled"; return }
+    let native_hook = native && host_stat("$work/tools/ccache.sh")?.is_file != 0 &&
+        (std.sys.Fs.read_text("$work/build.sh") ?? "").contains("NVR_CCACHE") &&
+        (std.sys.Fs.read_text("$work/bridge/build-layer.sh") ?? "").contains("NVR_CCACHE")
+    let bridge_hook = bridge && (std.sys.Fs.read_text("$work/bridge/build.sh") ?? "").contains("NVR_BRIDGE_CCACHE")
+    if !native_hook && !bridge_hook { report.reason = "renderer hooks unavailable"; return }
+    let (path, version) = build_tool("ccache", work, env)
+    if path.is_empty() || !version.starts_with("ccache version ") {
+        report.reason = "ccache unavailable"
+        return
+    }
+    let dir = state_dir(cache, ["ccache"])?
+    // Both the source copy and the renderer's mktemp test paths live under
+    // temp. ccache can normalize their relative paths across isolated runs.
+    std.sys.write_text("$temp/ccache.conf", "") catch { e => fail io_to_dev(e) }
+    let _ = env.remove("CCACHE_DISABLE")
+    env.insert("CCACHE_CONFIGPATH", "$temp/ccache.conf")
+    env.insert("CCACHE_DIR", dir.clone())
+    env.insert("CCACHE_MAXSIZE", "2G")
+    env.insert("CCACHE_COMPILERCHECK", "content")
+    env.insert("CCACHE_BASEDIR", temp.clone())
+    env.insert("CCACHE_STATSLOG", "$temp/ccache.stats")
+    if native_hook { env.insert("NVR_CCACHE", "1") }
+    if bridge_hook { env.insert("NVR_BRIDGE_CCACHE", "1") }
+    report.native = native_hook
+    report.bridge = bridge_hook
+    report.ccache = move path
+    report.version = move version
+    report.ccache_dir = move dir
+}
+
+// Count only final outcomes. A direct-mode miss can still become a
+// preprocessed hit. Storage-level counters are not compiler requests.
+priv fn collect_ccache_stats(temp: str, mut report: NvrCacheReport) needs { std.sys.Fs } {
+    if !report.native && !report.bridge { return }
+    let log = std.sys.Fs.read_text("$temp/ccache.stats") ?? return
+    let hits = 0u64
+    let misses = 0u64
+    for line in log.lines() {
+        match line {
+            "direct_cache_hit" | "preprocessed_cache_hit" => hits += 1,
+            "cache_miss" => misses += 1,
+            _ => (),
+        }
+    }
+    report.hits = .Some(hits)
+    report.misses = .Some(misses)
+}
+
+
 // The shared lock covers the whole workspace lifetime, including publication.
-priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: RunnerPaths, gpu: bool = false) -> str
+priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: RunnerPaths,
+                      gpu: bool, options: NvrCacheOptions, mut report: NvrCacheReport) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
     let cache = state_dir(paths.state_root, ["cache"])?
     if is_relative_to(cache, src) { fail value_err("NVR source must not contain the build cache") }
@@ -349,6 +469,8 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
     if !paths.expected_source.is_empty() && tree_digest(work, true)? != paths.expected_source {
         fail runtime_err("The isolated copy does not match the recorded renderer source")
     }
+    configure_ccache(cache, temp, work, rebuild_dxvk, options.no_ccache, mut env, mut report)?
+    defer collect_ccache_stats(temp, mut report)
     let include = "${paths.lab}/dev/usr/include"
     if host_stat("$include/vulkan")?.is_dir != 0 { env.insert("CPLUS_INCLUDE_PATH", include.clone()) }
     for script in ["./build.sh", "./bridge/build-layer.sh"] {
@@ -380,25 +502,29 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
     dest.clone()
 }
 
-pub fn build_nvr(src_dir: str, stage_name: str, rebuild_dxvk: bool, paths: RunnerPaths) -> str
+pub fn build_nvr_cached(src_dir: str, stage_name: str, rebuild_dxvk: bool, paths: RunnerPaths,
+                         options: NvrCacheOptions, mut report: NvrCacheReport) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
+    report = NvrCacheReport {}
     let _ = validate_stage_name(stage_name)?
     let src = validate_source(src_dir, paths)?
     let builds = state_dir(paths.state_root, ["builds"])?
     let target = "$builds/$stage_name"
     if host_stat(target)?.exists != 0 { fail err("FileExistsError", target) }
-    nvr_workspace(src, .Some(move target), rebuild_dxvk, paths)?
+    nvr_workspace(src, .Some(move target), rebuild_dxvk, paths, false, options, mut report)?
 }
 
 @derive(Copy)
 pub struct TestOptions { pub gpu: bool = false, pub dxvk: bool = false }
 
-pub fn test_nvr(src_dir: str, paths: RunnerPaths, options: TestOptions = TestOptions {}) -> str
+pub fn test_nvr_cached(src_dir: str, paths: RunnerPaths, options: TestOptions, cache: NvrCacheOptions,
+                        mut report: NvrCacheReport) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
+    report = NvrCacheReport {}
     let src = validate_source(src_dir, paths)?
     scan_leaks(src)?
     defer scan_leaks(src)?
-    nvr_workspace(src, .None, options.dxvk, paths, options.gpu)?
+    nvr_workspace(src, .None, options.dxvk, paths, options.gpu, cache, mut report)?
 }
 
 priv fn runner_has(values: [str], value: str) -> bool {

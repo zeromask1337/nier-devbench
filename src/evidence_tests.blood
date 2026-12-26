@@ -33,6 +33,19 @@ test "evidence binds the dirty source, checkout, exit, command, output and artif
         record_artifact(mut record, "$src/dirty")?
         let id = save_record(record, output, paths)?
         assert verify_evidence(id, "test-nvr", .Some(src.clone()), .None, paths)?.contains("dirty")
+        // Version 1 receipts issued before compiler caching lack this field.
+        assert !std.json.encode(record).contains("\"cache\"")
+        assert load_record(id, "test-nvr", paths)?.cache.is_none()
+        record.cache = .Some(NvrCacheReport {
+            native: true, native_compiler: "g++ fixture", hits: .Some(4), misses: .Some(1),
+        })
+        let cached_id = save_record(record, output, paths)?
+        assert cached_id != id
+        let .Some(cache) = load_record(cached_id, "test-nvr", paths)?.cache else {
+            fail value_err("Missing compiler cache evidence")
+        }
+        assert cache.native && cache.native_compiler == "g++ fixture"
+        assert cache.hits == .Some(4) && cache.misses == .Some(1)
         assert (try verify_evidence(id, "build-nvr", .None, .None, paths)).is_err()
         assert (try verify_evidence(id, "test-nvr", .Some(root.clone()), .None, paths)).is_err()
         assert (try verify_evidence(id, "test-nvr", .None, .Some("unrelated"), paths)).is_err()

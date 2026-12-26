@@ -133,6 +133,23 @@ files. Builds and tests compare the isolated copy against that digest.
   `build-nvr`. Use a fresh name to rebuild a historical candidate without evidence.
   DevBench checks both ABBA arms before starting the game.
 
+### Compiler cache
+
+`test-nvr` and `build-nvr` use `ccache` automatically when it is on the
+build PATH and the renderer supports the corresponding native or DXVK hook.
+DevBench gives each run its own configuration and statistics log. The
+shared local store is `~/.local/state/nier-devbench/cache/ccache` with
+a 2 GB target size. Inherited remote storage and relaxed hash checks are
+cleared. Shader generation, generated-file comparisons and tests still run.
+
+Use `--no-ccache` for a compiler-cache bypass. To disable one hook,
+set `NVR_CCACHE=0` or `NVR_BRIDGE_CCACHE=0`. The `cache` object in verified
+build and test evidence reports the selected modes, compiler identities,
+cache paths and per-command hits and misses when available. Missing counts
+mean no statistics log was produced. Older receipts remain verifiable.
+
+### Verify an invocation
+
 DevBench prints an evidence ID on stderr and keeps normal stdout available for scripts.
 For example, set `ID` to the ID from the relevant command and check the claim.
 

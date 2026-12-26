@@ -155,12 +155,18 @@ priv enum DevCommand {
     /// Run with Vulkan validation enabled
     Vvl { @cli.Command(default: "live-v31") build: str, run: BenchmarkArgs }
     /// Build and stage a renderer
-    BuildNvr { src: str, name: Option<str>, dxvk: bool }
+    BuildNvr {
+        src: str
+        name: Option<str>
+        dxvk: bool
+        @cli.Command(help: "Disable native and DXVK compiler caching for this run") no_ccache: bool
+    }
     /// Run the renderer test suite
     TestNvr {
         src: str
         @cli.Command(help: "Also run synthetic Vulkan GPU tests") gpu: bool
         @cli.Command(help: "Rebuild DXVK and test its patched sources") dxvk: bool
+        @cli.Command(help: "Disable native and DXVK compiler caching for this run") no_ccache: bool
     }
     /// Verify a recorded command, its artifacts and an optional current checkout
     Verify {
@@ -847,7 +853,14 @@ priv fn cli_paths() -> RunnerPaths needs { std.sys.Fs } {
     paths
 }
 
-priv fn dispatch(cmd: DevCommand, expected_source: str = "") -> str
+priv fn dispatch(cmd: DevCommand) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
+            SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
+    let cache = NvrCacheReport {}
+    dispatch_with_cache(cmd, "", mut cache)?
+}
+
+priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: NvrCacheReport) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     match cmd {
@@ -876,7 +889,7 @@ priv fn dispatch(cmd: DevCommand, expected_source: str = "") -> str
             path
         },
         .Compare { run_a, run_b, json } => compare_runs(run_a, run_b, json)?,
-        .BuildNvr { src, name, dxvk } => {
+        .BuildNvr { src, name, dxvk, no_ccache } => {
             let tag = name.clone() ?? ""
             if tag.is_empty() {
                 let now = std.time.local(std.sys.Clock.wall()) catch { e => fail io_to_dev(e) }
@@ -884,12 +897,13 @@ priv fn dispatch(cmd: DevCommand, expected_source: str = "") -> str
             }
             let paths = cli_paths()
             paths.expected_source = expected_source.clone()
-            build_nvr(src, tag, dxvk, paths)?
+            build_nvr_cached(src, tag, dxvk, paths, NvrCacheOptions { no_ccache }, mut cache)?
         },
-        .TestNvr { src, gpu, dxvk } => {
+        .TestNvr { src, gpu, dxvk, no_ccache } => {
             let paths = cli_paths()
             paths.expected_source = expected_source.clone()
-            test_nvr(src, paths, TestOptions { gpu, dxvk })?
+            test_nvr_cached(src, paths, TestOptions { gpu, dxvk },
+                NvrCacheOptions { no_ccache }, mut cache)?
         },
         .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths())?,
         .Report { run_dir, out } => generate_html_report(run_dir, out)?,

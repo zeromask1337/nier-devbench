@@ -25,6 +25,7 @@ priv struct CommandRecord {
     finished_ns: i64 = 0
     exit_code: i64 = 1
     source: Option<SourceRecord> = .None
+    @std.Json(omit_empty) cache: Option<NvrCacheReport> = .None
     stages: Vec<StageRecord> = []
     stage_path: str = ""
     stage_sha256: str = ""
@@ -231,7 +232,12 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     let paths = cli_paths()
     let record = begin_record(cmd, argv, paths)?
     let expected = if record.source is .Some(snapshot) { snapshot.sha256.clone() } else { "" }
-    let result = try dispatch(cmd, expected)
+    let cache = NvrCacheReport {}
+    let result = try dispatch_with_cache(cmd, expected, mut cache)
+    match cmd {
+        .BuildNvr { .. } | .TestNvr { .. } => record.cache = .Some(move cache),
+        _ => (),
+    }
     let output = match result {
         .Ok(value) => { record_result(cmd, mut record, value)?; value.clone() },
         .Err(e) => e.message.clone(),
