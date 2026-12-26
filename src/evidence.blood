@@ -228,7 +228,9 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
 priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
-    if cmd is .Verify { .. } { return dispatch(cmd)? }
+    // A plan has neither results nor verified candidates. Never let a preview
+    // create evidence that could be mistaken for an executed benchmark.
+    if cmd is .Verify { .. } || benchmark_preview(cmd) { return dispatch(cmd)? }
     let paths = cli_paths()
     let record = begin_record(cmd, argv, paths)?
     let expected = if record.source is .Some(snapshot) { snapshot.sha256.clone() } else { "" }

@@ -78,6 +78,10 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --release
 # Interleaved multi-location A/B/B/A comparison
 ./bin/devbench abba --a stock --b live-v31 --locations amusement_park,flooded_city,forest_kingdom,abandoned_factory --pairs 1
 
+# Preview one balanced block with at most four sessions and one still per visit
+./bin/devbench abba --a stock --b live-v31 --blocks 1 --max-sessions 4 \
+  --locations abandoned_factory,flooded_city --motion still,orbit360 --profile --capture-once --dry-run
+
 # Multi-zone shader coverage discovery & Khronos VVL + SyncVal
 ./bin/devbench discover --src "$SRC" --build live-v31 --locations all
 ./bin/devbench vvl --build live-v31 --locations amusement_park,flooded_city,forest_kingdom,abandoned_factory
@@ -115,6 +119,18 @@ field storage across rows.
 `diff --metrics-only` writes just `comparison.json` and records that file
 in evidence. Existing images in the output directory stay untouched. Use a
 fresh directory for a full `diff` when you need the strip and crops for review.
+
+## Budget a benchmark
+
+`sweep`, `abba`, `discover` and `vvl` accept `--dry-run` to preview work
+without Steam, output directories or command evidence. A preview validates
+the requested locations but skips candidate and source verification. Its
+durations exclude startup, travel, readbacks and retries.
+
+`abba` defaults to two A/B/B/A blocks. `--blocks` and `--pairs` are aliases.
+`--max-sessions` rejects oversized plans before hashing staged builds.
+`sweep` and `abba` support `--capture-once` for one still after the first
+motion of each visit. All requested timings and profiles are preserved.
 
 ## Agent workflow and evidence
 

@@ -86,6 +86,7 @@ priv enum AnalysisCommand {
 @derive(cli.Command)
 priv struct BenchmarkArgs {
     @cli.Command(value_name: "all|ID,ID,...") locations: str
+    @cli.Command(help: "Print planned work as JSON without launching Steam or writing results") dry_run: bool
     @cli.Command(value_name: "DIR") out: Option<str>
     @cli.Command(value_name: "KEY=VAL") opt: Vec<str>
     keep_steam: bool
@@ -96,6 +97,7 @@ priv struct BenchmarkArgs {
 priv struct TimingArgs {
     @cli.Command(default: "still", help: "Comma-separated motions from still, orbit360, pan_lr, run_forward") motion: str
     @cli.Command(default: "10") seconds: f64
+    @cli.Command(help: "Take one still after the first motion per location visit, instead of one per motion") capture_once: bool
 }
 
 @derive(cli.Command)
@@ -134,7 +136,8 @@ priv enum DevCommand {
     Abba {
         a: str
         b: str
-        @cli.Command(default: "2") pairs: u64
+        @cli.Command(default: "2", alias: "blocks", help: "Full A/B/B/A blocks, four sessions per block") pairs: u64
+        @cli.Command(help: "Reject plans exceeding this many A/B sessions before launch") max_sessions: Option<u64>
         run: BenchmarkArgs
         timing: TimingArgs
         @cli.Command(value_name: "KEY=VAL") opt_a: Vec<str>
@@ -221,6 +224,16 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
         }
     }
     let cmd = cli.parse<DevCommand>(tokens)?
+    // Reject oversized A/B/B/A runs before evidence collection hashes the
+    // staged files for either arm. Each block always launches four sessions.
+    if cmd is .Abba { pairs, max_sessions, .. } {
+        if pairs == 0 { fail value_err("Expected at least one A/B/B/A block") }
+        let sessions = work_count(pairs, 4)?
+        let limit = max_sessions ?? std.u64.MAX
+        if sessions > limit {
+            fail value_err("$pairs A/B/B/A blocks require $sessions sessions, exceeding --max-sessions $limit")
+        }
+    }
     match cmd {
         .Camera(.Motion { mode, duration, radius, speed, amplitude }) => {
             check_motion(mode)?
@@ -230,7 +243,6 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
             }
         },
         .Camera(.Set { fov: .Some(fov), .. }) if !is_finite_f64(fov) => fail value_err("Expected a finite FOV"),
-        .Abba { pairs: 0, .. } => fail value_err("Expected at least one pair"),
         .BuildNvr { dxvk, dxvk_cache, .. } | .TestNvr { dxvk, dxvk_cache, .. } =>
             validate_dxvk_cache(dxvk, dxvk_cache)?,
         .Sweep { timing, warmup, .. } | .Abba { timing, warmup, .. } => {
@@ -519,10 +531,54 @@ priv struct BenchmarkPlan {
     profile: bool = false
     profile_draws: bool = false
     capture: bool = false
+    capture_once: bool = false
     warmup: f64 = 0.0
     keep_steam: bool = false
     stabilize: bool = true
     out: str
+}
+
+priv fn capture_motion(plan: BenchmarkPlan, index: u64) -> bool {
+    plan.capture && (!plan.capture_once || index == 0)
+}
+
+priv fn validate_benchmark_location(id: str, catalog: Map<str, LocationSpec>) fails { DevError } {
+    let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
+    if !spec.verified { fail value_err("Cannot benchmark unverified location $id") }
+}
+
+priv fn work_count(n: u64, multiplier: u64) -> u64 fails { DevError } {
+    if multiplier > 0 && n > std.u64.MAX / multiplier { fail value_err("Benchmark plan too large") }
+    n * multiplier
+}
+
+// Count requested work, before retries. Launches, warps, guard checks and
+// readbacks have no fixed cost and are excluded from the duration fields.
+priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
+    let sessions = work_count(plan.repeats, plan.builds.len())?
+    let visits = work_count(sessions, plan.locations.len())?
+    let windows = work_count(visits, plan.motions.len())?
+    let per_visit = 0u64
+    for i in 0..plan.motions.len() {
+        if capture_motion(plan, i) { per_visit += 1 }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("command", plan.command)
+    if plan.command == "abba" {
+        w.field_u64("abba_blocks", plan.repeats)
+        w.field_u64("sessions_per_arm", sessions / 2)
+    }
+    w.field_u64("sessions", sessions)
+    w.field_u64("location_visits", visits)
+    w.field_u64("timing_windows", windows)
+    w.field_u64("profile_bursts", if plan.profile { windows } else { 0 })
+    w.field_bool("profile_draws", plan.profile_draws)
+    w.field_u64("captures", work_count(visits, per_visit)?)
+    w.field_f64("measurement_seconds", plan.seconds * windows.to_f64())
+    w.field_f64("warmup_seconds", plan.warmup * sessions.to_f64())
+    w.end_object()
+    w.finish()
 }
 
 @derive(std.Json)
@@ -576,6 +632,7 @@ priv struct WindowContext {
     game_pid: Option<u64>
     arm: Option<str>
     stabilize: bool
+    capture: bool = false
 }
 
 priv fn prepare_camera(client: CompanionClient, spec: LocationSpec, settle_frames: i64)
@@ -628,7 +685,7 @@ priv fn run_window(ctx: WindowContext, gate: GpuGate, plan: BenchmarkPlan, spec:
         if !profile.valid { fail runtime_err("Incomplete GPU profile $tag in ${ctx.ctl.prof_dir}") }
         row.profile = .Some(move profile)
     }
-    if plan.capture {
+    if ctx.capture {
         prepare_sample(ctx.client, spec, ctx.stabilize)?
         let _ = ctx.client.camera_motion("still")?
         let name = "$tag.png"
@@ -677,7 +734,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
             let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
             prepare_location(ctx.client, spec)?
             prepare_camera(ctx.client, spec, 6)?
-            let (stats, cpu) = measure_window(ctx.client, ctx.ctl, "still", 4.0, ctx.game_pid)?
+            let (stats, cpu) = measure_window(ctx.client, ctx.ctl, "still", plan.seconds, ctx.game_pid)?
             summary.results.push(BenchmarkRow { stats, cpu, location: id.clone(), motion: "still",
                 tag: "${ctx.prefix}_${id}_vvl", build: ctx.build.clone(), session: ctx.session.clone() })
         }
@@ -695,7 +752,10 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
                     summary.warmup.push(warmup_gpu(plan.warmup)?)
                     needs_warmup = false
                 }
-                for mode in plan.motions { run_window(ctx, gate, plan, spec, mode, mut summary)? }
+                for i in 0..plan.motions.len() {
+                    ctx.capture = capture_motion(plan, i)
+                    run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
+                }
             }
         }
     }
@@ -752,8 +812,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     release_steam: (bool) -> Result<(), DevError>)
     -> (str, Option<CompareReport>) needs { std.sys.Fs } fails { DevError } {
     for id in plan.locations {
-        let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
-        if !spec.verified { fail value_err("Cannot benchmark unverified location $id") }
+        validate_benchmark_location(id, catalog)?
     }
     std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
     let summary = RunSummary { command: plan.command.clone() }
@@ -804,6 +863,13 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     (path, move summary.comparison)
 }
 
+priv fn benchmark_preview(cmd: DevCommand) -> bool {
+    match cmd {
+        .Sweep { run, .. } | .Abba { run, .. } | .Discover { run, .. } | .Vvl { run, .. } => run.dry_run,
+        _ => false,
+    }
+}
+
 priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: RunnerPaths)
     -> BenchmarkPlan needs { std.sys.Clock } fails { DevError } {
     let (name, args, builds, arm_options): (str, BenchmarkArgs, Vec<str>, Vec<Map<str, str>>) = match cmd {
@@ -841,9 +907,11 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.seconds = timing.seconds
             plan.profile = profile || profile_draws
             plan.profile_draws = profile_draws
-            plan.capture = capture
+            plan.capture = capture || timing.capture_once
+            plan.capture_once = timing.capture_once
             plan.warmup = warmup
         },
+        .Vvl { .. } => plan.seconds = 4.0,
         _ => (),
     }
     plan
@@ -884,6 +952,10 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             let catalog = load_locations()?
             let paths = cli_paths()
             let plan = benchmark_plan(cmd, catalog, paths)?
+            if benchmark_preview(cmd) {
+                for id in plan.locations { validate_benchmark_location(id, catalog)? }
+                return benchmark_workload(plan)?
+            }
             let (path, comparison) = run_benchmark(plan, catalog, paths,
                 { mut manager, build, opts => try manager.start(build, opts) },
                 { session, arm, mut summary => try live_windows(session, arm, plan, catalog, mut summary) },

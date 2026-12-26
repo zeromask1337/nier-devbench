@@ -68,6 +68,54 @@ test "cli benchmark controls, labels and warm-up bounds" {
     }
 }
 
+test "cli previews timed work without starting a session or creating output" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let out = tmp.join("unused")?
+        let args = "abba --a A --b B --locations abandoned_factory,flooded_city --motion still,orbit360 --seconds 6 --warmup 12 --profile --dry-run --out $out"
+        let argv = "$args --blocks 2 --max-sessions 8 --capture-once".split(" ")
+        let cmd = parse_command(argv)?
+        let plan = benchmark_plan(cmd, load_locations()?, cli_paths())?
+        assert capture_motion(plan, 0) && !capture_motion(plan, 1) && plan.profile
+        assert benchmark_preview(cmd)
+        let doc = std.json.Value.parse(run_recorded(cmd, argv)?)?
+        for (key, n) in [("abba_blocks", 2u64), ("sessions_per_arm", 4), ("sessions", 8),
+            ("location_visits", 16), ("timing_windows", 32), ("profile_bursts", 32), ("captures", 16)] {
+            assert doc.get(key)?.as_u64() == .Some(n)
+        }
+        assert doc.get("measurement_seconds")?.as_f64() == .Some(192.0)
+        assert doc.get("warmup_seconds")?.as_f64() == .Some(96.0)
+        let normal = std.json.Value.parse(dispatch(parse_command("$args --pairs 2 --capture".split(" "))?)?)?
+        assert normal.get("captures")?.as_u64() == .Some(32)
+        for preview in ["", " --dry-run"] {
+            let over = "abba --a A --b B --locations all --pairs 2 --max-sessions 4$preview"
+            let _ = parse_command(over.split(" ")) catch {
+                DevError { message, .. } => {
+                    assert message.contains("8 sessions") && message.contains("--max-sessions 4")
+                    continue
+                },
+                _ => ?,
+            }
+            fail runtime_err("Expected budget rejection before starting a benchmark")
+        }
+        let overflow: Option<DevCommand> = try parse_command("$args --pairs 18446744073709551615".split(" "))
+        assert overflow.is_none()
+        assert (try dispatch(parse_command("sweep --build A --locations missing --dry-run".split(" "))?)).is_err()
+        let vvl = std.json.Value.parse(dispatch(parse_command("vvl --locations flooded_city --dry-run".split(" "))?)?)?
+        assert vvl.get("measurement_seconds")?.as_f64() == .Some(4.0)
+        let coverage = "discover --src $out/missing --locations flooded_city --dry-run".split(" ")
+        let discover = std.json.Value.parse(run_recorded(parse_command(coverage)?, coverage)?)?
+        assert discover.get("profile_bursts")?.as_u64() == .Some(1)
+        let sweep = "sweep --build unstaged --locations flooded_city --motion still,orbit360 --profile-draws --dry-run".split(" ")
+        let draws = std.json.Value.parse(run_recorded(parse_command(sweep)?, sweep)?)?
+        assert draws.get("captures")?.as_u64() == .Some(0) && draws.get("profile_bursts")?.as_u64() == .Some(2)
+        assert draws.get("profile_draws")?.as_bool() == .Some(true)
+        assert !benchmark_preview(parse_command("sweep --build unstaged --locations flooded_city".split(" "))?)
+        assert !std.sys.Fs.exists(out)?
+    } }
+}
+
 test "cli top level and nested help" {
     for line in ["--help", "-h", "camera -h", "camera motion --help", "analyze profile -h", "abba --help"] {
         let .Err(cli.Usage { message, code, .. }) = try cli.parse<DevCommand>(line.split(" ")) else { fail value_err("Expected help") }
