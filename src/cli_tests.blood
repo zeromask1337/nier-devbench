@@ -146,10 +146,12 @@ test "cli measurement excludes warmup and post-window presents" {
 }
 
 test "cli abba order comparison cleanup counters and interruption" {
-    provide { std.Unsafe } { provide { DevbenchRuntime } {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let root = tmp.path()
+        let lock = tmp.join("bench")?
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
         let catalog = Map.new<str, LocationSpec>()
         catalog.insert("desert_center", get_location("desert_center")?)
         let cmd = parse_command(["abba", "--a", "stock", "--b", "live-v31", "--locations", "all",
@@ -164,18 +166,22 @@ test "cli abba order comparison cleanup counters and interruption" {
         let stats = Measurement { fps: 40.0, seconds: 30.0, frames: 1200, p99_ms: 30.0,
             start_mono_ns: 0, end_mono_ns: 30000000000, first_frame: 5, last_frame: 1205 }
         let checks = 0u64
-        let (path, comparison) = run_benchmark(plan, catalog, paths, { => checks += 1; .Ok(()) },
+        let (path, comparison) = run_benchmark(plan, catalog, paths,
+            { => assert !can_bench(lock, true); checks += 1; .Ok(()) },
             { mut _manager, build, opts =>
+                assert !can_bench(lock, true)
                 assert opts.profile && !opts.capture && !opts.vvl && opts.keep_steam
                 .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: root.clone() })
             },
-            { session, arm, mut summary =>
+            { session, arm, timing, mut summary =>
+                assert timing.is_some() && !can_bench(lock, true)
                 summary.results.push(BenchmarkRow { stats, location: "desert_center", motion: "still",
                     tag: "mock", build: session.build.clone(), session: session.id.clone(), arm: arm.clone() })
                 .Ok(())
             },
-            { mut _manager => stops += 1; .Ok(()) },
+            { mut _manager => assert !can_bench(lock, true); stops += 1; .Ok(()) },
             { keep => assert !keep; releases += 1; .Ok(()) })?
+        assert can_bench(lock, true)
         assert checks == 1 && stops == 4 && releases == 1 && path == tmp.join("summary.json")?
         let summary = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
         let report = comparison ?? fail runtime_err("Missing ABBA comparison")
@@ -199,16 +205,20 @@ test "cli abba order comparison cleanup counters and interruption" {
         assert rows.at(1)?.get("bracketed_counters")?.at(0)?.as_str() == .Some("r26ExtHits")
         let .Err(e) = try run_benchmark(plan, catalog, paths, { => .Ok(()) },
             { mut _manager, _build, _opts => .Ok(SessionInfo { id: "mock" }) },
-            { _session, _arm, mut _summary => .Err(runtime_err("interrupted")) },
+            { _session, _arm, _timing, mut _summary => .Err(runtime_err("interrupted")) },
             { mut _manager => stops += 1; .Err(runtime_err("stop failed")) },
             { _keep => releases += 1; .Err(runtime_err("release failed")) }) else { fail runtime_err("Expected interruption") }
+        assert can_bench(lock, true)
         assert e.message == "interrupted" && stops == 5 && releases == 2
-    } }
+    } } }
 }
 
 test "cli abba keeps Steam and saves unmatched samples without a comparison" {
-    provide { std.sys.Host } {
-        provide { std.sys.MemFs } {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", tmp.join("bench")?)
             let catalog = Map.new<str, LocationSpec>()
             let paths = RunnerPaths {}
             let cmd = parse_command(["abba", "--a", "stock", "--b", "stock", "--locations", "all",
@@ -222,7 +232,7 @@ test "cli abba keeps Steam and saves unmatched samples without a comparison" {
                     assert opts.keep_steam
                     .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: "/logs" })
                 },
-                { session, arm, mut summary =>
+                { session, arm, _timing, mut summary =>
                     let location = if arm == .Some("a") { "city" } else { "park" }
                     summary.results.push(BenchmarkRow { stats, location, motion: "still", tag: "mock",
                         build: session.build.clone(), session: session.id.clone(), arm: arm.clone() })
@@ -238,50 +248,72 @@ test "cli abba keeps Steam and saves unmatched samples without a comparison" {
 }
 
 test "cli blocked preflight leaves Steam and output untouched, VVL skips the timing guard" {
-    provide { std.sys.MemFs } {
-        let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
-        let starts = 0u64
-        let releases = 0u64
-        for command in ["sweep", "abba", "discover", "vvl"] {
-            plan.command = command.clone()
-            let result = try run_benchmark(plan, Map.new<str, LocationSpec>(), RunnerPaths {},
-                { => .Err(runtime_err("busy")) },
-                { mut _manager, _build, _opts => starts += 1; .Err(runtime_err("launch")) },
-                { _session, _arm, mut _summary => .Ok(()) },
-                { mut _manager => .Ok(()) },
-                { _keep => releases += 1; .Ok(()) })
-            let error = result.err() ?? fail runtime_err("Expected failure")
-            if command == "vvl" {
-                assert error.message == "launch" && starts == 1 && releases == 1
-            } else {
-                assert error.message == "busy" && starts == 0 && releases == 0
-                assert !std.sys.Fs.exists("/run")?
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let lock = tmp.join("bench")?
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
+            let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
+            let starts = 0u64
+            let releases = 0u64
+            for command in ["sweep", "abba", "discover", "vvl"] {
+                plan.command = command.clone()
+                let result = try run_benchmark(plan, Map.new<str, LocationSpec>(), RunnerPaths {},
+                    { => .Err(runtime_err("busy")) },
+                    { mut _manager, _build, opts =>
+                        assert opts.vvl && can_bench(lock, false)
+                        starts += 1
+                        .Ok(SessionInfo { id: "mock", log_dir: "/logs" })
+                    },
+                    { _session, _arm, timing, mut _summary =>
+                        assert timing.is_none() && can_bench(lock, false)
+                        .Ok(())
+                    },
+                    { mut _manager => .Ok(()) },
+                    { _keep => releases += 1; .Ok(()) })
+                assert can_bench(lock, true)
+                if command == "vvl" {
+                    assert result.is_ok() && starts == 1 && releases == 1
+                } else {
+                    let error = result.err() ?? fail runtime_err("Expected failure")
+                    assert error.message == "busy" && starts == 0 && releases == 0
+                    assert !std.sys.Fs.exists("/run")?
+                }
             }
         }
     }
 }
 
 test "cli releases Steam on failed launch and reports cleanup failures after success" {
-    provide { std.sys.MemFs } {
-        let paths = RunnerPaths {}
-        let catalog = Map.new<str, LocationSpec>()
-        let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
-        let releases = 0u64
-        let stops = 0u64
-        for launch_error in [true, false] {
-            let .Err(e) = try run_benchmark(plan, catalog, paths, { => .Ok(()) },
-                { mut _manager, _build, _opts =>
-                    if launch_error { .Err(runtime_err("launch failed")) }
-                    else { .Ok(SessionInfo { id: "mock", build: "stock", log_dir: "/logs" }) }
-                },
-                { _session, arm, mut _summary => assert arm.is_none(); .Ok(()) },
-                { mut _manager => stops += 1; .Ok(()) },
-                { _keep => releases += 1; .Err(runtime_err("release failed")) })
-                else { fail runtime_err("Expected benchmark failure") }
-            if launch_error { assert e.message == "launch failed" && stops == 0 }
-            else { assert e.message == "release failed" && stops == 1 }
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let lock = tmp.join("bench")?
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
+            let paths = RunnerPaths {}
+            let catalog = Map.new<str, LocationSpec>()
+            let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
+            let releases = 0u64
+            let stops = 0u64
+            for launch_error in [true, false] {
+                let .Err(e) = try run_benchmark(plan, catalog, paths, { => .Ok(()) },
+                    { mut _manager, _build, _opts =>
+                        assert !can_bench(lock, true)
+                        if launch_error { .Err(runtime_err("launch failed")) }
+                        else { .Ok(SessionInfo { id: "mock", build: "stock", log_dir: "/logs" }) }
+                    },
+                    { _session, arm, _timing, mut _summary => assert arm.is_none(); .Ok(()) },
+                    { mut _manager => stops += 1; .Ok(()) },
+                    { _keep => releases += 1; .Err(runtime_err("release failed")) })
+                    else { fail runtime_err("Expected benchmark failure") }
+                assert can_bench(lock, true)
+                if launch_error { assert e.message == "launch failed" && stops == 0 }
+                else { assert e.message == "release failed" && stops == 1 }
+            }
+            assert releases == 2
         }
-        assert releases == 2
     }
 }
 

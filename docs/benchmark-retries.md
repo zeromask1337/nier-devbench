@@ -22,11 +22,12 @@ a still after the first motion at each visit. `--capture` takes one per motion.
 session limit applies to planned sessions before startup retries. DevBench
 rejects an oversized plan before hashing the staged builds.
 
-Timed runs check the benchmark lock, active compilers and persistent GPU
-competitors before starting Steam. A preflight failure leaves the requested
+Timed runs take the exclusive benchmark lock before checking active compilers
+and persistent GPU competitors. A preflight failure leaves the requested
 output directory untouched. Wait for competing work to finish before retrying.
-The benchmark lock covers warps, warm-up, timing, profiling and captures
-within a session. It is released between sessions. VVL skips the timing guard.
+The lock stays held through Steam and game startup, warps, warm-up, timing,
+profiling, captures and teardown, including between sessions and repeats.
+It is released when the run finishes or fails. VVL skips the lock and timing guard.
 
 ## Inspect a rejected window
 

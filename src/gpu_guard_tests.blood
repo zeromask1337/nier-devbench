@@ -170,6 +170,36 @@ test "gpu timed session excludes builds between FPS and profile windows" {
     }
 }
 
+test "gpu repeated sweeps use the preflight reservation for every window" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["clean", "clean", "clean", "clean"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("bench")?
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", path)
+            let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], repeats: 2, locations: [], out: "/run" }
+            let windows = 0u64
+            let _ = run_benchmark(plan, Map.new<str, LocationSpec>(), RunnerPaths {},
+                { => assert !can_bench(path, true); .Ok(()) },
+                { mut _manager, build, _opts =>
+                    assert !can_bench(path, true)
+                    .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: "/logs" })
+                },
+                { _session, _arm, timing, mut _summary =>
+                    if timing is .Some(gate) {
+                        let window = try gate.run_window() { => can_bench(path, true) }
+                        assert window is .Ok(GateWindow { ok: true, result: .Some(false), .. })
+                        windows += 1
+                    }
+                    .Ok(())
+                },
+                { mut _manager => .Ok(()) },
+                { _keep => assert !can_bench(path, true); .Ok(()) })?
+            assert windows == 2 && can_bench(path, true)
+        }
+    }
+}
+
 test "gpu compiler blocks callback" {
     provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["compiler"]) } {
         let tmp = std.r#test.TempDir.new()?
@@ -291,6 +321,17 @@ test "gpu pmon runs one bounded sample offline" {
     }
 }
 
+priv fn exercise_preflight() needs { std.sys.Env, HostBridge, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { DevError } {
+    let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
+    let _ = run_benchmark(plan, Map.new<str, LocationSpec>(), RunnerPaths {},
+        { => assert !can_bench("", true); try check_benchmark_load() },
+        { mut _manager, _build, _opts => .Ok(SessionInfo { id: "mock", log_dir: "/logs" }) },
+        { _session, _arm, _timing, mut _summary => .Ok(()) },
+        { mut _manager => .Ok(()) },
+        { _keep => .Ok(()) })?
+}
+
 test "gpu preflight checks the lock and persistent compilers before spawning pmon" {
     provide { std.sys.Host, HostBridge } {
         let tmp = std.r#test.TempDir.new()?
@@ -301,14 +342,14 @@ test "gpu preflight checks the lock and persistent compilers before spawning pmo
             std.sys.Fs.make_dir_all("/proc/78")?
             std.sys.write_text("/proc/78/comm", "cc1plus\n")?
             let shared = BenchLock.open(true)?
-            let locked = try benchmark_preflight()
+            let locked = try exercise_preflight()
             shared.close()
             assert (locked.err() ?? runtime_err("")).message.contains("Failed to acquire lock")
             assert std.sys.Clock.Test.reading() == 0
-            let busy = try benchmark_preflight()
+            let busy = try exercise_preflight()
             assert (busy.err() ?? runtime_err("")).message.contains("78 cc1plus")
             assert std.sys.Clock.Test.reading() == 1000000000
-            assert can_bench(path, false)
+            assert can_bench(path, true)
         }
     }
 }
@@ -322,20 +363,21 @@ test "gpu preflight confirms a non-desktop GPU user and ignores brief activity" 
             std.sys.Env.Test.set("NVR_BENCH_LOCK", path)
             std.sys.Fs.make_dir_all("/proc")?
             provide { PmonProcess(["0 341 56 1 Hyprland\n0 25 0 0 game"]) } {
-                benchmark_preflight()?
+                exercise_preflight()?
                 assert std.sys.Clock.Test.reading() == 0
             }
             provide { PmonProcess(["0 20 12 0 ardia", "0 30 1 1 other"]) } {
-                benchmark_preflight()?
+                exercise_preflight()?
                 assert std.sys.Clock.Test.reading() == 1000000000
             }
             provide { PmonProcess(["0 20 12 0 ardia", "0 341 3 0 t3code-v2 --gpu\n0 20 0 3 ardia"]) } {
-                let blocked = try benchmark_preflight()
+                let blocked = try exercise_preflight()
                 assert (blocked.err() ?? runtime_err("")).message.contains("20 ardia")
+                assert can_bench(path, true)
                 assert std.sys.Clock.Test.reading() == 2000000000
             }
             provide { PmonProcess(["invalid"]) } {
-                assert (try benchmark_preflight()).is_err()
+                assert (try exercise_preflight()).is_err()
                 assert can_bench(path, false)
             }
         }

@@ -714,7 +714,7 @@ priv fn prepare_location(client: CompanionClient, spec: LocationSpec)
 }
 
 priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan, catalog: Map<str, LocationSpec>,
-    mut summary: RunSummary)
+    timing: Option<TimingReservation>, mut summary: RunSummary)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process, HostBridge, NvmlWorker, std.tasks.Tasks }
     fails { DevError } {
     let index = summary.integrity.len()
@@ -729,20 +729,9 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
         let _ = try ctx.client.try_stabilize(false)
         let _ = try ctx.client.camera_unlock()
     }
-    if plan.command == "vvl" {
-        for id in plan.locations {
-            let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
-            prepare_location(ctx.client, spec)?
-            prepare_camera(ctx.client, spec, 6)?
-            let (stats, cpu) = measure_window(ctx.client, ctx.ctl, "still", plan.seconds, ctx.game_pid)?
-            summary.results.push(BenchmarkRow { stats, cpu, location: id.clone(), motion: "still",
-                tag: "${ctx.prefix}_${id}_vvl", build: ctx.build.clone(), session: ctx.session.clone() })
-        }
-    } else {
+    if timing is .Some(gate) {
         let device = session_device(session)?
         provide { LiveGpuProbe(move device) } {
-            let gate = GpuGate.new()?.reserve()?
-            defer gate.close()
             let needs_warmup = plan.warmup > 0.0
             for id in plan.locations {
                 let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
@@ -758,6 +747,15 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
                     run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
                 }
             }
+        }
+    } else {
+        for id in plan.locations {
+            let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
+            prepare_location(ctx.client, spec)?
+            prepare_camera(ctx.client, spec, 6)?
+            let (stats, cpu) = measure_window(ctx.client, ctx.ctl, "still", plan.seconds, ctx.game_pid)?
+            summary.results.push(BenchmarkRow { stats, cpu, location: id.clone(), motion: "still",
+                tag: "${ctx.prefix}_${id}_vvl", build: ctx.build.clone(), session: ctx.session.clone() })
         }
     }
 }
@@ -803,20 +801,33 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
     }
 }
 
+priv fn close_timing_reservation(move timing: Option<TimingReservation>) needs { HostBridge } {
+    let .Some(gate) = move timing else { return }
+    gate.close()
+}
+
 // A started session must be stopped even when sampling fails. Keep the
 // session operations injectable so offline runs can verify cleanup and logs.
 @inline
 priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths,
     preflight: () -> Result<(), DevError>,
     start: (mut SessionManager, str, StartOptions) -> Result<SessionInfo, DevError>,
-    collect: (SessionInfo, Option<str>, mut RunSummary) -> Result<(), DevError>,
+    collect: (SessionInfo, Option<str>, Option<TimingReservation>, mut RunSummary) -> Result<(), DevError>,
     stop: (mut SessionManager) -> Result<(), DevError>,
     release_steam: (bool) -> Result<(), DevError>)
-    -> (str, Option<CompareReport>) needs { std.sys.Fs } fails { DevError } {
+    -> (str, Option<CompareReport>) needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
     for id in plan.locations {
         validate_benchmark_location(id, catalog)?
     }
-    if plan.command != "vvl" { preflight()? }
+    // Reserve once before checking load. All sessions borrow the same lock,
+    // including across launches and teardown between ABBA arms.
+    let timing: Option<TimingReservation> = if plan.command == "vvl" {
+        .None
+    } else {
+        .Some(GpuGate.new()?.reserve()?)
+    }
+    defer close_timing_reservation(move timing)
+    if timing.is_some() { preflight()? }
     std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
     let summary = RunSummary { command: plan.command.clone() }
     // Release Steam once across all sessions, keeping any primary failure.
@@ -833,7 +844,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                     keep_steam: true, options }
                 let first = summary.results.len()
                 let session = start(mut manager, build, opts)?
-                let collected = collect(session, arm, mut summary)
+                let collected = collect(session, arm, timing, mut summary)
                 let stopped = stop(mut manager)
                 collected?
                 stopped?
@@ -960,9 +971,9 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 return benchmark_workload(plan)?
             }
             let (path, comparison) = run_benchmark(plan, catalog, paths,
-                { => try benchmark_preflight() },
+                { => try check_benchmark_load() },
                 { mut manager, build, opts => try manager.start(build, opts) },
-                { session, arm, mut summary => try live_windows(session, arm, plan, catalog, mut summary) },
+                { session, arm, timing, mut summary => try live_windows(session, arm, plan, catalog, timing, mut summary) },
                 { mut manager => try stop_benchmark(mut manager) },
                 { keep => try release_steam_scope(keep) })?
             if comparison is .Some(report) { std.sys.Stdio.eprintln(format_compare_report(report)) }

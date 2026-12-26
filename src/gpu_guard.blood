@@ -139,13 +139,11 @@ priv fn desktop_competitor(command: str) -> bool {
     }
 }
 
-// Check availability once before starting Steam, Proton and the first warp.
+// Check availability under the benchmark reservation before starting Steam.
 // The GPU can still be idle here. Clocks, desktop spikes and activity that
 // starts later remain subject to all the normal per-window checks.
-priv fn benchmark_preflight() needs { std.sys.Env, HostBridge, std.sys.Fs, std.sys.Process, std.sys.Clock }
+priv fn check_benchmark_load() needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { DevError } {
-    let lock = BenchLock.open()?
-    lock.close()
     if !active_compilers()?.is_empty() {
         std.sys.Clock.sleep(.{ ns: 1000000000 })
         let busy = active_compilers()?

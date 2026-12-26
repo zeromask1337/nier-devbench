@@ -132,10 +132,11 @@ durations exclude startup, travel, readbacks and retries.
 `sweep` and `abba` support `--capture-once` for one still after the first
 motion of each visit. All requested timings and profiles are preserved.
 
-Before starting Steam, timed commands check the lock, compilers and
-persistent GPU activity. Each timed session reserves the host across
-warps, warm-up, sampling and captures. The reservation ends between
-sessions. VVL skips these timing checks. The [retry guide](docs/benchmark-retries.md)
+Timed commands take the exclusive benchmark lock before checking compilers
+and persistent GPU activity. They hold it through Steam and game startup,
+warps, warm-up, sampling, captures and teardown across all sessions and
+repeats. Completion or failure releases the lock. VVL skips the lock and
+timing checks. The [retry guide](docs/benchmark-retries.md)
 explains how to interpret a rejected window and find its full history.
 
 After a warp, DevBench retries a player pin only when the companion explicitly
