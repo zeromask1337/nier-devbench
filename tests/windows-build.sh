@@ -13,10 +13,11 @@ cp -R "$base"/core/{package.blood,src} core/
 ./build.sh
 cp build/dll.obj original.obj
 cp build/xinput1_4.dll original.dll
-inode=$(stat -c %i build/dll.obj)
+
 # Repeated builds skip Blood, still validate imports and relink the DLL.
-rm build/xinput1_4.dll
-(
+check_cache_hit() (
+    inode=$(stat -c %i build/dll.obj)
+    rm build/xinput1_4.dll
     # shellcheck disable=SC2329 # The child build calls the compiler.
     blood() {
         [[ $1 != build ]] || { echo 'Unexpected IR emission' >&2; return 1; }
@@ -24,9 +25,11 @@ rm build/xinput1_4.dll
     }
     export -f blood
     BLOOD_JOBS=1 ./build.sh
+    [[ $(stat -c %i build/dll.obj) == "$inode" ]]
+    cmp original.dll build/xinput1_4.dll
 )
-[[ $(stat -c %i build/dll.obj) == "$inode" ]]
-cmp original.dll build/xinput1_4.dll
+inode=$(stat -c %i build/dll.obj)
+check_cache_hit
 mkdir broken
 ln -s /bin/false broken/llvm-nm
 if PATH="$PWD/broken:$PATH" ./build.sh; then exit 1; fi
@@ -42,9 +45,31 @@ rm core/extra.blood
 echo >> core/src/server.blood
 ./build.sh
 [[ $(stat -c %i build/dll.obj) == "$inode" ]]
-DEVBENCH_FORCE_REBUILD=1 ./build.sh
+
+# Failed fingerprints normally just disable reuse. Record even attempted
+# hashes so a forced build cannot silently do that work.
+cp build/dll.key original.key
+key_inode=$(stat -c %i build/dll.key)
+cat > broken/sha256sum <<'EOF'
+#!/bin/sh
+touch "$0.called"
+exit 1
+EOF
+chmod +x broken/sha256sum
+rm build/xinput1_4.dll
+PATH="$PWD/broken:$PATH" DEVBENCH_FORCE_REBUILD=1 ./build.sh
+[[ ! -e broken/sha256sum.called ]]
+rm broken/sha256sum
+[[ $(stat -c %i build/dll.key) == "$key_inode" ]]
+cmp original.key build/dll.key
 [[ $(stat -c %i build/dll.obj) != "$inode" ]]
 cmp original.dll build/xinput1_4.dll
+
+# A different COFF timestamp invalidates the old record. Either way the
+# first ordinary build must leave a valid source shortcut for the second.
+./build.sh
+cmp original.dll build/xinput1_4.dll
+check_cache_hit
 
 printf 'damaged\n' > build/dll.obj
 ./build.sh
@@ -64,4 +89,4 @@ sha256sum build/{dll.key,dll.obj,xinput1_4.dll} > previous
 ln -s /bin/false broken/clang
 if PATH="$PWD/broken:$PATH" ./build.sh; then exit 1; fi
 sha256sum --check previous
-echo 'Windows object reuse, corruption, input change and failed compile passed'
+echo 'Windows object reuse, forced rebuild, corruption, input change and failed compile passed'

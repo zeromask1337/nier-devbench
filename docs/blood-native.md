@@ -223,10 +223,11 @@ cache record in place.
 
 Run `DEVBENCH_FORCE_REBUILD=1 ./build.sh` to force all three compiler
 steps, or set it on an individual component build. This leaves Blood's
-own caches intact. Forced CLI and layer builds skip creating cache keys.
-The next ordinary build checks the new bytes against the previous keys.
-It may compile again if inputs changed or no previous keys exist. Use an
-ordinary first build to populate the caches.
+own caches intact. Forced builds skip creating cache keys. The next
+ordinary build checks the new bytes against the previous keys and may
+compile again. A new COFF timestamp alone can trigger a companion rebuild
+even when the DLL is identical. Use an ordinary first build to populate
+the caches.
 
 The scripts rebuild on missing inputs, unsupported library paths or
 incomplete tool checks. The CLI shortcut uses the Blood

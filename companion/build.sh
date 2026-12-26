@@ -64,7 +64,7 @@ source_inputs() {
 # One record binds both input digests to the same validated COFF object.
 tools=
 inputs=
-if tools=$(object_inputs | sha256sum); then
+if [[ ${DEVBENCH_FORCE_REBUILD:-} != 1 ]] && tools=$(object_inputs | sha256sum); then
     inputs=$(source_inputs | sha256sum) || inputs=
 else
     tools=
@@ -146,7 +146,10 @@ root=$PWD
 )
 # Only publish after import validation, tests and a successful DLL link.
 # A concurrent edit can invalidate the source shortcut but not the IR key.
-if [[ -n $key ]]; then
+if [[ ${DEVBENCH_FORCE_REBUILD:-} == 1 ]]; then
+    # The next ordinary build verifies the old record against the new object.
+    mv -f -- "$work/dll.obj" build/dll.obj
+elif [[ -n $key ]]; then
     if [[ -n $inputs ]] && { ! current=$(source_inputs | sha256sum) || [[ $inputs != "$current" ]]; }; then
         inputs=
     fi
