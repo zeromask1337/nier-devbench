@@ -19,10 +19,15 @@ The checks also use host `g++` and `llvm-readobj`.
 BLOOD_NO_VERDICT_CACHE=1 blood test --release src/companion_build_tests.blood
 ```
 
-After emitting Windows IR, the build reuses one verified COFF object when the
-shards, export map, flags, build script and LLVM tool identities match. It
-runs the import check and DLL link every time. Run `./tests/windows-build.sh`
-from the repository root to test reuse, invalidation and failed compilation.
+The build checks the package sources, build scripts, export map, settings,
+compiler and object digest before reusing a COFF object. If a source edit
+emits the same Windows IR, the IR digest can still avoid recompiling it.
+Import validation and the DLL link run every time. The `--check` option
+always regenerates IR for the independent callback checks. Use
+`DEVBENCH_FORCE_REBUILD=1 ./companion/build.sh` to bypass both reuse checks.
+Run `./tests/windows-build.sh` from the repository root to test reuse,
+invalidation and failed compilation. Keep `tools/build-cache.sh` alongside
+the component directories when exporting them separately.
 
 The root companion test calls `./companion/build.sh --check`. It recompiles
 the portable callbacks for Linux from the same Windows IR and checks the

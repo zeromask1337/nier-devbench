@@ -13,68 +13,22 @@ flock -x 8
 work=$(mktemp -d build/telemetry.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 
-# Ask the loader directly to avoid ldd's extra processes per compiler tool.
-tool_libraries() {
-    local loader tool
-    if loader=$(type -P ld.so); then
-        for tool in "$@"; do
-            "$loader" --list "$tool" || return 1
-        done
-    else
-        LC_ALL=C ldd "$@"
-    fi
-}
-
+# shellcheck source=tools/build-cache.sh
+source ../tools/build-cache.sh
 layer_sources() {
-    # Blood discovers sources throughout the package and rejects symlinks.
-    # Defer to the compiler if the tree contains non-regular inputs.
-    [[ -z $(find . ! -type f ! -type d -print -quit) ]] || return 1
-    sha256sum build.sh || return 1
-    find . -type f \( -name '*.blood' -o -name package.lock \) -print0 |
-        LC_ALL=C sort -z | xargs -0r sha256sum
-}
-
-layer_toolchain() {
-    blood --version || return 1
-    printf '%s\0' "${CCC_OVERRIDE_OPTIONS:-}" "${LD_PRELOAD:-}"
-    local name
-    for name in "${!BLOOD_@}"; do
-        # Worker count only changes scheduling. Custom toolchains, profiles
-        # or standard libraries may change in place outside this package.
-        case "$name" in
-            BLOOD_JOBS) continue ;;
-            BLOOD_AR|BLOOD_CC|BLOOD_LD|BLOOD_LLVM_BIN|BLOOD_LIBLLVM|BLOOD_PGO_*|BLOOD_STD_*|BLOOD_SYSROOT) return 1 ;;
-        esac
-        printf '%s=%s\0' "$name" "${!name}"
-    done
-    # The archive can target the host CPU. Include its instruction set.
-    grep -m1 '^flags[[:space:]]*:' /proc/cpuinfo || return 1
-    local tools=(blood ld llvm-ar llvm-objcopy llvm-link opt clang) paths compiler
-    mapfile -t paths < <(type -P "${tools[@]}")
-    (( ${#paths[@]} == ${#tools[@]} )) || return 1
-    compiler=$(realpath -e "${paths[0]}") || return 1
-    if [[ -d ${compiler%/*}/std-store ]]; then
-        find -L "${compiler%/*}/std-store" -type f -printf '%p %i %s %T@ %C@\n' | LC_ALL=C sort || return 1
-    fi
-    stat -Lc '%n %i %s %y %z' -- "${paths[@]}" || return 1
-    tool_libraries "${paths[@]}" | awk '$2 == "=>" && $3 ~ /^\// {print $3}' |
-        LC_ALL=C sort -u | xargs -r -d '\n' stat -Lc '%n %i %s %y %z'
-}
-
-cached() {
-    local file=$1 stamp=${1%.*}.key
-    [[ -n $key && -s $file && -f $stamp && $(<"$stamp") == "$key $(sha256sum < "$file")" ]]
+    sha256sum build.sh ../tools/build-cache.sh || return 1
+    blood_sources .
 }
 
 # Blood still prelinks and archives a fully cached build. Cache its output
 # separately from the optimized lookup. An incomplete fingerprint disables
 # reuse. The symbol check and final system link always run.
 key=
-if sources=$(layer_sources | sha256sum) && toolchain=$(layer_toolchain | sha256sum); then
+if sources=$(layer_sources | sha256sum) && toolchain=$(blood_toolchain ld llvm-ar llvm-objcopy llvm-link opt clang | sha256sum); then
     key="$sources $toolchain"
 fi
 archive=build/profiler.a
-if ! cached "$archive"; then
+if ! cache_matches "$archive" build/profiler.key "$key"; then
     archive="$work/profiler.a"
     blood build telemetry --release --emit staticlib --rt-prefix db_runtime -o "$archive"
 fi
@@ -82,7 +36,7 @@ fi
 # Blood 0.0.23 leaves both compiler atomics as calls through libatomic.
 # Optimize just the allocation-free idle lookup.
 idle=build/idle.o
-if ! cached "$idle"; then
+if ! cache_matches "$idle" build/idle.key "$key"; then
     idle="$work/idle.o"
     BLOOD_CPU=generic blood build telemetry.main --release --emit ir -o "$work/ir"
     # Blood emits the lookup and its inline helpers together. Find the

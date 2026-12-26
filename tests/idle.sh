@@ -4,7 +4,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-mkdir "$tmp/layers" "$tmp/broken"
+mkdir "$tmp/layers" "$tmp/broken" "$tmp/tools"
+cp "$root/tools/build-cache.sh" "$tmp/tools/"
 cd "$tmp/layers"
 cp -R "$root"/layers/{build.sh,layer.map,package.blood,registry.ld,src} .
 ./build.sh

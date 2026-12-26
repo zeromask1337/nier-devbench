@@ -10,62 +10,85 @@ exec 8>>build/companion.lock
 flock -x 8
 work=$(mktemp -d "$PWD/build/.control.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-(
-    cd core
-    BLOOD_CPU=generic blood build --release --emit ir --target windows-x64 -o "$work/ir"
-)
+# shellcheck source=tools/build-cache.sh
+source ../tools/build-cache.sh
 
-# Blood 0.0.23 only emits Windows IR for a program. Keep its actual callback
-# wrappers, TLS and checked-arithmetic traps. Do not initialize a standalone
-# program or replace the host's exception filter. Use the same fallback
-# symbols as MSVC /alternatename when targeting the GNU linker.
-rt=("$work"/ir/*-rt.ll)
-mapfile -t variables < <(grep -l '^@ndb_variables = external global i8$' "$work"/ir/*-shard_*.ll)
-if [[ ${#rt[@]} != 1 || ${#variables[@]} != 1 ]] ||
-   [[ $(grep -h -c '^@llvm.global_ctors = ' "$work"/ir/*.ll | grep -v '^0$') != 1 ]] ||
-   ! grep -q '^@llvm.global_ctors = appending global \[1 x .*ptr @__blood_rt_init, ptr null }]$' "${rt[0]}" ||
-   [[ $(grep -c '/alternatename:' "${rt[0]}") != 3 ]]; then
-    echo "Unexpected Windows IR layout. Review the Blood DLL link before updating the compiler." >&2
-    exit 1
-fi
-sed -i -e '/^@llvm.global_ctors = /d' -e '/^!llvm.linker.options = /d' -e '/^!.*alternatename:/d' \
-    -e '/^declare .*@blood_restore_abnormal_exit/d' -e '/^declare .*@__b2_stage_ids_ptr/d' \
-    -e 's/@blood_restore_abnormal_exit/@__blood_default_blood_restore_abnormal_exit/g' \
-    -e 's/@__b2_stage_ids_ptr/@__blood_default___b2_stage_ids_ptr/g' "${rt[0]}"
-# Reserve zero-filled, aligned PE storage for windows.blood's shared slots.
-sed -i 's/^@ndb_variables = external global i8$/@ndb_variables = hidden global [4096 x i8] zeroinitializer, align 16/' "${variables[0]}"
+emit_ir() {
+    local rt variables
+    (
+        cd core
+        BLOOD_CPU=generic blood build --release --emit ir --target windows-x64 -o "$work/ir"
+    )
+
+    # Blood 0.0.23 only emits Windows IR for a program. Keep its actual callback
+    # wrappers, TLS and checked-arithmetic traps. Do not initialize a standalone
+    # program or replace the host's exception filter. Use the same fallback
+    # symbols as MSVC /alternatename when targeting the GNU linker.
+    rt=("$work"/ir/*-rt.ll)
+    mapfile -t variables < <(grep -l '^@ndb_variables = external global i8$' "$work"/ir/*-shard_*.ll)
+    if [[ ${#rt[@]} != 1 || ${#variables[@]} != 1 ]] ||
+       [[ $(grep -h -c '^@llvm.global_ctors = ' "$work"/ir/*.ll | grep -v '^0$') != 1 ]] ||
+       ! grep -q '^@llvm.global_ctors = appending global \[1 x .*ptr @__blood_rt_init, ptr null }]$' "${rt[0]}" ||
+       [[ $(grep -c '/alternatename:' "${rt[0]}") != 3 ]]; then
+        echo "Unexpected Windows IR layout. Review the Blood DLL link before updating the compiler." >&2
+        exit 1
+    fi
+    sed -i -e '/^@llvm.global_ctors = /d' -e '/^!llvm.linker.options = /d' -e '/^!.*alternatename:/d' \
+        -e '/^declare .*@blood_restore_abnormal_exit/d' -e '/^declare .*@__b2_stage_ids_ptr/d' \
+        -e 's/@blood_restore_abnormal_exit/@__blood_default_blood_restore_abnormal_exit/g' \
+        -e 's/@__b2_stage_ids_ptr/@__blood_default___b2_stage_ids_ptr/g' "${rt[0]}"
+    # Reserve zero-filled, aligned PE storage for windows.blood's shared slots.
+    sed -i 's/^@ndb_variables = external global i8$/@ndb_variables = hidden global [4096 x i8] zeroinitializer, align 16/' "${variables[0]}"
+}
 
 # Only DllMain and the seven entries in the ordinal map are external.
 exports=DllMain,$(awk '$1 ~ /^XInput/ {print $1}' src/xinput1_4.def | paste -sd,)
 windows=(clang --no-default-config --target=x86_64-w64-windows-gnu -c -O3 -Wno-override-module -ffp-contract=off -fno-emulated-tls)
 
-# Blood emits IR even on an unchanged build. Reuse just the expensive LLVM
-# object. Keep linking, the import allowlist and the checks on every build.
-# Include the toolchain's shared libraries as well as its tiny front ends.
-object_key() {
-    sha256sum build.sh src/xinput1_4.def || return 1
+# Keep the IR digest as a second chance when source edits emit identical
+# code. An ABI check always needs fresh IR for its portable callbacks.
+object_inputs() {
+    sha256sum build.sh ../tools/build-cache.sh src/xinput1_4.def || return 1
     printf '%s\0' "$exports" "${windows[@]}" "${CCC_OVERRIDE_OPTIONS:-}" "${LD_PRELOAD:-}"
-    local tool path
-    for tool in llvm-link opt clang; do
-        path=$(command -v "$tool") || return 1
-        stat -Lc '%n %i %s %y %z' "$path" || return 1
-        ldd "$path" | awk '$2 == "=>" && $3 ~ /^\// {print $3}' |
-            LC_ALL=C sort -u | xargs -r -d '\n' stat -Lc '%n %i %s %y %z' || return 1
-    done
-    (cd "$work/ir" && sha256sum -- *.ll)
+    compiler_tools llvm-link opt clang
 }
 
+source_inputs() {
+    printf '%s\0' "$tools"
+    blood_sources core || return 1
+    blood_toolchain clang
+}
+
+# One record binds both input digests to the same validated COFF object.
+tools=
+inputs=
+if tools=$(object_inputs | sha256sum); then
+    inputs=$(source_inputs | sha256sum) || inputs=
+else
+    tools=
+fi
+cached=()
+if [[ ${DEVBENCH_FORCE_REBUILD:-} != 1 && -s build/dll.obj && -f build/dll.obj && ! -L build/dll.obj &&
+      -f build/dll.key && ! -L build/dll.key ]]; then
+    mapfile -t cached < build/dll.key
+    if [[ ${#cached[@]} != 3 ]] || ! digest=$(sha256sum < build/dll.obj) || [[ ${cached[2]} != "$digest" ]]; then
+        cached=()
+    fi
+fi
 key=
-if ! key=$(object_key | sha256sum); then key=; fi
-if [[ -n $key && -s build/dll.obj && -f build/dll.key &&
-      $(<build/dll.key) == "$key $(sha256sum < build/dll.obj)" ]]; then
+if [[ ${1:-} != --check && -n $inputs && $inputs == "${cached[0]:-}" ]]; then
     cp build/dll.obj "$work/dll.obj"
 else
-    llvm-link "$work"/ir/*.ll |
-        opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$exports" -o "$work/dll.bc"
-    "${windows[@]}" "$work/dll.bc" -o "$work/dll.obj"
-    if [[ -n $key ]]; then
-        printf '%s %s\n' "$key" "$(sha256sum < "$work/dll.obj")" > "$work/dll.key"
+    emit_ir
+    if [[ -n $tools ]]; then
+        key=$( (cd "$work/ir" && printf '%s\0' "$tools" && sha256sum -- *.ll) | sha256sum) || key=
+    fi
+    if [[ -n $key && $key == "${cached[1]:-}" ]]; then
+        cp build/dll.obj "$work/dll.obj"
+    else
+        llvm-link "$work"/ir/*.ll |
+            opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$exports" -o "$work/dll.bc"
+        "${windows[@]}" "$work/dll.bc" -o "$work/dll.obj"
     fi
 fi
 
@@ -104,12 +127,12 @@ fi
 
 DEV=${DEV:-/home/flippy/.cache/na-render.r0A5gU24/dev}
 target="$DEV/usr/x86_64-w64-mingw32"
-export PATH="$DEV/usr/bin:$PATH"
-export LD_LIBRARY_PATH="$DEV/usr/lib"
 root=$PWD
 (
     # A stable output basename keeps MinGW's preferred image base stable.
     cd "$work"
+    export PATH="$DEV/usr/bin:$PATH"
+    export LD_LIBRARY_PATH="$DEV/usr/lib"
     mingw=(-static-libgcc -static '-Wl,--no-insert-timestamp' -B"$target/bin" -L"$target/lib")
     x86_64-w64-mingw32-gcc "${mingw[@]}" -shared dll.obj "$root/src/xinput1_4.def" \
         -o xinput1_4.dll -lws2_32 -lkernel32
@@ -119,8 +142,17 @@ root=$PWD
         bash "$root/tests/windows.sh" "$DEVBENCH_TEST_WINE"
     fi
 )
-if [[ -f "$work/dll.key" ]]; then
-    mv -f -- "$work/dll.obj" build/dll.obj
+# Only publish after import validation, tests and a successful DLL link.
+# A concurrent edit can invalidate the source shortcut but not the IR key.
+if [[ -n $key ]]; then
+    if [[ -n $inputs ]] && { ! current=$(source_inputs | sha256sum) || [[ $inputs != "$current" ]]; }; then
+        inputs=
+    fi
+    digest=$(sha256sum < "$work/dll.obj")
+    printf '%s\n' "$inputs" "$key" "$digest" > "$work/dll.key"
+    if [[ $key != "${cached[1]:-}" ]]; then
+        mv -f -- "$work/dll.obj" build/dll.obj
+    fi
     mv -f -- "$work/dll.key" build/dll.key
 fi
 mv -f -- "$work/xinput1_4.dll" build/xinput1_4.dll
