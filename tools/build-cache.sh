@@ -2,6 +2,31 @@
 # Shared by the three release builds. Callers use pipefail and treat an
 # incomplete fingerprint as a cache miss. Never source a cache record.
 
+# Hold the renderer's shared build lock before any compiler runs. The
+# top-level build upgrades this same descriptor to publish a changed CLI.
+devbench_lock_build() {
+    local runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    local lock=${NVR_BENCH_LOCK:-$runtime/nvr-benchmark.lock}
+    # Offline build hosts without a login session have no local runner.
+    devbench_lock_held=0
+    if [[ -z ${NVR_BENCH_LOCK:-} && -z ${XDG_RUNTIME_DIR:-} && ! -d $runtime ]]; then
+        return 0
+    fi
+    exec 9>>"$lock"
+    if ! flock --shared --nonblock 9; then
+        printf 'Cannot acquire %s. Retry after the benchmark finishes.\n' "$lock" >&2
+        return 1
+    fi
+    devbench_lock_held=1
+}
+
+devbench_lock_publication() {
+    if (( devbench_lock_held )) && ! flock --exclusive --nonblock 9; then
+        echo "DevBench is busy. Rebuild when renderer work has finished." >&2
+        return 1
+    fi
+}
+
 # Hash paths as well as contents. Blood discovers files outside src and
 # rejects symlinks. Let Blood handle non-regular inputs and unreadable trees.
 blood_sources() (

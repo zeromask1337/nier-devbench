@@ -2,7 +2,11 @@
 # Build the LP64 Vulkan layer from Blood. The driver supplies every Vulkan
 # entry point at runtime, so the build needs no Vulkan SDK or renderer tree.
 set -euo pipefail
-cd "$(dirname "$0")"
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=tools/build-cache.sh
+source "$base/../tools/build-cache.sh"
+devbench_lock_build
+cd "$base"
 if [[ $(uname -sm) != 'Linux x86_64' ]]; then
     echo 'The DevBench Vulkan layer requires Linux x86-64.' >&2
     exit 1
@@ -13,8 +17,6 @@ flock -x 8
 work=$(mktemp -d build/telemetry.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 
-# shellcheck source=tools/build-cache.sh
-source ../tools/build-cache.sh
 layer_sources() {
     sha256sum build.sh ../tools/build-cache.sh || return 1
     blood_sources .

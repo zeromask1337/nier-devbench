@@ -36,6 +36,10 @@ Unchanged builds verify the saved compiler outputs before reusing them.
 Keep [the shared build helper](tools/build-cache.sh) with the component
 directories. Run `DEVBENCH_FORCE_REBUILD=1 ./build.sh` to bypass DevBench's
 reuse checks for all three products. Blood's own compiler cache stays enabled.
+For CLI changes, `./build.sh --cli-only` leaves the companion and profiler
+untouched. Each build entry point takes the shared benchmark lock before
+compilation and exits if a timed session holds it. Replacing a changed CLI
+also requires exclusive access so existing renderer jobs keep their executable.
 
 ```bash
 # Set this to the actual renderer worktree containing your edits.
@@ -51,6 +55,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --release
 (cd layers && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --release)
 (cd companion/core && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --release)
 ./tests/build.sh
+./tests/build-workflow.sh
 ./tests/windows-build.sh
 ./tests/idle.sh  # C++20 client, concurrent counters and layer build checks
 

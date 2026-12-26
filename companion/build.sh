@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=tools/build-cache.sh
+source "$base/../tools/build-cache.sh"
+devbench_lock_build
+cd "$base"
 if (( $# > 1 )) || [[ -n ${1:-} && $1 != --check ]]; then
     echo "Usage: $0 [--check]" >&2
     exit 2
@@ -10,8 +14,6 @@ exec 8>>build/companion.lock
 flock -x 8
 work=$(mktemp -d "$PWD/build/.control.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-# shellcheck source=tools/build-cache.sh
-source ../tools/build-cache.sh
 
 emit_ir() {
     local rt variables

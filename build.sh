@@ -2,11 +2,25 @@
 # Build all NieR DevBench native artifacts (companion DLL, Vulkan profiler layer and CLI).
 set -euo pipefail
 base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
-"$base/companion/build.sh"
-"$base/layers/build.sh"
-cd "$base"
+if (( $# > 1 )) || [[ $# == 1 && $1 != --cli-only ]]; then
+    echo "Usage: $0 [--cli-only]" >&2
+    exit 2
+fi
+# Serialize builders before taking a shared lock. A second builder waiting
+# on this checkout must not prevent the first from upgrading its lock.
 # shellcheck source=tools/build-cache.sh
-source tools/build-cache.sh
+source "$base/tools/build-cache.sh"
+mkdir -p "$base/build"
+exec 7>>"$base/build/cli.lock"
+flock -x 7
+devbench_lock_build
+artifacts=("$base/bin/devbench")
+if (( $# == 0 )); then
+    "$base/companion/build.sh"
+    "$base/layers/build.sh"
+    artifacts+=("$base/companion/build/xinput1_4.dll" "$base/layers/devbench_prof.so" "$base/layers/devbench_prof.json")
+fi
+cd "$base"
 
 # The CLI depends on the locked Blood packages. Include the actual sources
 # from the package store, and defer to Blood for other dependency layouts.
@@ -49,9 +63,7 @@ cli_toolchain() {
         LC_ALL=C sort -z | xargs -0r stat -Lc '%n %i %s %y %z'
 }
 
-mkdir -p bin build
-exec 7>>build/cli.lock
-flock -x 7
+mkdir -p bin
 key=
 # A forced compile needs no new CLI record. An old record remains usable
 # only if the next build verifies both its inputs and the executable bytes.
@@ -68,17 +80,13 @@ if [[ ! -x bin/devbench ]] || ! cache_matches bin/devbench build/cli.key "$key";
     # identity on repeat builds and coordinate a changed binary with test-nvr,
     # build-nvr and sessions using their existing benchmark lock.
     if [[ ! -x bin/devbench || -L bin/devbench ]] || ! cmp -s -- "$work/devbench" bin/devbench; then
-        lock=${NVR_BENCH_LOCK:-${XDG_RUNTIME_DIR:-/run/user/$UID}/nvr-benchmark.lock}
-        exec 9>>"$lock"
-        flock -xn 9 || { echo "DevBench is busy. Rebuild when renderer work has finished." >&2; exit 1; }
+        devbench_lock_publication
         mv -f -- "$work/devbench" bin/devbench
-        exec 9>&-
     fi
     if [[ -n $key ]] && current=$(cli_sources | sha256sum) && [[ $sources == "$current" ]]; then
         echo "$key $digest" > "$work/cli.key"
         mv -f -- "$work/cli.key" build/cli.key
     fi
 fi
-exec 7>&-
 echo "NieR DevBench build complete:"
-ls -lh "$base/companion/build/xinput1_4.dll" "$base/layers/devbench_prof.so" "$base/layers/devbench_prof.json" "$base/bin/devbench"
+ls -lh "${artifacts[@]}"
