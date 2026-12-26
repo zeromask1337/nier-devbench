@@ -1,0 +1,230 @@
+namespace telemetry
+
+@derive(Copy)
+priv struct Image {
+    fmt: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    samples: u32 = 0
+    usage: u32 = 0
+    aspect: u32 = 0
+    image: u64 = 0
+}
+
+priv struct Shader {
+    desc: BurstStage = BurstStage {}
+    sample: u32 = 0
+}
+
+priv struct Program {
+    id: u64 = 0
+    vs: BurstStage = BurstStage {}
+    fs: BurstStage = BurstStage {}
+    cs: BurstStage = BurstStage {}
+    samples: u32 = 0
+    shading: u32 = 0
+    minimum: f32 = 0.0
+    sample: u32 = 0
+}
+
+priv struct Swap {
+    w: u32 = 0
+    h: u32 = 0
+    fmt: u32 = 0
+    readable: bool = false
+    images: Vec<u64> = Vec.new<u64>()
+}
+
+priv struct Resources {
+    serial: u64 = 0
+    images: Map<u64, Image> = Map.new<u64, Image>()
+    views: Map<u64, Image> = Map.new<u64, Image>()
+    programs: Map<u64, Program> = Map.new<u64, Program>()
+    modules: Map<u64, Shader> = Map.new<u64, Shader>()
+    swaps: Map<u64, Swap> = Map.new<u64, Swap>()
+    queues: Map<u64, u32> = Map.new<u64, u32>()
+}
+
+// VkBaseInStructure, Linux x86-64 ABI. Both stage module definitions and
+// pipeline libraries may be carried inline on their owning pNext chain.
+priv fn resource_extension(chain: u64, kind: u32) -> u64 needs { std.Unsafe } {
+    let p = chain
+    while p != 0 {
+        if rd32(p) == kind { return p }
+        p = rd64(p, 8)
+    }
+    0
+}
+
+// The caller owns the words for the duration of this call. Re-enter through
+// Blood's checked C ABI to borrow exactly codeSize bytes without copying
+// them or retaining a pointer into the caller's create record.
+@c_fn("db_shader_record")
+priv fn shader_record(bytes: [u8], mut stage: BurstStage) -> u32 {
+    let hashes = [0u8; 80]
+    let flags = identify(bytes, mut hashes)
+    if flags == 0 { return 0 }
+    stage.bytes = bytes.len()
+    for i in 0..64u64 { stage.sha[i] = hashes[i] }
+    for i in 0..16u64 { stage.fnv[i] = hashes[64 + i] }
+    if flags & 4 != 0 {
+        let name = shader_match(bytes)
+        if name.len() <= stage.matcher.len() {
+            for i in 0..name.len() { stage.matcher[i] = name.byte(i) }
+        }
+    }
+    flags
+}
+
+priv fn shader_info(info: u64) -> Shader needs { std.Unsafe, VK } {
+    if info == 0 { return Shader {} }
+    // VkShaderModuleCreateInfo.codeSize and pCode
+    let size = rd64(info, 24)
+    let data = rd64(info, 32)
+    if size == 0 || data == 0 || size % 4 != 0 { return Shader {} }
+    let stage = BurstStage {}
+    let flags = VK.inspect(VK.shader_reader().raw(), data, size, mut stage)
+    if flags == 0 { return Shader {} }
+    Shader { desc: move stage, sample: (flags >> 1) & 1 }
+}
+
+priv fn pipeline_stage(res: Resources, stage: u64) -> Shader needs { std.Unsafe, VK } {
+    let module = rd64(stage, 24)
+    if module != 0 { return res.modules.lookup(module) ?? Shader {} }
+    shader_info(resource_extension(rd64(stage, 8), 16))
+}
+
+priv fn graphics_program(res: Resources, info: u64) -> Program needs { std.Unsafe, VK } {
+    let p = Program {}
+    // VkPipelineLibraryCreateInfoKHR provides inherited stage and sample state.
+    let libs = resource_extension(rd64(info, 8), 1000290000)
+    if libs != 0 {
+        let handles = rd64(libs, 24)
+        for i in 0..rd32(libs, 16).to_u64() {
+            if res.programs.get_view(rd64(handles, 8 * i)) is .Some(lib) {
+                if lib.vs.bytes != 0 { p.vs = lib.vs.clone() }
+                if lib.fs.bytes != 0 { p.fs = lib.fs.clone(); p.sample = lib.sample }
+                if lib.samples != 0 { p.samples = lib.samples }
+                p.shading |= lib.shading
+                p.minimum = std.num.max(p.minimum, lib.minimum)
+            }
+        }
+    }
+    // VkGraphicsPipelineCreateInfo.pStages points at 48-byte records.
+    let stages = rd64(info, 24)
+    for i in 0..rd32(info, 20).to_u64() {
+        let stage = stages + 48 * i
+        let kind = rd32(stage, 20)
+        if kind == 1 { p.vs = pipeline_stage(res, stage).desc }
+        if kind == 16 {
+            let fs = pipeline_stage(res, stage)
+            p.fs = move fs.desc
+            p.sample = fs.sample
+        }
+    }
+    let ms = rd64(info, 72)
+    if ms != 0 {
+        p.samples = rd32(ms, 20)
+        p.shading = if rd32(ms, 24) == 0 { 0 } else { 1 }
+        p.minimum = std.f32.from_bits(rd32(ms, 28))
+    }
+    p
+}
+
+priv fn resource_before(mut v: Device, op: u32, args: [u64]) {
+    let handle = args[1]
+    if op == OP_DestroyImage { let _ = v.res.images.remove(handle) }
+    if op == OP_DestroyImageView { let _ = v.res.views.remove(handle) }
+    if op == OP_DestroyShaderModule { let _ = v.res.modules.remove(handle) }
+    if op == OP_DestroyPipeline { let _ = v.res.programs.remove(handle) }
+    if op == OP_DestroySwapchainKHR {
+        if v.res.swaps.remove(handle) is .Some(s) {
+            for image in s.images { let _ = v.res.images.remove(image) }
+        }
+    }
+}
+
+priv fn resource_after(mut v: Device, op: u32, args: [u64], status: i32) needs { std.Unsafe, VK } {
+    // A partially successful pipeline batch can return an error and non-null
+    // pipeline handles. Capture those handles in creation order, including
+    // independent IDs when the driver recycles a handle after destruction.
+    if op == OP_CreateGraphicsPipelines || op == OP_CreateComputePipelines {
+        for i in 0..args[2] {
+            let h = rd64(args[5], i * 8)
+            if h == 0 { continue }
+            let p = if op == OP_CreateGraphicsPipelines {
+                graphics_program(v.res, args[3] + 144 * i)
+            } else {
+                Program { cs: pipeline_stage(v.res, args[3] + 96 * i + 24).desc }
+            }
+            v.res.serial += 1
+            p.id = v.res.serial
+            v.res.programs.insert(h, move p)
+            v.rec.pipelines += 1
+        }
+        return
+    }
+    if status != 0 { return }
+    let info = args[1]
+    if op == OP_GetDeviceQueue || op == OP_GetDeviceQueue2 {
+        let queue = rd64(if op == OP_GetDeviceQueue { args[3] } else { args[2] })
+        if queue == 0 { return }
+        if op == OP_GetDeviceQueue { v.res.queues.insert(queue, info.to_u32()) }
+        else if rd32(info, 16) == 0 { v.res.queues.insert(queue, rd32(info, 20)) }
+        return
+    }
+    let h = rd64(args[3])
+    if h == 0 { return }
+    if op == OP_CreateImage {
+        // VkImageCreateInfo.format, extent, samples, usage
+        v.res.images.insert(h, Image { fmt: rd32(info, 24), w: rd32(info, 28), h: rd32(info, 32),
+                                     samples: rd32(info, 48), usage: rd32(info, 56), image: h })
+    } else if op == OP_CreateImageView {
+        // VkImageViewCreateInfo.image, format, subresourceRange
+        let base = rd64(info, 24)
+        let image = v.res.images.lookup(base) ?? Image {}
+        image.image = base
+        image.fmt = rd32(info, 36)
+        image.aspect = rd32(info, 56)
+        let mip = std.num.min(31u32, rd32(info, 60))
+        image.w = std.num.max(1u32, image.w >> mip)
+        image.h = std.num.max(1u32, image.h >> mip)
+        v.res.views.insert(h, image)
+    } else if op == OP_CreateShaderModule {
+        v.res.modules.insert(h, shader_info(info))
+    }
+}
+
+// Ask for TRANSFER_SRC only on a compatible unprotected surface. Forward a
+// private VkSwapchainCreateInfoKHR copy so the application's flags stay intact.
+priv fn resource_swapchain(mut v: Device, args: [u64]) -> i32 needs { std.Unsafe, VK } {
+    let data = std.ffi.Ptr.from_raw<[u64; 13]>(args[1]).read()
+    let info = address(mut data)
+    let limits = [0u64; 7]
+    let caps = address(mut limits)
+    let allowed = v.capture && rd32(info, 16) & 2 == 0 && v.vk.caps != 0 &&
+                  VK.i3(v.vk.caps, v.vk.gpu, rd64(info, 24), caps) == 0 && rd32(caps, 48) & 1 != 0
+    let usage = rd32(info, 56) | (if allowed { 1u32 } else { 0u32 })
+    wr32(info, 56, usage)
+    let result = VK.i4(v.vk.CreateSwapchainKHR, args[0], info, args[2], args[3])
+    if result != 0 { return result }
+    let swap = rd64(args[3])
+    let s = Swap { readable: allowed, w: rd32(info, 44), h: rd32(info, 48), fmt: rd32(info, 36) }
+    let len = [0u64]
+    let count = address(mut len)
+    let get = v.vk.GetSwapchainImagesKHR
+    if get != 0 && VK.i4(get, args[0], swap, count, 0) == 0 && rd32(count) != 0 {
+        let images = Vec.filled<u64>(rd32(count).to_u64(), 0)
+        if VK.i4(get, args[0], swap, count, address(mut images)) == 0 && rd32(count).to_u64() <= images.len() {
+            images.truncate(rd32(count).to_u64())
+            s.images = move images
+        }
+    }
+    for image in s.images {
+        v.res.images.insert(image, Image { fmt: s.fmt, w: s.w, h: s.h, samples: 1, usage, image })
+    }
+    let row = "${std.perf.now_ns()},${s.w},${s.h},${s.fmt},${rd32(info, 88)},${s.images.len()},$usage\n"
+    log_csv(v.swaplog, row)
+    v.res.swaps.insert(swap, move s)
+    0
+}

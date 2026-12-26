@@ -1,0 +1,90 @@
+namespace telemetry
+
+// Keep these digests and the operand rules in sync with the renderer's
+// distortion.hpp. Only SPIR-V 1.6 with this exact normalized body matches.
+priv const DISTORTION_VS: str = "0daaf8c8db7f4e1611e8b3cc2c98ac848f9431ce0754407f1633f23f9e461461"
+priv const DISTORTION_FS: str = "a94af49de733c28539cca97fca057a46d250d8f54ffca03de5b2ea703c61bf35"
+
+priv fn id_operand(op: u32, i: u64) -> bool {
+    match op {
+        17 | 14 => false,
+        15 => i == 2 || i >= 5,
+        11 | 16 | 71 | 72 | 21 | 22 => i == 1,
+        25 | 23 | 43 => i <= 2,
+        32 => i != 2,
+        59 | 54 => i != 3,
+        81 => i <= 3,
+        12 => i != 4,
+        _ => true,
+    }
+}
+
+// Both matchers receive word-aligned, fully scanned instructions. Compact
+// IDs by first occurrence and hash each literal unchanged. Never rewrite a
+// shader, even temporarily, in application-owned memory.
+priv fn compact_signature(code: [u8]) -> str {
+    if code.len() < 24 || code.len() > 16384 || std.bytes.load_u32_le(code, 4) != 0x10600 ||
+        std.bytes.load_u32_le(code, 16) != 0 { return "" }
+    let bound = std.bytes.load_u32_le(code, 12).to_u64()
+    if bound == 0 || bound > 4096 { return "" }
+    let ids = Vec.filled<u32>(bound, 0)
+    let next = 1u32
+    let body = std.bytes.Bytes.with_capacity(code.len() - 20)
+    let at = 20u64
+    while at < code.len() {
+        let start = at
+        let header = std.bytes.load_u32_le(code, start)
+        let n = (header >> 16).to_u64()
+        if n == 0 || n * 4 > code.len() - start { return "" }
+        at += n * 4
+        let op = header & 65535
+        if (op >= 2 && op <= 8) || op == 317 || op == 330 { continue }
+        if op == 15 {
+            if n < 5 || std.bytes.load_u32_le(code, start + 12) != 0x6e69616d || code[start + 16] != 0 { return "" }
+            let stage = std.bytes.load_u32_le(code, start + 4)
+            if stage != 0 && stage != 4 { return "" }
+        }
+        body.push_u32_le(header)
+        for i in 1..n {
+            let word = std.bytes.load_u32_le(code, start + 4 * i)
+            if id_operand(op, i) {
+                let id = word.to_u64()
+                if id == 0 || id >= bound { return "" }
+                if ids[id] == 0 {
+                    ids[id] = next
+                    next += 1
+                }
+                word = ids[id]
+            }
+            body.push_u32_le(word)
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(body.view_of()))
+}
+
+priv fn shader_match(code: [u8]) -> str {
+    if code.len() < 24 || code.len() % 4 != 0 || std.bytes.load_u32_le(code, 0) != 0x07230203 { return "" }
+    let at = 20u64
+    let name = 0u32
+    while at < code.len() {
+        let header = std.bytes.load_u32_le(code, at)
+        let size = (header >> 16).to_u64() * 4
+        if size == 0 || size > code.len() - at { return "" }
+        if (header & 65535) == 54 { break }
+        if header == 0x30005 && std.bytes.load_u32_le(code, at + 8) == 0x00353274 {
+            if name != 0 { return "" }
+            name = std.bytes.load_u32_le(code, at + 4)
+        }
+        at += size
+    }
+    if name != 0 {
+        let words = Vec.with_capacity<u32>(code.len() / 4)
+        for i in 0..code.len() / 4 { words.push(std.bytes.load_u32_le(code, i * 4)) }
+        if probe_reader(words, name) { return "probe_reader" }
+        return ""
+    }
+    let digest = compact_signature(code)
+    if digest == DISTORTION_VS { return "distortion_vs" }
+    if digest == DISTORTION_FS { return "distortion_fs" }
+    ""
+}

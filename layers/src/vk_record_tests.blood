@@ -1,0 +1,278 @@
+namespace telemetry
+
+// The fake driver records query calls into test-owned memory. The numeric
+// handles are never passed to Vulkan and no GPU or display is required.
+priv extern service RecorderFixture {
+    @c_symbol("db_record_test_command") fn command() -> std.ffi.CFn<fn(u64, u64, u64, u64)>
+    @c_symbol("db_record_test_destroy") fn destroy() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_record_test_results") fn results() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64) -> i32>
+}
+
+@c_fn("db_record_test_command")
+priv fn fixture_command(c: u64, first: u64, _second: u64, last: u64) {
+    provide { std.Unsafe } {
+        if first == VK_BOTTOM_OF_PIPE {
+            wr64(c, 8, rd64(c, 8) + 1)
+            wr64(c, 48, last)
+        } else {
+            wr64(c, 0, rd64(c) + 1)
+        }
+    }
+}
+
+@c_fn("db_record_test_destroy")
+priv fn fixture_destroy(d: u64, pool: u64, _allocator: u64) {
+    provide { std.Unsafe } {
+        wr64(d, 16, rd64(d, 16) + 1)
+        wr64(d, 24, pool)
+    }
+}
+
+@c_fn("db_record_test_results")
+priv fn fixture_results(d: u64, _pool: u64, first: u64, count: u64, bytes: u64, out: u64,
+                        stride: u64, flags: u64) -> i32 {
+    provide { std.Unsafe } {
+        if first != 0 || bytes != count * 16 || stride != 16 || flags != 5 { return -1 }
+        wr64(d, 32, rd64(d, 32) + 1)
+        let missing = rd64(d, 40) != 0
+        for i in 0..count {
+            wr64(out, i * stride, 1000 * (i + 1))
+            wr64(out, i * stride + 8, if missing && i == count - 1 { 0 } else { 1 })
+        }
+        if missing { return 1 }
+        0
+    }
+}
+
+priv fn fixture_device(handle: u64, dir: str) -> Device needs { RecorderFixture } {
+    let v = Device { dir: dir.clone(), frames: 1 }
+    v.vk.handle = handle
+    v.vk.CmdResetQueryPool = RecorderFixture.command().raw()
+    v.vk.CmdWriteTimestamp = RecorderFixture.command().raw()
+    v.vk.DestroyQueryPool = RecorderFixture.destroy().raw()
+    v.vk.GetQueryPoolResults = RecorderFixture.results().raw()
+    v.rec = Recorder {
+        pool: 99, tag: "zone", recording: true, detailed: true, pre_reset: true,
+        capacity: 65536, first: 3, frame: 3, count: 2,
+    }
+    v.rec.commands.insert(handle, RecordedCommand { owner: 33, bits: 64, eligible: true, primary: true, one_shot: true })
+    v
+}
+
+test "recorder retries incomplete timestamps and holds retired pools until command reset" {
+    provide { std.Unsafe } { provide { std.sys.Host, VK, RecorderFixture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let calls = [0u64; 7]
+        let c = address(mut calls)
+        let v = fixture_device(c, dir.path())
+        v.rec.pre_reset = false
+        let e = record_before(mut v, OP_CmdDispatch, [c, 1, 2, 3])
+        record_after(mut v, OP_CmdDispatch, [c, 1, 2, 3], 0, e)
+        assert e == 1 && v.rec.dispatches == 1
+        assert calls[0] == 1 && calls[1] == 2 && calls[6] == 1
+        v.rec.frame += 2
+        v.rec.recording = false
+        v.rec.drain = 16
+        calls[5] = 1
+        assert !record_flush(mut v, false)
+        assert calls[4] == 1 && !std.sys.Fs.exists(dir.join("zone.done")?)?
+        calls[5] = 0
+        assert record_flush(mut v, false)
+        assert calls[4] == 2 && calls[2] == 0
+        assert std.sys.Fs.read_text(dir.join("zone.events.csv")?)?.contains("\n1,3,dispatch,0,1000,2000,64,1,1,")
+        assert v.rec.pool == 0 && v.rec.retired.get(99)? == 1
+        v.rec.pool = 100
+        v.rec.recording = true
+        v.rec.capacity = 16
+        assert record_before(mut v, OP_CmdDispatchIndirect, [c, 1, 0]) == 0
+        assert v.rec.skipped == 1
+        record_after(mut v, OP_ResetCommandPool, [c, 33, 0], -1, 0)
+        assert calls[2] == 0
+        record_after(mut v, OP_ResetCommandPool, [c, 33, 0], 0, 0)
+        assert calls[2] == 1 && calls[3] == 99 && v.rec.retired.is_empty()
+        record_destroy(mut v)
+        assert calls[2] == 2 && calls[3] == 100
+    } }
+}
+
+test "detailed draws retain ordered snapshots across recycled pipelines, split batches and destroyed objects" {
+    provide { std.Unsafe } { provide { std.sys.Host, VK, RecorderFixture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let calls = [0u64; 7]
+        let c = address(mut calls)
+        let v = fixture_device(c, dir.path())
+        let info = [0u64; 9]
+        let color = [0u64; 9]
+        let at = address(mut info)
+        let a = address(mut color)
+        wr32(at, 28, 2560)
+        wr32(at, 32, 1440)
+        wr32(at, 44, 1)
+        wr64(at, 48, a)
+        wr64(a, 16, 44)
+        wr32(a, 28, 2)
+        wr32(a, 44, 1)
+        v.res.views.insert(44, Image { w: 2560, h: 1440, fmt: 37, samples: 8 })
+        let _ = record_before(mut v, OP_CmdBeginRenderingKHR, [c, at])
+        for i in 0..147u64 {
+            let id = 147 - i
+            v.res.programs.insert(88, Program { id, samples: 8, sample: 1, fs: BurstStage { sha: ['f'; 64] } })
+            let _ = record_before(mut v, OP_CmdBindPipeline, [c, 0, 88])
+            let draw = [c, 2, 3, 0, 0, 0]
+            let e = record_before(mut v, OP_CmdDrawIndexed, draw)
+            assert e.to_u64() == i * 2 + 3
+            record_after(mut v, OP_CmdDrawIndexed, draw, 0, e)
+        }
+        let _ = record_before(mut v, OP_CmdPipelineBarrier2, [c, 0])
+        let _ = record_before(mut v, OP_CmdClearAttachments, [c, 1, 0, 1, 0])
+        record_after(mut v, OP_CmdEndRenderingKHR, [c], 0, 0)
+        assert v.rec.data.scopes.len() == 1 && v.rec.data.slots.len() == 148
+        assert calls[0] == 0 && calls[1] == 296 && calls[6] == 1
+        v.res.programs.clear()
+        v.rec.frame += 2
+        assert record_flush(mut v, true)
+        let events = std.sys.Fs.read_text(dir.join("zone.events.csv")?)?
+        let shaders = std.sys.Fs.read_text(dir.join("zone.shaders.csv")?)?
+        assert events.lines().len() == 149 && shaders.lines().len() == 295
+        assert events.contains("\n1,3,render,0,1000,2000,64,1,1,2560,1440,37,8,2,1,0,0,1,0,147,147,0,882,0,0,0,1,2560,1440,1\n")
+        assert events.contains("\n3,3,draw,1,3000,4000,64,1,1,")
+        let rows = shaders.lines()
+        for i in 0..147u64 {
+            assert rows[i + 1].starts_with("1,3,${i + 1},,ffffffff")
+            assert rows[i + 148].starts_with("${i * 2 + 3},3,${147 - i},,ffffffff")
+        }
+        let audit = std.sys.Fs.read_text(dir.join("zone.audit.json")?)?
+        assert audit.starts_with("{\"draws_8x\":147,\"sample_shading_draws\":147,\"unknown_draws\":0,\"offenders\":[\"ffffffff")
+        record_destroy(mut v)
+        assert calls[2] == 1 && calls[3] == 99
+    } }
+}
+
+test "recorder skips suspended and simultaneous rendering and handles 1.3 transfers" {
+    provide { std.Unsafe } { provide { std.sys.Host, VK, RecorderFixture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let calls = [0u64; 7]
+        let c = address(mut calls)
+        let v = fixture_device(c, dir.path())
+        let info = [0u64; 9]
+        let p = address(mut info)
+        wr32(p, 16, 2)
+        let _ = record_before(mut v, OP_CmdBeginRendering, [c, p])
+        record_after(mut v, OP_CmdEndRendering, [c], 0, 0)
+        assert v.rec.skipped == 1 && v.rec.data.slots.is_empty()
+        wr32(p, 16, 4)
+        record_after(mut v, OP_BeginCommandBuffer, [c, p], 0, 0)
+        assert record_before(mut v, OP_CmdDispatchIndirect, [c, 0, 0]) == 0
+        assert v.rec.skipped == 2 && v.rec.data.slots.is_empty()
+        wr32(p, 16, 1)
+        record_after(mut v, OP_BeginCommandBuffer, [c, p], 0, 0)
+        v.res.images.insert(71, Image { w: 300, h: 100, samples: 4, fmt: 42 })
+        wr64(p, 16, 71)
+        wr32(p, 40, 13)
+        let e = record_before(mut v, OP_CmdCopyImageToBuffer2KHR, [c, p])
+        record_after(mut v, OP_CmdCopyImageToBuffer2KHR, [c, p], 0, e)
+        assert e == 1 && v.rec.data.scopes[0].row.x == 13 && v.rec.data.scopes[0].row.w == 300
+        v.rec.capacity = 2
+        assert record_before(mut v, OP_CmdCopyBuffer, [c, 0, 0, 13, 0]) == 0 && v.rec.skipped == 3
+        v.rec.drain = 64
+        calls[5] = 1
+        assert record_flush(mut v, false)
+        assert std.sys.Fs.read_text(dir.join("zone.meta.json")?)?.contains("\"queries\":2,\"missing\":1,\"skipped\":3,\"result\":1")
+        let cmd = [c]
+        let _ = record_before(mut v, OP_FreeCommandBuffers, [c, 33, 1, address(mut cmd)])
+        assert calls[2] == 1 && calls[3] == 99 && v.rec.commands.is_empty()
+        record_destroy(mut v)
+        assert calls[2] == 1
+    } }
+}
+
+test "recorder never signals completion if frame logging failed" {
+    provide { std.Unsafe } { provide { std.sys.Host, VK, RecorderFixture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let calls = [0u64; 7]
+        let c = address(mut calls)
+        let v = fixture_device(c, dir.path())
+        v.frames = -1
+        assert record_flush(mut v, true)
+        assert v.rec.pool == 0 && calls[2] == 1 && calls[3] == 99
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    } }
+}
+
+test "pass-level batches preserve the first draw, indexed counts and pipeline ownership" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        v.rec.recording = true
+        v.rec.commands.insert(7, RecordedCommand { scope: 1, graphics: 123 })
+        v.res.programs.insert(123, Program { id: 11 })
+        v.res.programs.insert(456, Program { id: 22 })
+        v.rec.data.scopes.push(RecordedScope { row: BurstEvent { event: 1, draws: 2 } })
+        let words = [7u64, vk_pair(3, 5), 27, 70, 0, 0]
+        let pending = address(mut words)
+        drain_draws(mut v, pending)
+        drain_draws(mut v, pending)
+        assert v.rec.draws == 3 && v.rec.indexed == 5 && rd64(pending) == 0
+        record_bind(mut v, 7, 0, 456)
+        wr64(pending, 0, 7)
+        wr32(pending, 8, 1)
+        wr64(pending, 16, 8)
+        drain_draws(mut v, pending)
+        let pass = v.rec.data.scopes[0]
+        assert pass.row.draws == 11 && pass.row.indexed == 5
+        assert pass.row.vertices == 35 && pass.row.indices == 70
+        assert pass.uses.len() == 2 && pass.uses[0].pipeline == 11 && pass.uses[1].pipeline == 22
+        assert pass.uses[0].first_draw == 2 && pass.uses[0].draws == 8 && pass.uses[0].indexed == 5
+        assert pass.uses[1].first_draw == 10 && pass.uses[1].vertices == 8 && pass.uses[1].indices == 0
+    } }
+}
+
+test "detailed batches retain query order and stop before the pool limit" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        v.vk.CmdWriteTimestamp = 42
+        v.rec.recording = true
+        v.rec.detailed = true
+        v.rec.pool = 11
+        v.rec.pre_reset = true
+        v.rec.frame = 17
+        v.rec.capacity = 1024
+        v.rec.data.slots.push(RecordedSlot { scope: 0, frame: 17 })
+        v.rec.data.scopes.push(RecordedScope { row: BurstEvent { event: 1 } })
+        let cmd = RecordedCommand {
+            eligible: true, inside: true, primary: true, one_shot: true,
+            scope: 1, pool: 11, bits: 64, graphics: 123,
+        }
+        v.rec.commands.insert(7, cmd)
+        v.res.programs.insert(123, Program { id: 11 })
+        let words = [0u64; 13]
+        let p = address(mut words)
+        wr64(p, DETAIL, 1)
+        prepare_draws(v, p, 7)
+        assert rd64(p, TARGET) == 7 && rd32(p, FIRST_QUERY) == 2 && rd32(p, DRAW_LIMIT) == 256
+        v.rec.capacity = 6
+        prepare_draws(v, p, 7)
+        assert rd32(p, DRAW_LIMIT) == 2 && rd64(p, POOL) == 11 && rd64(p, TICK) == 42
+        wr64(p, 0, 7)
+        wr64(p, 8, vk_pair(1, 1))
+        wr64(p, 16, 5)
+        wr64(p, 24, 9)
+        wr64(p, DRAW_LIST, 9)
+        wr64(p, DRAW_LIST + 8, 1)
+        wr64(p, DRAW_LIST + 16, 5)
+        drain_draws(mut v, p)
+        assert v.rec.data.slots.len() == 3 && v.rec.data.slots[1].indexed && !v.rec.data.slots[2].indexed
+        assert v.rec.data.slots[1].count == 9 && v.rec.data.slots[2].count == 5
+        assert v.rec.data.slots[1].pipeline == 11 && v.rec.data.slots[2].frame == 17
+        prepare_draws(v, p, 7)
+        assert rd64(p, TARGET) == 0
+        v.rec.capacity = 1024
+        cmd.multi = true
+        v.rec.commands.insert(7, cmd)
+        prepare_draws(v, p, 7)
+        assert rd64(p, TARGET) == 0
+    } }
+}

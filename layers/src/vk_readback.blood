@@ -1,0 +1,179 @@
+namespace telemetry
+
+// Take the handles and properties needed by a private queue submission while
+// the device is locked. No references into resource maps survive the unlock.
+priv struct Readback {
+    vk: Dispatch = Dispatch {}
+    family: u32 = std.u32.MAX
+    memory_types: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    fmt: u32 = 0
+    image: u64 = 0
+}
+
+priv fn readback_plan(v: Device, family: u32, info: u64) -> Readback needs { std.Unsafe, VK } {
+    let plan = Readback { vk: v.vk.clone() }
+    if family.to_u64() < v.families.len() && v.families[family.to_u64()].flags & 7 != 0 {
+        plan.family = family
+    }
+    // Query reset submissions have no swapchain or staging memory.
+    if info == 0 || rd32(info, 32) == 0 { return plan }
+    let swaps = rd64(info, 40)
+    let indices = rd64(info, 48)
+    if swaps == 0 || indices == 0 { return plan }
+    if v.res.swaps.get_view(rd64(swaps)) is .Some(s) {
+        plan.w = s.w
+        plan.h = s.h
+        plan.fmt = s.fmt
+        let index = rd32(indices).to_u64()
+        if s.readable && index < s.images.len() { plan.image = s.images[index] }
+    }
+    if plan.image == 0 { return plan }
+    for i in 0..std.num.min(v.memory.len(), 32u64) {
+        if v.memory[i] & 2 != 0 { plan.memory_types |= 1u32 << i.to_u32() } // HOST_VISIBLE
+    }
+    plan
+}
+
+@derive(Copy)
+priv struct OneShot {
+    pool: u64 = 0
+    cmd: u64 = 0
+    buffer: u64 = 0
+    memory: u64 = 0
+    fence: u64 = 0
+    data: u64 = 0
+}
+
+priv fn close_shot(v: Dispatch, shot: OneShot) needs { VK } {
+    let d = v.handle
+    if shot.data != 0 { VK.v2(v.UnmapMemory, d, shot.memory) }
+    if shot.fence != 0 { VK.v3(v.DestroyFence, d, shot.fence, 0) }
+    if shot.pool != 0 { VK.v3(v.DestroyCommandPool, d, shot.pool, 0) }
+    if shot.buffer != 0 { VK.v3(v.DestroyBuffer, d, shot.buffer, 0) }
+    if shot.memory != 0 { VK.v3(v.FreeMemory, d, shot.memory, 0) }
+}
+
+// Vulkan x86-64 ABI. Pair successive 32-bit members in one aligned word.
+// Every create record below starts with sType and a null pNext.
+@inline
+priv fn vk_pair(low: u32, high: u32) -> u64 { low.to_u64() | (high.to_u64() << 32) }
+
+priv fn begin_shot(v: Dispatch, family: u32, mut shot: OneShot) -> bool needs { std.Unsafe, VK } {
+    if v.set_loader == 0 || family == std.u32.MAX { return false }
+    let result = [0u64]
+    let out = address(mut result)
+    let pool = [39u64, 0, vk_pair(1, family)] // TRANSIENT
+    if VK.i4(v.CreateCommandPool, v.handle, address(mut pool), 0, out) != 0 { return false }
+    shot.pool = rd64(out)
+    let allocate = [40u64, 0, shot.pool, vk_pair(0, 1)] // one primary buffer
+    if VK.i3(v.AllocateCommandBuffers, v.handle, address(mut allocate), out) != 0 { return false }
+    shot.cmd = rd64(out)
+    if VK.i2(v.set_loader, v.handle, shot.cmd) != 0 { return false }
+    let begin = [42u64, 0, 1, 0] // ONE_TIME_SUBMIT
+    VK.i2(v.BeginCommandBuffer, shot.cmd, address(mut begin)) == 0
+}
+
+priv fn keep_stages(_stages: [u64]) {}
+
+priv fn submit_shot(v: Dispatch, mut shot: OneShot, queue: u64, present: u64)
+    -> bool needs { std.Unsafe, VK } {
+    if VK.i1(v.EndCommandBuffer, shot.cmd) != 0 { return false }
+    let create = [8u64, 0, 0] // VkFenceCreateInfo
+    let result = [0u64]
+    let fence = address(mut result)
+    if VK.i4(v.CreateFence, v.handle, address(mut create), 0, fence) != 0 { return false }
+    shot.fence = rd64(fence)
+    let n = if present == 0 { 0u64 } else { rd32(present, 16).to_u64() }
+    let waits = if n == 0 { 0u64 } else { rd64(present, 24) }
+    let stages = Vec.filled<u64>((n + 1) / 2, vk_pair(0x10000, 0x10000)) // ALL_COMMANDS
+    defer keep_stages(stages)
+    let masks = if n == 0 { 0u64 } else { address(mut stages) }
+    let cmds = [shot.cmd]
+    let submit = [4u64, 0, n, waits, masks, 1, address(mut cmds), 0, 0]
+    if VK.i4(v.QueueSubmit, queue, 1, address(mut submit), shot.fence) != 0 { return false }
+    // The successful submission consumes every binary wait. Do not wait again
+    // during presentation, even if a later fence, mapping or file check fails.
+    if present != 0 {
+        wr32(present, 16, 0)
+        wr64(present, 24, 0)
+    }
+    if VK.i5(v.WaitForFences, v.handle, 1, fence, 1, std.u64.MAX) == 0 { return true }
+    let _ = VK.i1(v.QueueWaitIdle, queue)
+    false
+}
+
+priv fn reset_queries(plan: Readback, queue: u64, pool: u64, count: u32) -> bool needs { std.Unsafe, VK } {
+    let shot = OneShot {}
+    defer close_shot(plan.vk, shot)
+    if !begin_shot(plan.vk, plan.family, mut shot) { return false }
+    VK.v4(plan.vk.CmdResetQueryPool, shot.cmd, pool, 0, count.to_u64())
+    submit_shot(plan.vk, mut shot, queue, 0)
+}
+
+priv fn staging_buffer(v: Dispatch, types: u32, size: u64, mut shot: OneShot) -> bool needs { std.Unsafe, VK } {
+    let result = [0u64]
+    let out = address(mut result)
+    let create = [12u64, 0, 0, size, 2, 0, 0] // VkBufferCreateInfo, TRANSFER_DST
+    let d = v.handle
+    if VK.i4(v.CreateBuffer, d, address(mut create), 0, out) != 0 { return false }
+    shot.buffer = rd64(out)
+    let requirements = [0u64; 3]
+    let req = address(mut requirements)
+    VK.v3(v.GetBufferMemoryRequirements, d, shot.buffer, req)
+    let compatible = rd32(req, 16) & types
+    for i in 0..32u64 {
+        if compatible & (1u32 << i.to_u32()) == 0 { continue }
+        let allocate = [5u64, 0, rd64(req), i] // VkMemoryAllocateInfo
+        if VK.i4(v.AllocateMemory, d, address(mut allocate), 0, out) != 0 { continue }
+        shot.memory = rd64(out)
+        if VK.i4(v.BindBufferMemory, d, shot.buffer, shot.memory, 0) != 0 { return false }
+        if VK.i6(v.MapMemory, d, shot.memory, 0, std.u64.MAX, 0, out) != 0 { return false }
+        shot.data = rd64(out)
+        return shot.data != 0
+    }
+    false
+}
+
+priv fn copy_present(plan: Readback, shot: OneShot) needs { std.Unsafe, VK } {
+    let present = 1000001002u32
+    let transfer_src = 6u32
+    let transfer = 0x1000u64
+    // MEMORY_WRITE -> TRANSFER_READ, PRESENT_SRC_KHR -> TRANSFER_SRC_OPTIMAL
+    // with both queue families ignored and one color mip/layer.
+    let barrier = [45u64, 0, vk_pair(0x10000, 0x0800), vk_pair(present, transfer_src),
+                   std.u64.MAX, plan.image, vk_pair(1, 0), vk_pair(1, 0), 1]
+    let cmd = shot.cmd
+    let sync = plan.vk.CmdPipelineBarrier
+    VK.v10(sync, cmd, 0x10000, transfer, 0, 0, 0, 0, 0, 1, address(mut barrier))
+    let copy = [0u64, 0, vk_pair(1, 0), vk_pair(0, 1), 0, vk_pair(0, plan.w), vk_pair(plan.h, 1)]
+    VK.v6(plan.vk.CmdCopyImageToBuffer, cmd, plan.image, transfer_src.to_u64(), shot.buffer, 1, address(mut copy))
+    // Restore presentation layout, and make all transfer writes host-readable.
+    barrier[2] = vk_pair(0x0800, 0)
+    barrier[3] = vk_pair(transfer_src, present)
+    let host = [46u64, 0, vk_pair(0x1000, 0x2000)]
+    VK.v10(sync, cmd, transfer, 0x6000, 0, 1, address(mut host), 0, 0, 1, address(mut barrier))
+}
+
+priv fn readback(plan: Readback, queue: u64, info: u64, path: str)
+    -> bool needs { std.Unsafe, VK, std.sys.Fs } {
+    if plan.image == 0 || plan.memory_types == 0 || info == 0 { return false }
+    let layout = match plan.fmt {
+        37 | 43 => 0u32, // R8G8B8A8 UNORM or SRGB
+        44 | 50 => 1u32, // B8G8R8A8 UNORM or SRGB
+        64 => 2u32,      // A2B10G10R10 UNORM
+        _ => return false,
+    }
+    let pixels = plan.w.to_u64() * plan.h.to_u64()
+    if pixels == 0 || pixels > std.u64.MAX / 4 { return false }
+    let shot = OneShot {}
+    defer close_shot(plan.vk, shot)
+    if !begin_shot(plan.vk, plan.family, mut shot) ||
+       !staging_buffer(plan.vk, plan.memory_types, pixels * 4, mut shot) { return false }
+    copy_present(plan, shot)
+    if !submit_shot(plan.vk, mut shot, queue, info) { return false }
+    let range = [6u64, 0, shot.memory, 0, std.u64.MAX]
+    if VK.i3(plan.vk.InvalidateMappedMemoryRanges, plan.vk.handle, 1, address(mut range)) != 0 { return false }
+    mapped_capture(path, shot.data, plan.w, plan.h, layout)
+}

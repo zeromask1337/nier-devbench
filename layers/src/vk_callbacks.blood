@@ -1,0 +1,401 @@
+namespace telemetry
+
+// C-callable layer entry points. Pointers stay borrowed for one Vulkan
+// call. The registry returns these only if the downstream call exists.
+
+@c_fn("db_GetDeviceQueue")
+priv fn layer_GetDeviceQueue(device: u64, queue_family_index: u32, queue_index: u32, p_queue: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_GetDeviceQueue, [device, queue_family_index.to_u64(), queue_index.to_u64(), p_queue])
+    } }
+}
+
+@c_fn("db_GetDeviceQueue2")
+priv fn layer_GetDeviceQueue2(device: u64, p_queue_info: u64, p_queue: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_GetDeviceQueue2, [device, p_queue_info, p_queue])
+    } }
+}
+
+@c_fn("db_CreateSwapchainKHR")
+priv fn layer_CreateSwapchainKHR(device: u64, p_create_info: u64, p_allocator: u64, p_swapchain: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_CreateSwapchainKHR, [device, p_create_info, p_allocator, p_swapchain])
+    } }
+}
+
+@c_fn("db_DestroySwapchainKHR")
+priv fn layer_DestroySwapchainKHR(device: u64, swapchain: u64, p_allocator: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_DestroySwapchainKHR, [device, swapchain, p_allocator])
+    } }
+}
+
+@c_fn("db_CreateImage")
+priv fn layer_CreateImage(device: u64, p_create_info: u64, p_allocator: u64, p_image: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_CreateImage, [device, p_create_info, p_allocator, p_image])
+    } }
+}
+
+@c_fn("db_CreateImageView")
+priv fn layer_CreateImageView(device: u64, p_create_info: u64, p_allocator: u64, p_view: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_CreateImageView, [device, p_create_info, p_allocator, p_view])
+    } }
+}
+
+@c_fn("db_DestroyImage")
+priv fn layer_DestroyImage(device: u64, image: u64, p_allocator: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_DestroyImage, [device, image, p_allocator])
+    } }
+}
+
+@c_fn("db_DestroyImageView")
+priv fn layer_DestroyImageView(device: u64, image_view: u64, p_allocator: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_DestroyImageView, [device, image_view, p_allocator])
+    } }
+}
+
+@c_fn("db_CreateShaderModule")
+priv fn layer_CreateShaderModule(device: u64, p_create_info: u64, p_allocator: u64, p_shader_module: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_CreateShaderModule, [device, p_create_info, p_allocator, p_shader_module])
+    } }
+}
+
+@c_fn("db_DestroyShaderModule")
+priv fn layer_DestroyShaderModule(device: u64, shader_module: u64, p_allocator: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_DestroyShaderModule, [device, shader_module, p_allocator])
+    } }
+}
+
+@c_fn("db_CreateGraphicsPipelines")
+priv fn layer_CreateGraphicsPipelines(device: u64, pipeline_cache: u64, create_info_count: u32, p_create_infos: u64, p_allocator: u64, p_pipelines: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_CreateGraphicsPipelines, [device, pipeline_cache, create_info_count.to_u64(), p_create_infos, p_allocator, p_pipelines])
+    } }
+}
+
+@c_fn("db_CreateComputePipelines")
+priv fn layer_CreateComputePipelines(device: u64, pipeline_cache: u64, create_info_count: u32, p_create_infos: u64, p_allocator: u64, p_pipelines: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_CreateComputePipelines, [device, pipeline_cache, create_info_count.to_u64(), p_create_infos, p_allocator, p_pipelines])
+    } }
+}
+
+@c_fn("db_DestroyPipeline")
+priv fn layer_DestroyPipeline(device: u64, pipeline: u64, p_allocator: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_DestroyPipeline, [device, pipeline, p_allocator])
+    } }
+}
+
+@c_fn("db_CmdBindPipeline")
+priv fn layer_CmdBindPipeline(command_buffer: u64, pipeline_bind_point: u32, pipeline: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBindPipeline, [command_buffer, pipeline_bind_point.to_u64(), pipeline])
+    } }
+}
+
+@c_fn("db_CreateCommandPool")
+priv fn layer_CreateCommandPool(device: u64, p_create_info: u64, p_allocator: u64, p_command_pool: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_CreateCommandPool, [device, p_create_info, p_allocator, p_command_pool])
+    } }
+}
+
+@c_fn("db_DestroyCommandPool")
+priv fn layer_DestroyCommandPool(device: u64, command_pool: u64, p_allocator: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_DestroyCommandPool, [device, command_pool, p_allocator])
+    } }
+}
+
+@c_fn("db_ResetCommandPool")
+priv fn layer_ResetCommandPool(device: u64, command_pool: u64, flags: u32) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_ResetCommandPool, [device, command_pool, flags.to_u64()])
+    } }
+}
+
+@c_fn("db_AllocateCommandBuffers")
+priv fn layer_AllocateCommandBuffers(device: u64, p_allocate_info: u64, p_command_buffers: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_AllocateCommandBuffers, [device, p_allocate_info, p_command_buffers])
+    } }
+}
+
+@c_fn("db_FreeCommandBuffers")
+priv fn layer_FreeCommandBuffers(device: u64, command_pool: u64, command_buffer_count: u32, p_command_buffers: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_FreeCommandBuffers, [device, command_pool, command_buffer_count.to_u64(), p_command_buffers])
+    } }
+}
+
+@c_fn("db_BeginCommandBuffer")
+priv fn layer_BeginCommandBuffer(command_buffer: u64, p_begin_info: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_BeginCommandBuffer, [command_buffer, p_begin_info])
+    } }
+}
+
+@c_fn("db_ResetCommandBuffer")
+priv fn layer_ResetCommandBuffer(command_buffer: u64, flags: u32) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        device_call(OP_ResetCommandBuffer, [command_buffer, flags.to_u64()])
+    } }
+}
+
+@c_fn("db_CmdBeginRendering")
+priv fn layer_CmdBeginRendering(command_buffer: u64, p_rendering_info: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBeginRendering, [command_buffer, p_rendering_info])
+    } }
+}
+
+@c_fn("db_CmdBeginRenderingKHR")
+priv fn layer_CmdBeginRenderingKHR(command_buffer: u64, p_rendering_info: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBeginRenderingKHR, [command_buffer, p_rendering_info])
+    } }
+}
+
+@c_fn("db_CmdEndRendering")
+priv fn layer_CmdEndRendering(command_buffer: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdEndRendering, [command_buffer])
+    } }
+}
+
+@c_fn("db_CmdEndRenderingKHR")
+priv fn layer_CmdEndRenderingKHR(command_buffer: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdEndRenderingKHR, [command_buffer])
+    } }
+}
+
+@c_fn("db_CmdDraw", signal_safe: true)
+priv fn layer_CmdDraw(command_buffer: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+    idle_draw(command_buffer, vertex_count, instance_count, first_vertex, first_instance)
+}
+
+@c_fn("db_CmdDrawIndexed", signal_safe: true)
+priv fn layer_CmdDrawIndexed(command_buffer: u64, index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+    idle_indexed(command_buffer, index_count, instance_count, first_index, vertex_offset, first_instance)
+}
+
+@c_fn("db_CmdDrawIndirect", signal_safe: true)
+priv fn layer_CmdDrawIndirect(command_buffer: u64, buffer: u64, offset: u64, draw_count: u32, stride: u32) {
+    idle_command(OP_CmdDrawIndirect, [command_buffer, buffer, offset, draw_count.to_u64(), stride.to_u64()])
+}
+
+@c_fn("db_CmdDrawIndexedIndirect", signal_safe: true)
+priv fn layer_CmdDrawIndexedIndirect(command_buffer: u64, buffer: u64, offset: u64, draw_count: u32, stride: u32) {
+    idle_command(OP_CmdDrawIndexedIndirect, [command_buffer, buffer, offset, draw_count.to_u64(), stride.to_u64()])
+}
+
+@c_fn("db_CmdDrawIndirectCount", signal_safe: true)
+priv fn layer_CmdDrawIndirectCount(command_buffer: u64, buffer: u64, offset: u64, count_buffer: u64, count_buffer_offset: u64, max_draw_count: u32, stride: u32) {
+    idle_command(OP_CmdDrawIndirectCount, [command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count.to_u64(), stride.to_u64()])
+}
+
+@c_fn("db_CmdDrawIndirectCountKHR", signal_safe: true)
+priv fn layer_CmdDrawIndirectCountKHR(command_buffer: u64, buffer: u64, offset: u64, count_buffer: u64, count_buffer_offset: u64, max_draw_count: u32, stride: u32) {
+    idle_command(OP_CmdDrawIndirectCountKHR, [command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count.to_u64(), stride.to_u64()])
+}
+
+@c_fn("db_CmdDrawIndexedIndirectCount", signal_safe: true)
+priv fn layer_CmdDrawIndexedIndirectCount(command_buffer: u64, buffer: u64, offset: u64, count_buffer: u64, count_buffer_offset: u64, max_draw_count: u32, stride: u32) {
+    idle_command(OP_CmdDrawIndexedIndirectCount, [command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count.to_u64(), stride.to_u64()])
+}
+
+@c_fn("db_CmdDrawIndexedIndirectCountKHR", signal_safe: true)
+priv fn layer_CmdDrawIndexedIndirectCountKHR(command_buffer: u64, buffer: u64, offset: u64, count_buffer: u64, count_buffer_offset: u64, max_draw_count: u32, stride: u32) {
+    idle_command(OP_CmdDrawIndexedIndirectCountKHR, [command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count.to_u64(), stride.to_u64()])
+}
+
+@c_fn("db_CmdDispatch", signal_safe: true)
+priv fn layer_CmdDispatch(command_buffer: u64, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+    idle_command(OP_CmdDispatch, [command_buffer, group_count_x.to_u64(), group_count_y.to_u64(), group_count_z.to_u64()])
+}
+
+@c_fn("db_CmdDispatchIndirect", signal_safe: true)
+priv fn layer_CmdDispatchIndirect(command_buffer: u64, buffer: u64, offset: u64) {
+    idle_command(OP_CmdDispatchIndirect, [command_buffer, buffer, offset])
+}
+
+@c_fn("db_CmdPipelineBarrier", signal_safe: true)
+priv fn layer_CmdPipelineBarrier(command_buffer: u64, src_stage_mask: u32, dst_stage_mask: u32, dependency_flags: u32, memory_barrier_count: u32, p_memory_barriers: u64, buffer_memory_barrier_count: u32, p_buffer_memory_barriers: u64, image_memory_barrier_count: u32, p_image_memory_barriers: u64) {
+    idle_command(OP_CmdPipelineBarrier, [command_buffer, src_stage_mask.to_u64(), dst_stage_mask.to_u64(), dependency_flags.to_u64(), memory_barrier_count.to_u64(), p_memory_barriers, buffer_memory_barrier_count.to_u64(), p_buffer_memory_barriers, image_memory_barrier_count.to_u64(), p_image_memory_barriers])
+}
+
+@c_fn("db_CmdPipelineBarrier2", signal_safe: true)
+priv fn layer_CmdPipelineBarrier2(command_buffer: u64, p_dependency_info: u64) {
+    idle_command(OP_CmdPipelineBarrier2, [command_buffer, p_dependency_info])
+}
+
+@c_fn("db_CmdPipelineBarrier2KHR", signal_safe: true)
+priv fn layer_CmdPipelineBarrier2KHR(command_buffer: u64, p_dependency_info: u64) {
+    idle_command(OP_CmdPipelineBarrier2KHR, [command_buffer, p_dependency_info])
+}
+
+@c_fn("db_CmdCopyImage", signal_safe: true)
+priv fn layer_CmdCopyImage(command_buffer: u64, src_image: u64, src_image_layout: u32, dst_image: u64, dst_image_layout: u32, region_count: u32, p_regions: u64) {
+    idle_command(OP_CmdCopyImage, [command_buffer, src_image, src_image_layout.to_u64(), dst_image, dst_image_layout.to_u64(), region_count.to_u64(), p_regions])
+}
+
+@c_fn("db_CmdCopyBuffer", signal_safe: true)
+priv fn layer_CmdCopyBuffer(command_buffer: u64, src_buffer: u64, dst_buffer: u64, region_count: u32, p_regions: u64) {
+    idle_command(OP_CmdCopyBuffer, [command_buffer, src_buffer, dst_buffer, region_count.to_u64(), p_regions])
+}
+
+@c_fn("db_CmdCopyBufferToImage", signal_safe: true)
+priv fn layer_CmdCopyBufferToImage(command_buffer: u64, src_buffer: u64, dst_image: u64, dst_image_layout: u32, region_count: u32, p_regions: u64) {
+    idle_command(OP_CmdCopyBufferToImage, [command_buffer, src_buffer, dst_image, dst_image_layout.to_u64(), region_count.to_u64(), p_regions])
+}
+
+@c_fn("db_CmdCopyImageToBuffer", signal_safe: true)
+priv fn layer_CmdCopyImageToBuffer(command_buffer: u64, src_image: u64, src_image_layout: u32, dst_buffer: u64, region_count: u32, p_regions: u64) {
+    idle_command(OP_CmdCopyImageToBuffer, [command_buffer, src_image, src_image_layout.to_u64(), dst_buffer, region_count.to_u64(), p_regions])
+}
+
+@c_fn("db_CmdBlitImage", signal_safe: true)
+priv fn layer_CmdBlitImage(command_buffer: u64, src_image: u64, src_image_layout: u32, dst_image: u64, dst_image_layout: u32, region_count: u32, p_regions: u64, filter: u32) {
+    idle_command(OP_CmdBlitImage, [command_buffer, src_image, src_image_layout.to_u64(), dst_image, dst_image_layout.to_u64(), region_count.to_u64(), p_regions, filter.to_u64()])
+}
+
+@c_fn("db_CmdResolveImage", signal_safe: true)
+priv fn layer_CmdResolveImage(command_buffer: u64, src_image: u64, src_image_layout: u32, dst_image: u64, dst_image_layout: u32, region_count: u32, p_regions: u64) {
+    idle_command(OP_CmdResolveImage, [command_buffer, src_image, src_image_layout.to_u64(), dst_image, dst_image_layout.to_u64(), region_count.to_u64(), p_regions])
+}
+
+@c_fn("db_CmdClearColorImage", signal_safe: true)
+priv fn layer_CmdClearColorImage(command_buffer: u64, image: u64, image_layout: u32, p_color: u64, range_count: u32, p_ranges: u64) {
+    idle_command(OP_CmdClearColorImage, [command_buffer, image, image_layout.to_u64(), p_color, range_count.to_u64(), p_ranges])
+}
+
+@c_fn("db_CmdClearDepthStencilImage", signal_safe: true)
+priv fn layer_CmdClearDepthStencilImage(command_buffer: u64, image: u64, image_layout: u32, p_depth_stencil: u64, range_count: u32, p_ranges: u64) {
+    idle_command(OP_CmdClearDepthStencilImage, [command_buffer, image, image_layout.to_u64(), p_depth_stencil, range_count.to_u64(), p_ranges])
+}
+
+@c_fn("db_CmdClearAttachments", signal_safe: true)
+priv fn layer_CmdClearAttachments(command_buffer: u64, attachment_count: u32, p_attachments: u64, rect_count: u32, p_rects: u64) {
+    idle_command(OP_CmdClearAttachments, [command_buffer, attachment_count.to_u64(), p_attachments, rect_count.to_u64(), p_rects])
+}
+
+@c_fn("db_CmdUpdateBuffer", signal_safe: true)
+priv fn layer_CmdUpdateBuffer(command_buffer: u64, dst_buffer: u64, dst_offset: u64, data_size: u64, p_data: u64) {
+    idle_command(OP_CmdUpdateBuffer, [command_buffer, dst_buffer, dst_offset, data_size, p_data])
+}
+
+@c_fn("db_CmdFillBuffer", signal_safe: true)
+priv fn layer_CmdFillBuffer(command_buffer: u64, dst_buffer: u64, dst_offset: u64, size: u64, data: u32) {
+    idle_command(OP_CmdFillBuffer, [command_buffer, dst_buffer, dst_offset, size, data.to_u64()])
+}
+
+@c_fn("db_CmdCopyImage2", signal_safe: true)
+priv fn layer_CmdCopyImage2(command_buffer: u64, p_copy_image_info: u64) {
+    idle_command(OP_CmdCopyImage2, [command_buffer, p_copy_image_info])
+}
+
+@c_fn("db_CmdCopyImage2KHR", signal_safe: true)
+priv fn layer_CmdCopyImage2KHR(command_buffer: u64, p_copy_image_info: u64) {
+    idle_command(OP_CmdCopyImage2KHR, [command_buffer, p_copy_image_info])
+}
+
+@c_fn("db_CmdCopyBuffer2", signal_safe: true)
+priv fn layer_CmdCopyBuffer2(command_buffer: u64, p_copy_buffer_info: u64) {
+    idle_command(OP_CmdCopyBuffer2, [command_buffer, p_copy_buffer_info])
+}
+
+@c_fn("db_CmdCopyBuffer2KHR", signal_safe: true)
+priv fn layer_CmdCopyBuffer2KHR(command_buffer: u64, p_copy_buffer_info: u64) {
+    idle_command(OP_CmdCopyBuffer2KHR, [command_buffer, p_copy_buffer_info])
+}
+
+@c_fn("db_CmdCopyBufferToImage2", signal_safe: true)
+priv fn layer_CmdCopyBufferToImage2(command_buffer: u64, p_copy_buffer_to_image_info: u64) {
+    idle_command(OP_CmdCopyBufferToImage2, [command_buffer, p_copy_buffer_to_image_info])
+}
+
+@c_fn("db_CmdCopyBufferToImage2KHR", signal_safe: true)
+priv fn layer_CmdCopyBufferToImage2KHR(command_buffer: u64, p_copy_buffer_to_image_info: u64) {
+    idle_command(OP_CmdCopyBufferToImage2KHR, [command_buffer, p_copy_buffer_to_image_info])
+}
+
+@c_fn("db_CmdCopyImageToBuffer2", signal_safe: true)
+priv fn layer_CmdCopyImageToBuffer2(command_buffer: u64, p_copy_image_to_buffer_info: u64) {
+    idle_command(OP_CmdCopyImageToBuffer2, [command_buffer, p_copy_image_to_buffer_info])
+}
+
+@c_fn("db_CmdCopyImageToBuffer2KHR", signal_safe: true)
+priv fn layer_CmdCopyImageToBuffer2KHR(command_buffer: u64, p_copy_image_to_buffer_info: u64) {
+    idle_command(OP_CmdCopyImageToBuffer2KHR, [command_buffer, p_copy_image_to_buffer_info])
+}
+
+@c_fn("db_CmdBlitImage2", signal_safe: true)
+priv fn layer_CmdBlitImage2(command_buffer: u64, p_blit_image_info: u64) {
+    idle_command(OP_CmdBlitImage2, [command_buffer, p_blit_image_info])
+}
+
+@c_fn("db_CmdBlitImage2KHR", signal_safe: true)
+priv fn layer_CmdBlitImage2KHR(command_buffer: u64, p_blit_image_info: u64) {
+    idle_command(OP_CmdBlitImage2KHR, [command_buffer, p_blit_image_info])
+}
+
+@c_fn("db_CmdResolveImage2", signal_safe: true)
+priv fn layer_CmdResolveImage2(command_buffer: u64, p_resolve_image_info: u64) {
+    idle_command(OP_CmdResolveImage2, [command_buffer, p_resolve_image_info])
+}
+
+@c_fn("db_CmdResolveImage2KHR", signal_safe: true)
+priv fn layer_CmdResolveImage2KHR(command_buffer: u64, p_resolve_image_info: u64) {
+    idle_command(OP_CmdResolveImage2KHR, [command_buffer, p_resolve_image_info])
+}
+
+@c_fn("db_CmdBeginRenderPass")
+priv fn layer_CmdBeginRenderPass(command_buffer: u64, p_render_pass_begin: u64, contents: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBeginRenderPass, [command_buffer, p_render_pass_begin, contents.to_u64()])
+    } }
+}
+
+@c_fn("db_CmdEndRenderPass")
+priv fn layer_CmdEndRenderPass(command_buffer: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdEndRenderPass, [command_buffer])
+    } }
+}
+
+@c_fn("db_CmdBeginRenderPass2")
+priv fn layer_CmdBeginRenderPass2(command_buffer: u64, p_render_pass_begin: u64, p_subpass_begin_info: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBeginRenderPass2, [command_buffer, p_render_pass_begin, p_subpass_begin_info])
+    } }
+}
+
+@c_fn("db_CmdBeginRenderPass2KHR")
+priv fn layer_CmdBeginRenderPass2KHR(command_buffer: u64, p_render_pass_begin: u64, p_subpass_begin_info: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBeginRenderPass2KHR, [command_buffer, p_render_pass_begin, p_subpass_begin_info])
+    } }
+}
+
+@c_fn("db_CmdEndRenderPass2")
+priv fn layer_CmdEndRenderPass2(command_buffer: u64, p_subpass_end_info: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdEndRenderPass2, [command_buffer, p_subpass_end_info])
+    } }
+}
+
+@c_fn("db_CmdEndRenderPass2KHR")
+priv fn layer_CmdEndRenderPass2KHR(command_buffer: u64, p_subpass_end_info: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdEndRenderPass2KHR, [command_buffer, p_subpass_end_info])
+    } }
+}

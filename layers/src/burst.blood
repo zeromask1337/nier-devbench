@@ -1,7 +1,7 @@
 namespace telemetry
 
-// The device owns the query pool and all live pipeline references. Drain them
-// into the same bounded staging area until the callback signals end of input.
+// The recorder streams rows from a completed query pool. Keep the CSV
+// shapes separate from the compact data retained per command and draw.
 @repr(C) @derive(Copy)
 pub struct BurstInfo {
     pub pid: u32 = 0
@@ -79,18 +79,6 @@ pub struct BurstUse {
     pub parent: u32 = 0
     pub color_samples: u32 = 0
     pub depth_samples: u32 = 0
-}
-
-@repr(C)
-pub struct BurstBatch {
-    pub event_count: u32 = 0
-    pub use_count: u32 = 0
-    pub events: [BurstEvent; 64]
-    pub uses: [BurstUse; 64]
-}
-
-extern service BurstSource {
-    fn next(ctx: u64, mut batch: BurstBatch) -> i32 = "db_next_burst"
 }
 
 priv const EVENT_FIELDS: str = "event,frame,op,parent,start_tick,end_tick,bits,available,gpu_us,w,h,format,samples,resolve,colors,depth_format,depth_samples,load,store,draws,indexed,vertices,indices,x,y,z,barriers,color_w,color_h,clears\n"
@@ -277,6 +265,7 @@ priv struct BurstOutput {
     event_count: u64 = 0
 }
 
+@inline
 priv fn append_batch(mut out: BurstOutput, events: [BurstEvent], uses: [BurstUse], period_ns: f64)
     -> bool fails { std.sys.IoError } {
     out.event_count += events.len()
@@ -327,25 +316,4 @@ priv fn publish_burst(directory: str, tag: str, info: BurstInfo, next: (mut Burs
     std.sys.Fs.write_atomic("${base}audit.json", audit_json(out.audit))?
     std.sys.Fs.write_atomic("${base}meta.json", burst_metadata(tag, info)?)?
     std.sys.Fs.write_atomic("${base}done", "ok\n")?
-}
-
-// The callback is synchronous. The context is borrowed from the layer for
-// just this call. Zero also covers traps at the Blood export boundary.
-@export("db_publish_burst")
-pub fn db_publish_burst(ctx: u64, directory: [u8], tag: [u8], info: BurstInfo, mut batch: BurstBatch) -> i32 {
-    if ctx == 0 { return 0 }
-    let dir = std.text.from_utf8_slice(directory) ?? return 0
-    let name = std.text.from_utf8_slice(tag) ?? return 0
-    provide { BurstSource, std.sys.Host } {
-        publish_burst(dir, name, info) { mut out =>
-            if BurstSource.next(ctx, mut batch) != 1 { fail burst_error() }
-            let n = batch.event_count.to_u64()
-            let m = batch.use_count.to_u64()
-            if n > batch.events.len() || m > batch.uses.len() { fail burst_error() }
-            append_batch(mut out, batch.events[..n], batch.uses[..m], info.period_ns)?
-        } catch {
-            std.sys.IoError { .. } => return 0,
-        }
-        1
-    }
 }

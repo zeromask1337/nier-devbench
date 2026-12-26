@@ -1,0 +1,197 @@
+namespace telemetry
+
+priv fn write_log(fd: i32, data: [u8]) -> bool needs { VK } {
+    if fd < 0 { return false }
+    let i = 0u64
+    while i < data.len() {
+        let n = VK.write(fd, data[i..])
+        if n <= 0 { return false }
+        i += n.to_u64()
+    }
+    true
+}
+
+priv fn log_csv(fd: i32, row: str) needs { VK } {
+    let _ = write_log(fd, row)
+}
+
+priv fn open_log(path: str, header: str) -> i32 needs { VK } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? return -1
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC
+        let fd = VK.open(name, flags, 0o644)
+        if fd < 0 { return -1 }
+        if VK.seek(fd, 0, std.os.SEEK_END) == 0 && !write_log(fd, header) {
+            let _ = VK.close(fd)
+            return -1
+        }
+        fd
+    }
+}
+
+priv fn terminated(s: str) -> Vec<u8> {
+    let data = std.bytes.Bytes.with_capacity(s.len() + 1)
+    data.push_str(s)
+    data.push_byte(0)
+    data.into_vec()
+}
+
+priv fn open_logs(mut v: Device) needs { VK } {
+    let pid = std.os.current_pid()
+    v.frames = open_log("${v.dir}frames-$pid.csv",
+        "frame,mono_ns,dt_ms,present_ms,result,indexed,draws,dispatches,passes,pipelines,swap_w,swap_h\n")
+    v.swaplog = open_log("${v.dir}swapchain-$pid.csv", "mono_ns,width,height,format,present_mode,images,usage\n")
+    v.request_path = terminated(v.request)
+    v.capture_path = terminated(v.capture_file)
+}
+
+priv fn flush_frames(mut v: Device) needs { VK } {
+    if v.samples.is_empty() { return }
+    let csv = [0u8; 1408]
+    let n = encode_frames(v.samples, mut csv)
+    if v.frames >= 0 && (n == 0 || !write_log(v.frames, csv[..n])) {
+        let _ = VK.close(v.frames)
+        v.frames = -1
+    }
+    v.samples.clear()
+}
+
+priv struct PresentPlan {
+    driver: u64
+    family: u32
+    w: u32 = 0
+    h: u32 = 0
+    capture: Option<(Readback, str)> = .None
+}
+
+priv fn prepare_present(v: Device, queue: u64, info: u64) -> PresentPlan needs { std.Unsafe, VK, std.sys.Fs } {
+    let family = v.res.queues.get(queue) ?? std.u32.MAX
+    let plan = PresentPlan { driver: v.vk.QueuePresentKHR, family }
+    let swaps = rd64(info, 40)
+    if rd32(info, 32) != 0 && swaps != 0 && v.res.swaps.get_view(rd64(swaps)) is .Some(s) {
+        plan.w = s.w
+        plan.h = s.h
+    }
+    if v.capture && VK.access(v.capture_path, 0) == 0 && claim(v.capture_file) is .Some(path) {
+        plan.capture = .Some((readback_plan(v, family, info), move path))
+    }
+    plan
+}
+
+priv fn collect_sample(mut v: Device, node: u64, plan: PresentPlan, start: u64, end: u64, result: i32)
+    needs { std.Unsafe, VK } {
+    let draws = 0u32
+    let indexed = 0u32
+    let dispatches = 0u32
+    for i in 0..SHARDS {
+        let line = node + COUNTERS + i * 64
+        draws = draws.wrapping_add(VK.take(line + IDLE_DRAWS, 0, RELAXED))
+        indexed = indexed.wrapping_add(VK.take(line + IDLE_INDEXED, 0, RELAXED))
+        dispatches = dispatches.wrapping_add(VK.take(line + IDLE_DISPATCHES, 0, RELAXED))
+    }
+    v.samples.push(FrameSample {
+        time_ns: start, delta_ns: if v.previous == 0 { 0u64 } else { start.wrapping_sub(v.previous) },
+        present_ns: end.wrapping_sub(start), frame: v.rec.frame, result,
+        indexed: v.rec.indexed.wrapping_add(indexed), draws: v.rec.draws.wrapping_add(draws),
+        dispatches: v.rec.dispatches.wrapping_add(dispatches), passes: v.rec.passes,
+        pipelines: v.rec.pipelines, width: plan.w, height: plan.h,
+    })
+    if v.rec.frame % 8 == 0 || v.samples.len() == 8 { flush_frames(mut v) }
+    v.rec.indexed = 0
+    v.rec.draws = 0
+    v.rec.dispatches = 0
+    v.rec.passes = 0
+    v.rec.pipelines = 0
+    v.previous = start
+    v.rec.frame = v.rec.frame.wrapping_add(1)
+}
+
+priv fn set_recording(mut v: Device, node: u64, recording: bool) needs { std.Unsafe, VK } {
+    v.rec.recording = recording
+    let mutex = VK.registry().raw()
+    let _ = VK.lock(mutex)
+    if rd64(mutex, FAST_NODE) == node {
+        let key = rd64(node, KEY)
+        wr64(node + BATCH, DETAIL, if recording && v.rec.detailed { 1u64 } else { 0u64 })
+        VK.key_store(mutex + PROFILE_KEY, if recording { key } else { 0u64 }, RELEASE)
+        VK.key_store(mutex + FAST_KEY, if recording { 0u64 } else { key }, RELEASE)
+    }
+    let _ = VK.unlock(mutex)
+}
+
+priv struct ResetPlan { submission: Readback, pool: u64, count: u32 }
+
+priv fn control(mut v: Device, node: u64, family: u32) -> Option<ResetPlan>
+    needs { std.Unsafe, VK, std.sys.Fs, std.sys.Stdio } {
+    if v.rec.pool != 0 {
+        if v.rec.recording && v.rec.frame.wrapping_sub(v.rec.first) >= v.rec.count {
+            set_recording(mut v, node, false)
+        }
+        if v.rec.recording { return .None }
+        v.rec.drain += 1
+        if v.rec.drain < 16 { return .None }
+        flush_frames(mut v)
+        if !record_flush(mut v, false) { return .None }
+    }
+    if VK.access(v.request_path, 0) != 0 { return .None }
+    let line = claim(v.request) ?? return .None
+    let plan = ProfilePlan {}
+    let tag = request_tag(line, mut plan) ?? return .None
+    if (try clear_marker("${v.dir}$tag.done")).is_err() { return .None }
+    // VkQueryPoolCreateInfo, VK_QUERY_TYPE_TIMESTAMP. Each recording
+    // starts with its own pool even if old command buffers are still live.
+    let info = [11u64, 0, 2u64 << 32, plan.queries.to_u64()]
+    let pool = [0u64]
+    if VK.i4(v.vk.CreateQueryPool, v.vk.handle, address(mut info), 0, address(mut pool)) != 0 {
+        std.sys.Stdio.eprintln("DevBench query pool allocation failed")
+        return .None
+    }
+    v.rec.pool = pool[0]
+    v.rec.tag = move tag
+    v.rec.first = v.rec.frame
+    v.rec.count = plan.frames
+    v.rec.capacity = plan.queries
+    v.rec.detailed = plan.detailed != 0
+    if v.host_reset {
+        VK.v4(v.vk.ResetQueryPool, v.vk.handle, v.rec.pool, 0, plan.queries.to_u64())
+        v.rec.pre_reset = true
+    } else if v.rec.detailed {
+        return .Some(ResetPlan { submission: readback_plan(v, family, 0), pool: pool[0], count: plan.queries })
+    }
+    set_recording(mut v, node, true)
+    .None
+}
+
+@c_fn("db_QueuePresentKHR")
+priv fn present(queue: u64, original: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK, std.sys.Host } {
+        let node = find_node(DEVICES, queue)
+        if node == 0 || original == 0 { return INIT_FAILED }
+        let _ = VK.lock(node + PRESENT)
+        defer { let _ = VK.unlock(node + PRESENT) }
+        let copy = std.ffi.Ptr.from_raw<[u64; 8]>(original).read()
+        let info = address(mut copy)
+        let plan = with_device(node) { mut v => prepare_present(v, queue, info) }
+        if plan.capture is .Some((task, path)) {
+            if (try clear_marker("$path.done")).is_err() || !readback(task, queue, info, path) {
+                std.sys.Stdio.eprintln("DevBench readback failed for $path")
+            }
+        }
+        let start = std.perf.now_ns()
+        let result = VK.i2(plan.driver, queue, info)
+        let end = std.perf.now_ns()
+        let reset = with_device(node) { mut v =>
+            collect_sample(mut v, node, plan, start, end, result)
+            control(mut v, node, plan.family)
+        }
+        // Do not block unrelated command recording on any fence wait.
+        if reset is .Some(r) {
+            let ready = reset_queries(r.submission, queue, r.pool, r.count)
+            with_device(node) { mut v =>
+                v.rec.pre_reset = ready
+                set_recording(mut v, node, true)
+            }
+        }
+        result
+    } }
+}

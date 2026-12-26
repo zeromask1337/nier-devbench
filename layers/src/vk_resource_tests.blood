@@ -1,0 +1,139 @@
+namespace telemetry
+
+test "Vulkan image view keeps the selected mip and aspect after image destruction" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        let image = [0u64; 11]
+        let image_info = address(mut image)
+        wr32(image_info, 24, 44)
+        wr32(image_info, 28, 2560)
+        wr32(image_info, 32, 1440)
+        wr32(image_info, 48, 8)
+        wr32(image_info, 56, 16)
+        let result = [101u64]
+        let out = address(mut result)
+        resource_after(mut v, OP_CreateImage, [1u64, image_info, 0, out], -1)
+        assert v.res.images.is_empty()
+        resource_after(mut v, OP_CreateImage, [1u64, image_info, 0, out], 0)
+        let view_data = [0u64; 10]
+        let p = address(mut view_data)
+        wr64(p, 24, 101)
+        wr32(p, 36, 50)
+        wr32(p, 56, 1)
+        wr32(p, 60, 2)
+        wr64(out, 0, 102)
+        resource_after(mut v, OP_CreateImageView, [1u64, p, 0, out], 0)
+        resource_before(mut v, OP_DestroyImage, [1u64, 101, 0])
+        assert v.res.images.is_empty()
+        let b = v.res.views.get(102)?
+        assert b.w == 640 && b.h == 360 && b.fmt == 50 && b.samples == 8
+        assert b.image == 101 && b.aspect == 1 && b.usage == 16
+        resource_before(mut v, OP_DestroyImageView, [1u64, 102, 0])
+        assert v.res.views.is_empty()
+    } }
+}
+
+test "Vulkan tracks partial pipeline batches, inline modules and library references" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        let code = [vk_pair(0x07230203, 0x10000), vk_pair(0, 9), vk_pair(0, 0x30047), vk_pair(2, 17)]
+        let module = [16u64, 0, 0, 32, address(mut code)]
+        let stage = [18u64, address(mut module), vk_pair(0, 16), 0, 0, 0]
+        let ms = [24u64, 0, vk_pair(0, 8), vk_pair(1, 0x3f000000), 0, 0]
+        let create = [0u64; 36]
+        let p = address(mut create)
+        wr32(p, 144 + 20, 1)
+        wr64(p, 144 + 24, address(mut stage))
+        wr64(p, 144 + 72, address(mut ms))
+        let batch = [0u64, 400]
+        resource_after(mut v, OP_CreateGraphicsPipelines, [1u64, 0, 2, p, 0, address(mut batch)], -1)
+        assert v.res.programs.len() == 1 && v.rec.pipelines == 1
+        let handles = [400u64]
+        let libs = [1000290000u64, 0, 1, address(mut handles)]
+        wr64(p, 8, address(mut libs))
+        let second = [401u64]
+        resource_after(mut v, OP_CreateGraphicsPipelines, [1u64, 0, 1, p, 0, address(mut second)], 0)
+        resource_before(mut v, OP_DestroyPipeline, [1u64, 400, 0])
+        let combined = v.res.programs.get(401)?
+        assert combined.id == 2 && combined.fs.bytes == 32 && combined.sample == 1
+        assert combined.samples == 8 && combined.shading == 1 && combined.minimum == 0.5
+        assert v.res.programs.len() == 1 && v.rec.pipelines == 2
+    } }
+}
+
+test "readback snapshots valid queue families, host memory types and unprotected swap images" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        v.memory = [1u32, 2, 3, 4]
+        v.families = [Family { flags: 1, bits: 64 }, Family { flags: 0, bits: 0 }]
+        let queue = [555u64]
+        let q = address(mut queue)
+        let request = [0u64; 4]
+        let info = address(mut request)
+        wr32(info, 16, 1)
+        resource_after(mut v, OP_GetDeviceQueue2, [1u64, info, q], 0)
+        assert v.res.queues.is_empty()
+        wr32(info, 16, 0)
+        resource_after(mut v, OP_GetDeviceQueue2, [1u64, info, q], 0)
+        assert v.res.queues.lookup(555) == .Some(0)
+        v.res.swaps.insert(900, Swap { w: 17, h: 31, fmt: 50, readable: true, images: [100u64, 101] })
+        v.res.images.insert(101, Image {})
+        let handle = [900u64]
+        let index = [1u64]
+        let ix = address(mut index)
+        let present = [0u64, 0, 0, 0, 1, address(mut handle), ix, 0]
+        let p = address(mut present)
+        let plan = readback_plan(v, 0, p)
+        assert plan.family == 0 && plan.image == 101 && plan.memory_types == 6
+        assert plan.w == 17 && plan.h == 31 && plan.fmt == 50
+        wr32(ix, 0, 2)
+        assert readback_plan(v, 0, p).image == 0
+        assert readback_plan(v, 1, 0).family == std.u32.MAX
+        assert readback_plan(v, 2, 0).family == std.u32.MAX
+        resource_before(mut v, OP_DestroySwapchainKHR, [1u64, 900, 0])
+        assert v.res.images.is_empty() && v.res.swaps.is_empty()
+    } }
+}
+
+test "mapped readback and owned slices produce identical 8-bit and 10-bit files" {
+    provide { std.Unsafe } { provide { VK, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mapped = dir.join("mapped.ppm")?
+        let owned = dir.join("owned.ppm")?
+        let pixels = [0xc01803ffu32, 0xffae4712]
+        let words = [vk_pair(pixels[0], pixels[1])]
+        for layout in [0u32, 1, 2] {
+            assert mapped_capture(mapped, address(mut words), 2, 1, layout)
+            assert save_capture(owned, pixels, 2, 1, layout)
+            assert std.sys.Fs.read(mapped)? == std.sys.Fs.read(owned)?
+        }
+    } }
+}
+
+priv fn create_test_module(mut v: Device) needs { std.Unsafe, VK } {
+    let dest = [27u64]
+    // A 16 KiB module with a Sample decoration in its final three words.
+    let words = Vec.filled<u64>(2048, vk_pair(0x10000, 0x10000))
+    words[0] = vk_pair(0x07230203, 0x10000)
+    words[1] = vk_pair(0, 9)
+    words[2] = vk_pair(0, 0x10000)
+    words[2046] = vk_pair(0x10000, 0x30047)
+    words[2047] = vk_pair(2, 17)
+    let info = [16u64, 0, 0, 16384, address(mut words)]
+    let ptr = address(mut info)
+    resource_after(mut v, OP_CreateShaderModule, [23u64, ptr, 0, address(mut dest)], 0)
+}
+
+test "shader metadata survives release of the original SPIR-V allocation" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        create_test_module(mut v)
+        let m = v.res.modules.get(27)?
+        assert m.desc.bytes == 16384 && m.sample == 1
+        assert std.text.from_utf8_slice(m.desc.sha)? == "7c43e69b2d9789ad65f09d4963b84cb514905de908248340ee744cc9f3988fdb"
+        assert std.text.from_utf8_slice(m.desc.fnv)? == "4d31b2237aee0461"
+        resource_before(mut v, OP_DestroyShaderModule, [23u64, 27, 0])
+        assert v.res.modules.is_empty()
+    } }
+}

@@ -72,8 +72,3 @@ priv fn identify(code: [u8], mut hashes: [u8]) -> u32 {
     if scan.complete { flags |= 4 }
     flags
 }
-
-@export("db_identify")
-pub fn db_identify(code: [u8], mut hashes: [u8]) -> u32 {
-    identify(code, mut hashes)
-}

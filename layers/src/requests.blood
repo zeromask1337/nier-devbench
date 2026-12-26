@@ -43,15 +43,3 @@ priv fn claim(path: str) -> Option<str> needs { std.sys.Fs } {
     if len == 0 || line[0..len].contains("\n") || line.contains("\0") { return .None }
     .Some(line[0..len].clone())
 }
-
-@export("db_take_request")
-pub fn db_take_request(file: [u8], capture: u32, mut name: [u8], mut plan: ProfilePlan) -> u64 {
-    let path = std.text.from_utf8_slice(file) catch { std.Malformed { .. } => return 0 }
-    provide { std.sys.Host } {
-        let line = claim(path) ?? return 0
-        let text = if capture == 0 { request_tag(line, mut plan) ?? return 0 } else { move line }
-        if text.len() > name.len() { return 0 }
-        for i in 0..text.len() { name[i] = text.byte(i) }
-        return text.len()
-    }
-}

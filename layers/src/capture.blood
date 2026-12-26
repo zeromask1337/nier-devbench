@@ -1,57 +1,49 @@
 namespace telemetry
 
-// The adapter checks swapchain permissions and hands us a completed, tightly
-// packed readback. Convert directly into a reusable chunk, even for 10-bit P6.
+// Convert mapped swapchain words directly into bounded P6 output chunks.
+// A read callback lets the same conversion operate on test slices without a
+// second frame-sized allocation for GPU readback.
 priv const PIXELS_PER_CHUNK: u64 = 16384
 
-priv fn rgb8(pixels: [u32], mut out: [u8], bgra: bool) {
-    let red = if bgra { 16u32 } else { 0u32 }
-    let blue = 16u32 - red
-    for i in 0..pixels.len() {
-        let p = pixels[i]
-        out[i * 3] = ((p >> red) & 255).to_u8()
-        out[i * 3 + 1] = ((p >> 8) & 255).to_u8()
-        out[i * 3 + 2] = ((p >> blue) & 255).to_u8()
-    }
-}
-
-priv fn rgb10(pixels: [u32], mut out: [u8]) {
-    // A2B10G10R10 packed words become three big-endian samples.
-    for i in 0..pixels.len() {
-        let p = pixels[i]
-        for j in 0..3u64 {
-            let channel = (p >> (10 * j).to_u32()) & 1023
-            out[i * 6 + 2 * j] = (channel >> 8).to_u8()
-            out[i * 6 + 2 * j + 1] = (channel & 255).to_u8()
-        }
-    }
-}
-
-priv fn write_pixels(file: std.sys.AtomicFile, pixels: [u32], w: u32, h: u32, layout: u32)
+@inline
+priv fn write_pixels(file: std.sys.AtomicFile, w: u32, h: u32, layout: u32, pixel: u64 -> u32)
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = w.to_u64() * h.to_u64()
     let max_value = if layout == 2 { "1023" } else { "255" }
     file.write_all("P6\n$w $h\n$max_value\n")?
     let stride = if layout == 2 { 6u64 } else { 3u64 }
-    let scratch = Vec.filled<u8>(std.num.min(pixels.len(), PIXELS_PER_CHUNK) * stride, 0)
+    let scratch = Vec.filled<u8>(std.num.min(count, PIXELS_PER_CHUNK) * stride, 0)
     let at = 0u64
-    while at < pixels.len() {
-        let end = std.num.min(at + PIXELS_PER_CHUNK, pixels.len())
-        if layout == 2 {
-            rgb10(pixels[at..end], mut scratch)
-        } else {
-            rgb8(pixels[at..end], mut scratch, layout == 1)
+    while at < count {
+        let n = std.num.min(PIXELS_PER_CHUNK, count - at)
+        let red = if layout == 1 { 16u32 } else { 0u32 }
+        let blue = 16u32 - red
+        for i in 0..n {
+            let p = pixel(at + i)
+            if layout == 2 {
+                // A2B10G10R10 packed words become three big-endian samples.
+                for j in 0..3u64 {
+                    let channel = (p >> (10 * j).to_u32()) & 1023
+                    scratch[i * 6 + 2 * j] = (channel >> 8).to_u8()
+                    scratch[i * 6 + 2 * j + 1] = (channel & 255).to_u8()
+                }
+            } else {
+                scratch[i * 3] = ((p >> red) & 255).to_u8()
+                scratch[i * 3 + 1] = ((p >> 8) & 255).to_u8()
+                scratch[i * 3 + 2] = ((p >> blue) & 255).to_u8()
+            }
         }
-        file.write_all(scratch.view_of()[0..(end - at) * stride])?
-        at = end
+        file.write_all(scratch.view_of()[0..n * stride])?
+        at += n
     }
 }
 
-priv fn save_capture(path: str, pixels: [u32], w: u32, h: u32, layout: u32) -> bool needs { std.sys.Fs } {
-    if path.is_empty() || layout > 2 || pixels.len() == 0 || pixels.len() != w.to_u64() * h.to_u64() {
-        return false
-    }
+@inline
+priv fn publish_capture(path: str, w: u32, h: u32, layout: u32, pixel: u64 -> u32)
+    -> bool needs { std.sys.Fs } {
+    if path.is_empty() || layout > 2 || w == 0 || h == 0 { return false }
     let file = std.sys.AtomicFile.create(path, 0o644) catch { std.sys.IoError { .. } => return false }
-    if (try write_pixels(file, pixels, w, h, layout)) is .Err(_) {
+    if (try write_pixels(file, w, h, layout) { i => pixel(i) }) is .Err(_) {
         std.sys.AtomicFile.abort(move file)
         return false
     }
@@ -60,11 +52,13 @@ priv fn save_capture(path: str, pixels: [u32], w: u32, h: u32, layout: u32) -> b
     true
 }
 
-@export("db_save_capture")
-pub fn db_save_capture(name: [u8], pixels: [u32], w: u32, h: u32, layout: u32) -> i32 {
-    let path = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => return 0 }
-    provide { std.sys.Host } {
-        if save_capture(path, pixels, w, h, layout) { return 1 }
-    }
-    0
+priv fn save_capture(path: str, pixels: [u32], w: u32, h: u32, layout: u32) -> bool needs { std.sys.Fs } {
+    if pixels.len() != w.to_u64() * h.to_u64() { return false }
+    publish_capture(path, w, h, layout) { i => pixels[i] }
+}
+
+priv fn mapped_capture(path: str, data: u64, w: u32, h: u32, layout: u32)
+    -> bool needs { std.Unsafe, std.sys.Fs } {
+    let pixels = std.ffi.Ptr.from_raw<u32>(data)
+    publish_capture(path, w, h, layout) { i => pixels.read_at(i) }
 }

@@ -1,0 +1,495 @@
+namespace telemetry
+
+// Vulkan command buffers can outlive a capture and can be submitted again.
+// Keep their retained pool separate from the current recording window.
+@derive(Copy)
+priv struct RecordedCommand {
+    owner: u64 = 0
+    pool: u64 = 0
+    graphics: u64 = 0
+    compute: u64 = 0
+    bits: u32 = 0
+    scope: u32 = 0
+    primary: bool = false
+    eligible: bool = false
+    one_shot: bool = false
+    inside: bool = false
+    multi: bool = false
+}
+
+@derive(Copy)
+priv struct PipelineCounts {
+    pipeline: u64 = 0
+    vertices: u64 = 0
+    indices: u64 = 0
+    draws: u32 = 0
+    indexed: u32 = 0
+    dispatches: u32 = 0
+    first_draw: u32 = 0
+}
+
+priv struct RecordedScope {
+    row: BurstEvent
+    uses: Vec<PipelineCounts> = Vec.new<PipelineCounts>()
+}
+
+// One slot per pair of timestamps. Detailed draws refer back to the pass
+// that owns the pipeline aggregate. This remains valid across Vec growth.
+@derive(Copy)
+priv struct RecordedSlot {
+    scope: u32
+    frame: u32
+    pipeline: u64 = 0
+    count: u64 = 0
+    indexed: bool = false
+}
+
+priv struct Recording {
+    slots: Vec<RecordedSlot> = Vec.new<RecordedSlot>()
+    scopes: Vec<RecordedScope> = Vec.new<RecordedScope>()
+    programs: Map<u64, Program> = Map.new<u64, Program>()
+    ticks: Vec<u64> = Vec.new<u64>()
+}
+
+priv struct Recorder {
+    pool: u64 = 0
+    tag: str = ""
+    first: u32 = 0
+    count: u32 = 0
+    drain: u32 = 0
+    capacity: u32 = 0
+    skipped: u32 = 0
+    recording: bool = false
+    detailed: bool = false
+    pre_reset: bool = false
+    frame: u32 = 0
+    indexed: u32 = 0
+    draws: u32 = 0
+    dispatches: u32 = 0
+    passes: u32 = 0
+    pipelines: u32 = 0
+    data: Recording = Recording {}
+    owners: Map<u64, u32> = Map.new<u64, u32>()
+    commands: Map<u64, RecordedCommand> = Map.new<u64, RecordedCommand>()
+    retired: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+// A pool no longer in use by the recorder may still be referenced by an
+// executable command buffer. Drop the last reference only once the buffer
+// is reset, re-recorded or freed by its owner.
+priv fn release_query_pool(mut r: Recorder, vk: Dispatch, pool: u64) needs { VK } {
+    if pool == 0 || pool == r.pool { return }
+    let refs = r.retired.get(pool) ?? return
+    if refs > 1 {
+        r.retired.insert(pool, refs - 1)
+    } else {
+        let _ = r.retired.remove(pool)
+        VK.v3(vk.DestroyQueryPool, vk.handle, pool, 0)
+    }
+}
+
+priv fn reset_recorded_command(mut r: Recorder, vk: Dispatch, cmd: u64, begin: bool, flags: u32) needs { VK } {
+    let b = r.commands.get(cmd) ?? return
+    release_query_pool(mut r, vk, b.pool)
+    r.commands.insert(cmd, RecordedCommand {
+        owner: b.owner, bits: b.bits, primary: b.primary,
+        one_shot: begin && flags & 1 != 0, eligible: begin && b.primary && flags & 4 == 0,
+    })
+}
+
+priv fn forget_recorded_command(mut r: Recorder, vk: Dispatch, cmd: u64) needs { VK } {
+    if r.commands.remove(cmd) is .Some(b) { release_query_pool(mut r, vk, b.pool) }
+}
+
+priv fn reset_recorded_pool(mut r: Recorder, vk: Dispatch, pool: u64, destroy: bool) needs { VK } {
+    if destroy { let _ = r.owners.remove(pool) }
+    // Snapshot keys before mutating the command table.
+    for cmd in r.commands.keys() {
+        let b = r.commands.get(cmd) ?? continue
+        if b.owner != pool { continue }
+        if destroy { forget_recorded_command(mut r, vk, cmd) }
+        else { reset_recorded_command(mut r, vk, cmd, false, 0) }
+    }
+}
+
+priv fn retire_active_pool(mut r: Recorder, vk: Dispatch) needs { VK } {
+    let pool = r.pool
+    if pool == 0 { return }
+    let refs = 0u64
+    let commands = r.commands.values_view_mut()
+    for cmd in mut commands {
+        if cmd.pool == pool {
+            refs += 1
+            cmd.scope = 0
+        }
+    }
+    if refs == 0 { VK.v3(vk.DestroyQueryPool, vk.handle, pool, 0) }
+    else { r.retired.insert(pool, refs) }
+    r.pool = 0
+    r.tag = ""
+    r.first = 0
+    r.count = 0
+    r.drain = 0
+    r.capacity = 0
+    r.skipped = 0
+    r.pre_reset = false
+    r.detailed = false
+    r.recording = false
+    r.data = Recording {}
+}
+
+priv fn record_destroy(mut v: Device) needs { VK } {
+    if v.rec.pool != 0 { retire_active_pool(mut v.rec, v.vk) }
+    for pool in v.rec.retired.keys_view() {
+        VK.v3(v.vk.DestroyQueryPool, v.vk.handle, pool, 0)
+    }
+    v.rec = Recorder {}
+}
+
+// Every scope owns a single sorted list of pipeline aggregates. The common
+// case appends monotonically increasing IDs or reuses the most recent ID.
+// Snapshot shader metadata by serial so a recycled VkPipeline handle cannot
+// overwrite the identifiers of previously recorded draws.
+priv fn pipeline_use(mut data: Recording, scope: u64, res: Resources, handle: u64) -> u64 {
+    let id = 0u64
+    if res.programs.get_view(handle) is .Some(p) {
+        id = p.id
+        if !data.programs.contains(id) { data.programs.insert(id, p.to_owned()) }
+    }
+    let n = data.scopes[scope].uses.len()
+    if n > 0 && data.scopes[scope].uses[n - 1].pipeline == id { return n - 1 }
+    if n == 0 || data.scopes[scope].uses[n - 1].pipeline < id {
+        data.scopes[scope].uses.push(PipelineCounts { pipeline: id })
+        return n
+    }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = data.scopes[scope].uses[mid].pipeline
+        if key == id { return mid }
+        if key < id { lo = mid + 1 } else { hi = mid }
+    }
+    data.scopes[scope].uses.insert_copy(lo, PipelineCounts { pipeline: id }) catch {
+        std.NotFound { .. } => { assert false }
+    }
+    lo
+}
+
+priv fn add_draws(mut scope: RecordedScope, use_index: u64, draws: u32, indexed: u32, vertices: u64, indices: u64) {
+    if scope.uses[use_index].draws == 0 { scope.uses[use_index].first_draw = scope.row.draws }
+    scope.row.draws = scope.row.draws.wrapping_add(draws)
+    scope.uses[use_index].draws = scope.uses[use_index].draws.wrapping_add(draws)
+    scope.row.indexed = scope.row.indexed.wrapping_add(indexed)
+    scope.uses[use_index].indexed = scope.uses[use_index].indexed.wrapping_add(indexed)
+    scope.row.indices = scope.row.indices.wrapping_add(indices)
+    scope.uses[use_index].indices = scope.uses[use_index].indices.wrapping_add(indices)
+    scope.row.vertices = scope.row.vertices.wrapping_add(vertices)
+    scope.uses[use_index].vertices = scope.uses[use_index].vertices.wrapping_add(vertices)
+}
+
+// Reserve no queries here. Arm only a live, single-view, one-shot scope
+// whose pool is already reset. An interleaving command first materializes
+// all timestamps actually issued, then can safely use the next query.
+priv fn prepare_draws(v: Device, pending: u64, cmd: u64) needs { std.Unsafe } {
+    if !v.rec.recording || !v.rec.detailed || !v.rec.pre_reset || v.vk.CmdWriteTimestamp == 0 { return }
+    let b = v.rec.commands.get(cmd) ?? return
+    if !b.inside || b.scope == 0 || b.multi || !b.one_shot || !b.eligible ||
+        b.pool != v.rec.pool || b.bits == 0 || b.bits > 64 { return }
+    let first = v.rec.data.slots.len() * 2
+    let max = v.rec.capacity.to_u64()
+    if first >= max { return }
+    let room = std.num.min(MAX_BATCH, (max - first) / 2)
+    wr64(pending, TARGET, cmd)
+    wr64(pending, TICK, v.vk.CmdWriteTimestamp)
+    wr32(pending, FIRST_QUERY, first.to_u32())
+    wr32(pending, DRAW_LIMIT, room.to_u32())
+    wr64(pending, POOL, b.pool)
+}
+
+priv fn drain_draws(mut v: Device, pending: u64) needs { std.Unsafe } {
+    wr64(pending, TARGET, 0)
+    let cmd = rd64(pending)
+    if cmd == 0 { return }
+    let draws = rd32(pending, 8)
+    let indexed = rd32(pending, 12)
+    let vertices = rd64(pending, 16)
+    let indices = rd64(pending, 24)
+    for i in 0..4u64 { wr64(pending, 8 * i, 0) }
+    v.rec.draws = v.rec.draws.wrapping_add(draws)
+    v.rec.indexed = v.rec.indexed.wrapping_add(indexed)
+    let b = v.rec.commands.get(cmd) ?? return
+    if b.scope == 0 { return }
+    let scope = b.scope.to_u64() - 1
+    let i = pipeline_use(mut v.rec.data, scope, v.res, b.graphics)
+    add_draws(mut v.rec.data.scopes[scope], i, draws.wrapping_add(indexed), indexed, vertices, indices)
+    if rd64(pending, DETAIL) != 0 {
+        let pipeline = v.rec.data.scopes[scope].uses[i].pipeline
+        for j in 0..draws.to_u64() + indexed.to_u64() {
+            let at = pending + DRAW_LIST + 16 * j
+            v.rec.data.slots.push(RecordedSlot {
+                scope: scope.to_u32(), frame: v.rec.frame, pipeline,
+                count: rd64(at), indexed: rd64(at, 8) != 0,
+            })
+        }
+    }
+}
+
+priv const VK_BOTTOM_OF_PIPE: u64 = 8192
+
+// Return the one-based event number. Its start query index is event - 1,
+// its end index is event and zero means the call is not instrumented.
+priv fn start_record(mut r: Recorder, vk: Dispatch, cmd: u64, mut b: RecordedCommand, child: bool) -> u32
+    needs { VK } {
+    if !r.recording { return 0 }
+    let slot = r.data.slots.len() * 2
+    if !b.eligible || b.bits == 0 || b.bits > 64 || (b.inside && (!child || b.multi || !r.pre_reset)) ||
+       (b.pool != 0 && b.pool != r.pool) || slot >= r.capacity.to_u64() {
+        r.skipped += 1
+        return 0
+    }
+    b.pool = r.pool
+    if !r.pre_reset || !b.one_shot {
+        VK.v4(vk.CmdResetQueryPool, cmd, b.pool, slot, 2)
+    }
+    VK.v4(vk.CmdWriteTimestamp, cmd, VK_BOTTOM_OF_PIPE, b.pool, slot)
+    slot.to_u32() + 1
+}
+
+priv fn end_record(r: Recorder, vk: Dispatch, cmd: u64, event: u32) needs { VK } {
+    if event != 0 {
+        VK.v4(vk.CmdWriteTimestamp, cmd, VK_BOTTOM_OF_PIPE, r.pool, event.to_u64())
+    }
+}
+
+priv fn start_scope(mut r: Recorder, vk: Dispatch, cmd: u64, mut b: RecordedCommand, op: str) -> u32
+    needs { VK } {
+    let event = start_record(mut r, vk, cmd, mut b, false)
+    if event == 0 { return 0 }
+    let row = BurstEvent { event, frame: r.frame, bits: b.bits }
+    for i in 0..op.len() { row.op[i] = op.byte(i) }
+    r.data.slots.push(RecordedSlot { scope: r.data.scopes.len().to_u32(), frame: r.frame })
+    r.data.scopes.push(RecordedScope { row: move row })
+    r.data.scopes.len().to_u32()
+}
+
+// VkRenderingInfo and VkRenderingAttachmentInfo, Vulkan x86-64 ABI.
+// Read only the first color attachment and depth view used by the audit.
+priv fn render_target(mut row: BurstEvent, res: Resources, info: u64) needs { std.Unsafe, VK } {
+    row.w = rd32(info, 28)
+    row.h = rd32(info, 32)
+    row.colors = rd32(info, 44)
+    let color = if row.colors > 0 { rd64(info, 48) } else { 0u64 }
+    let depth = rd64(info, 56)
+    let attachment = depth
+    if color != 0 && rd64(color, 16) != 0 {
+        attachment = color
+        if res.views.lookup(rd64(color, 16)) is .Some(image) {
+            row.format = image.fmt
+            row.samples = image.samples
+            row.color_w = image.w
+            row.color_h = image.h
+        }
+    }
+    if depth != 0 && rd64(depth, 16) != 0 {
+        if res.views.lookup(rd64(depth, 16)) is .Some(image) {
+            row.depth_format = image.fmt
+            row.depth_samples = image.samples
+        }
+    }
+    if attachment != 0 {
+        row.resolve = rd32(attachment, 28)
+        row.load = rd32(attachment, 44)
+        row.store = rd32(attachment, 48)
+    }
+}
+
+priv fn record_render(mut v: Device, cmd: u64, info: u64) needs { std.Unsafe, VK } {
+    v.rec.passes += 1
+    let b = v.rec.commands.get(cmd) ?? RecordedCommand {}
+    b.multi = info == 0 || rd32(info, 40) != 0
+    // Do not insert timestamp operations between suspended and resumed passes.
+    if info != 0 && rd32(info, 16) & 6 != 0 {
+        if v.rec.recording { v.rec.skipped += 1 }
+        b.scope = 0
+    } else {
+        b.scope = start_scope(mut v.rec, v.vk, cmd, mut b, "render")
+        if b.scope != 0 && info != 0 {
+            render_target(mut v.rec.data.scopes[b.scope.to_u64() - 1].row, v.res, info)
+        }
+    }
+    b.inside = true
+    v.rec.commands.insert(cmd, b)
+}
+
+priv fn record_bind(mut v: Device, cmd: u64, point: u64, pipeline: u64) {
+    // A burst can begin partway through command-buffer recording.
+    let b = v.rec.commands.get(cmd) ?? RecordedCommand {}
+    if point == 0 {
+        b.graphics = pipeline
+        if b.scope != 0 { let _ = pipeline_use(mut v.rec.data, b.scope.to_u64() - 1, v.res, pipeline) }
+    } else if point == 1 { b.compute = pipeline }
+    v.rec.commands.insert(cmd, b)
+}
+
+priv fn record_draw(mut v: Device, cmd: u64, indexed: bool, count: u64) -> u32 needs { VK } {
+    if indexed { v.rec.indexed += 1 } else { v.rec.draws += 1 }
+    if !v.rec.recording { return 0 }
+    let b = v.rec.commands.get(cmd) ?? return 0
+    if b.scope == 0 { return 0 }
+    let scope = b.scope.to_u64() - 1
+    let i = pipeline_use(mut v.rec.data, scope, v.res, b.graphics)
+    if indexed { add_draws(mut v.rec.data.scopes[scope], i, 1, 1, 0, count) }
+    else { add_draws(mut v.rec.data.scopes[scope], i, 1, 0, count, 0) }
+    if !v.rec.detailed || !b.one_shot || b.multi || !v.rec.pre_reset { return 0 }
+    let event = start_record(mut v.rec, v.vk, cmd, mut b, true)
+    if event != 0 {
+        let pipeline = v.rec.data.scopes[scope].uses[i].pipeline
+        v.rec.data.slots.push(RecordedSlot { scope: scope.to_u32(), frame: v.rec.frame, pipeline, count, indexed })
+    }
+    event
+}
+
+priv fn record_timed(mut v: Device, cmd: u64, op: str, x: u32 = 0, y: u32 = 0, z: u32 = 0, src: u64 = 0) -> u32
+    needs { VK } {
+    let dispatch = op == "dispatch" || op == "dispatch_indirect"
+    if dispatch { v.rec.dispatches += 1 }
+    if !v.rec.recording { return 0 }
+    let b = v.rec.commands.get(cmd) ?? RecordedCommand {}
+    if b.inside {
+        if b.scope != 0 {
+            let at = b.scope.to_u64() - 1
+            if op == "barrier" { v.rec.data.scopes[at].row.barriers += 1 }
+            if op == "clear" { v.rec.data.scopes[at].row.clears += 1 }
+        }
+        return 0
+    }
+    let old = b.pool
+    let scope = start_scope(mut v.rec, v.vk, cmd, mut b, op)
+    if scope == 0 { return 0 }
+    if b.pool != old { v.rec.commands.insert(cmd, b) }
+    let at = scope.to_u64() - 1
+    let row = v.rec.data.scopes[at].row.clone()
+    row.x = x
+    row.y = y
+    row.z = z
+    if op == "barrier" { row.barriers = 1 }
+    if dispatch {
+        let i = pipeline_use(mut v.rec.data, at, v.res, b.compute)
+        v.rec.data.scopes[at].uses[i].dispatches += 1
+    }
+    if src != 0 && v.res.images.lookup(src) is .Some(image) {
+        row.w = image.w
+        row.h = image.h
+        row.format = image.fmt
+        row.samples = image.samples
+        row.color_w = image.w
+        row.color_h = image.h
+    }
+    let event = row.event
+    v.rec.data.scopes[at].row = move row
+    event
+}
+
+priv fn record_before(mut v: Device, op: u32, args: [u64]) -> u32 needs { std.Unsafe, VK } {
+    let cmd = args[0]
+    if op == OP_CmdBindPipeline {
+        record_bind(mut v, cmd, args[1], args[2])
+    } else if op == OP_DestroyCommandPool {
+        reset_recorded_pool(mut v.rec, v.vk, args[1], true)
+    } else if op == OP_FreeCommandBuffers {
+        for i in 0..args[2] {
+            forget_recorded_command(mut v.rec, v.vk, rd64(args[3], 8 * i))
+        }
+    } else if op == OP_CmdBeginRendering || op == OP_CmdBeginRenderingKHR {
+        record_render(mut v, cmd, args[1])
+    } else if op == OP_CmdBeginRenderPass || op == OP_CmdBeginRenderPass2 || op == OP_CmdBeginRenderPass2KHR {
+        record_render(mut v, cmd, 0)
+    } else if op >= OP_CmdDraw && op <= OP_CmdDrawIndexedIndirectCountKHR {
+        let indexed = op == OP_CmdDrawIndexed || op == OP_CmdDrawIndexedIndirect ||
+                      op == OP_CmdDrawIndexedIndirectCount || op == OP_CmdDrawIndexedIndirectCountKHR
+        let count = if op == OP_CmdDraw || op == OP_CmdDrawIndexed { args[1] * args[2] } else { 0u64 }
+        return record_draw(mut v, cmd, indexed, count)
+    } else if op == OP_CmdDispatch {
+        return record_timed(mut v, cmd, "dispatch", args[1].to_u32(), args[2].to_u32(), args[3].to_u32())
+    } else if op == OP_CmdDispatchIndirect {
+        return record_timed(mut v, cmd, "dispatch_indirect")
+    } else if op >= OP_CmdPipelineBarrier && op <= OP_CmdResolveImage2KHR && v.rec.recording {
+        return record_transfer(mut v, op, args)
+    }
+    0
+}
+
+priv fn record_transfer(mut v: Device, op: u32, a: [u64]) -> u32 needs { std.Unsafe, VK } {
+    let cmd = a[0]
+    if op == OP_CmdPipelineBarrier || op == OP_CmdPipelineBarrier2 || op == OP_CmdPipelineBarrier2KHR {
+        return record_timed(mut v, cmd, "barrier")
+    }
+    if op == OP_CmdCopyBuffer { return record_timed(mut v, cmd, "copy", a[3].to_u32()) }
+    if op == OP_CmdCopyImage { return record_timed(mut v, cmd, "copy", a[5].to_u32(), 0, 0, a[1]) }
+    if op == OP_CmdCopyBufferToImage { return record_timed(mut v, cmd, "upload", a[4].to_u32()) }
+    if op == OP_CmdCopyImageToBuffer { return record_timed(mut v, cmd, "readback", a[4].to_u32(), 0, 0, a[1]) }
+    if op == OP_CmdBlitImage { return record_timed(mut v, cmd, "blit", a[5].to_u32(), 0, 0, a[1]) }
+    if op == OP_CmdResolveImage { return record_timed(mut v, cmd, "resolve", a[5].to_u32(), 0, 0, a[1]) }
+    if op == OP_CmdClearColorImage || op == OP_CmdClearDepthStencilImage {
+        return record_timed(mut v, cmd, "clear", a[4].to_u32(), 0, 0, a[1])
+    }
+    if op == OP_CmdClearAttachments { return record_timed(mut v, cmd, "clear", a[1].to_u32()) }
+    if op == OP_CmdFillBuffer { return record_timed(mut v, cmd, "fill") }
+    if op == OP_CmdUpdateBuffer { return record_timed(mut v, cmd, "update") }
+
+    // VkCopy*Info2 layouts put regionCount after the source/destination
+    // handles. Image handles are followed by a layout, buffer handles are not.
+    let p = a[1]
+    if op == OP_CmdCopyBuffer2 || op == OP_CmdCopyBuffer2KHR { return record_timed(mut v, cmd, "copy", rd32(p, 32)) }
+    if op == OP_CmdCopyBufferToImage2 || op == OP_CmdCopyBufferToImage2KHR {
+        return record_timed(mut v, cmd, "upload", rd32(p, 36))
+    }
+    if op == OP_CmdCopyImageToBuffer2 || op == OP_CmdCopyImageToBuffer2KHR {
+        return record_timed(mut v, cmd, "readback", rd32(p, 40), 0, 0, rd64(p, 16))
+    }
+    if op == OP_CmdCopyImage2 || op == OP_CmdCopyImage2KHR {
+        return record_timed(mut v, cmd, "copy", rd32(p, 44), 0, 0, rd64(p, 16))
+    }
+    if op == OP_CmdBlitImage2 || op == OP_CmdBlitImage2KHR {
+        return record_timed(mut v, cmd, "blit", rd32(p, 44), 0, 0, rd64(p, 16))
+    }
+    if op == OP_CmdResolveImage2 || op == OP_CmdResolveImage2KHR {
+        return record_timed(mut v, cmd, "resolve", rd32(p, 44), 0, 0, rd64(p, 16))
+    }
+    0
+}
+
+priv fn record_after(mut v: Device, op: u32, args: [u64], status: i32, event: u32) needs { std.Unsafe, VK } {
+    if status != 0 { return }
+    let cmd = args[0]
+    if event != 0 {
+        end_record(v.rec, v.vk, cmd, event)
+    } else if op == OP_CmdEndRendering || op == OP_CmdEndRenderingKHR || op == OP_CmdEndRenderPass ||
+              op == OP_CmdEndRenderPass2 || op == OP_CmdEndRenderPass2KHR {
+        let b = v.rec.commands.get(cmd) ?? return
+        if b.scope != 0 {
+            end_record(v.rec, v.vk, cmd, v.rec.data.scopes[b.scope.to_u64() - 1].row.event)
+        }
+        b.scope = 0
+        b.inside = false
+        v.rec.commands.insert(cmd, b)
+    } else if op == OP_CreateCommandPool {
+        v.rec.owners.insert(rd64(args[3]), rd32(args[1], 20))
+    } else if op == OP_ResetCommandPool {
+        reset_recorded_pool(mut v.rec, v.vk, args[1], false)
+    } else if op == OP_AllocateCommandBuffers {
+        let info = args[1]
+        let owner = rd64(info, 16)
+        let family = (v.rec.owners.get(owner) ?? std.u32.MAX).to_u64()
+        let bits = if family < v.families.len() { v.families[family].bits } else { 0u32 }
+        let primary = rd32(info, 24) == 0
+        for i in 0..rd32(info, 28).to_u64() {
+            v.rec.commands.insert(rd64(args[2], 8 * i), RecordedCommand { owner, bits, primary })
+        }
+    } else if op == OP_ResetCommandBuffer {
+        reset_recorded_command(mut v.rec, v.vk, cmd, false, 0)
+    } else if op == OP_BeginCommandBuffer {
+        reset_recorded_command(mut v.rec, v.vk, cmd, true, rd32(args[1], 16))
+    }
+}

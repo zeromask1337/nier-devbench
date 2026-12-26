@@ -1,0 +1,179 @@
+namespace telemetry
+
+// Every intercepted command is an integer/pointer-only entry point on
+// Linux x86-64. Keep signed VkResult returns separate from void commands.
+priv fn forward_call(op: u32, fp: u64, a: [u64]) -> i32 needs { VK } {
+    if op == OP_CreateImage || op == OP_CreateImageView || op == OP_CreateShaderModule ||
+       op == OP_CreateCommandPool { return VK.i4(fp, a[0], a[1], a[2], a[3]) }
+    if op == OP_CreateGraphicsPipelines || op == OP_CreateComputePipelines {
+        return VK.i6(fp, a[0], a[1], a[2], a[3], a[4], a[5])
+    }
+    if op == OP_BeginCommandBuffer || op == OP_ResetCommandBuffer { return VK.i2(fp, a[0], a[1]) }
+    if op == OP_ResetCommandPool || op == OP_AllocateCommandBuffers { return VK.i3(fp, a[0], a[1], a[2]) }
+    match a.len() {
+        1 => VK.v1(fp, a[0]),
+        2 => VK.v2(fp, a[0], a[1]),
+        3 => VK.v3(fp, a[0], a[1], a[2]),
+        4 => VK.v4(fp, a[0], a[1], a[2], a[3]),
+        5 => VK.v5(fp, a[0], a[1], a[2], a[3], a[4]),
+        6 => VK.v6(fp, a[0], a[1], a[2], a[3], a[4], a[5]),
+        7 => VK.v7(fp, a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+        8 => VK.v8(fp, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+        10 => VK.v10(fp, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]),
+        _ => return -3,
+    }
+    0
+}
+
+// The idle path runs only on a matching live device outside a burst.
+// Each worker generally records to a different command buffer. Spread
+// those counters over cache lines. Collisions remain correct atomically.
+// The leaf callbacks have fixed argument counts, no allocation and no
+// runtime state. Re-enter the regular guarded ABI for the recorder,
+// including any other device or a driver with no cached entry.
+@inline
+priv fn idle_target(op: u32, handle: u64) -> u64 needs { std.Unsafe, VK } {
+    let base = VK.registry().raw()
+    let key = rd64(handle)
+    if key == 0 || VK.key_load(base + FAST_KEY, ACQUIRE) != key { return 0 }
+    let node = rd64(base, FAST_NODE)
+    let fp = rd64(node, driver_offset(op))
+    if fp != 0 && op <= OP_CmdDispatchIndirect {
+        let group = if op == OP_CmdDraw || op == OP_CmdDrawIndirect ||
+            op == OP_CmdDrawIndirectCount || op == OP_CmdDrawIndirectCountKHR { IDLE_DRAWS }
+            else if op <= OP_CmdDrawIndexedIndirectCountKHR { IDLE_INDEXED }
+            else { IDLE_DISPATCHES }
+        let shard = ((handle >> 6) ^ (handle >> 12)) & (SHARDS - 1)
+        let _ = VK.add(node + COUNTERS + 64 * shard + group, 1, RELAXED)
+    }
+    fp
+}
+
+// A pass-level profile needs totals, while a detailed profile requires
+// individual timestamps. Batch adjacent draws of one command buffer only.
+// Every operation that can change its pipeline, scope or frame first drains
+// the batch under the device guard. A competing buffer takes the slow path.
+@inline
+priv fn profile_draw(op: u32, cmd: u64, n: u32, instances: u32, first: u32, offset: i32, instance: u32) -> bool
+    needs { std.Unsafe, VK } {
+    let base = VK.registry().raw()
+    let key = rd64(cmd)
+    if key == 0 || VK.key_load(base + PROFILE_KEY, ACQUIRE) != key { return false }
+    let node = rd64(base, FAST_NODE)
+    let _ = VK.lock(node + GUARD)
+    defer { let _ = VK.unlock(node + GUARD) }
+    if VK.key_load(base + PROFILE_KEY, ACQUIRE) != key { return false }
+    let fp = rd64(node, driver_offset(op))
+    if fp == 0 { return false }
+    let pending = node + BATCH
+    let current = rd64(pending)
+    if current != 0 && current != cmd { return false }
+    let count = n.to_u64() * instances.to_u64()
+    let tick = 0u64
+    let query = 0u64
+    if rd64(pending, DETAIL) != 0 {
+        if rd64(pending, TARGET) != cmd { return false }
+        let i = rd32(pending, 8).to_u64() + rd32(pending, 12).to_u64()
+        if i >= rd32(pending, DRAW_LIMIT).to_u64() { return false }
+        let at = pending + DRAW_LIST + 16 * i
+        wr64(at, 0, count)
+        wr64(at, 8, if op == OP_CmdDraw { 0u64 } else { 1u64 })
+        tick = rd64(pending, TICK)
+        query = rd32(pending, FIRST_QUERY).to_u64() + 2 * i
+        VK.v4(tick, cmd, VK_BOTTOM_OF_PIPE, rd64(pending, POOL), query)
+    }
+    if current == 0 { wr64(pending, 0, cmd) }
+    let number = if op == OP_CmdDraw { 8u64 } else { 12u64 }
+    let elements = if op == OP_CmdDraw { 16u64 } else { 24u64 }
+    wr32(pending, number, rd32(pending, number).wrapping_add(1))
+    wr64(pending, elements, rd64(pending, elements).wrapping_add(count))
+    if op == OP_CmdDraw {
+        VK.v5(fp, cmd, n.to_u64(), instances.to_u64(), first.to_u64(), instance.to_u64())
+    } else {
+        VK.v6(fp, cmd, n.to_u64(), instances.to_u64(), first.to_u64(), offset.to_u32().to_u64(), instance.to_u64())
+    }
+    if tick != 0 { VK.v4(tick, cmd, VK_BOTTOM_OF_PIPE, rd64(pending, POOL), query + 1) }
+    true
+}
+
+// Keep the two most frequent draw signatures in registers until a
+// recording actually requires an argument slice.
+@c_fn("db_idle_draw")
+priv fn idle_draw(cmd: u64, n: u32, count: u32, first: u32, instance: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        if cmd == 0 { return }
+        let fp = idle_target(OP_CmdDraw, cmd)
+        if fp == 0 && profile_draw(OP_CmdDraw, cmd, n, count, first, 0, instance) { return }
+        if fp != 0 { VK.v5(fp, cmd, n.to_u64(), count.to_u64(), first.to_u64(), instance.to_u64()) }
+        else {
+            VK.instrument(VK.command_entry().raw(), OP_CmdDraw,
+                [cmd, n.to_u64(), count.to_u64(), first.to_u64(), instance.to_u64()])
+        }
+    } }
+}
+
+@c_fn("db_idle_indexed")
+priv fn idle_indexed(cmd: u64, n: u32, count: u32, first: u32, offset: i32, instance: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        if cmd == 0 { return }
+        let fp = idle_target(OP_CmdDrawIndexed, cmd)
+        if fp == 0 && profile_draw(OP_CmdDrawIndexed, cmd, n, count, first, offset, instance) { return }
+        if fp != 0 {
+            VK.v6(fp, cmd, n.to_u64(), count.to_u64(), first.to_u64(), offset.to_u32().to_u64(), instance.to_u64())
+        } else {
+            VK.instrument(VK.command_entry().raw(), OP_CmdDrawIndexed,
+                [cmd, n.to_u64(), count.to_u64(), first.to_u64(), offset.to_u32().to_u64(), instance.to_u64()])
+        }
+    } }
+}
+
+@c_fn("db_idle_command")
+priv fn idle_command(op: u32, args: [u64]) {
+    provide { std.Unsafe } { provide { VK } {
+        if args[0] == 0 { return }
+        let fp = idle_target(op, args[0])
+        if fp == 0 { VK.instrument(VK.command_entry().raw(), op, args) }
+        else { let _ = forward_call(op, fp, args) }
+    } }
+}
+
+@c_fn("db_record_command")
+priv fn record_command(op: u32, args: [u64]) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(op, args)
+    } }
+}
+
+priv fn device_call(op: u32, args: [u64]) -> i32 needs { std.Unsafe, VK } {
+    let node = find_node(DEVICES, args[0])
+    if node == 0 { return -3 }
+    let fp = rd64(node, driver_offset(op))
+    if fp == 0 { return -3 }
+    if op == OP_CreateSwapchainKHR {
+        return with_device(node) { mut v => resource_swapchain(mut v, args) }
+    }
+    if op == OP_DestroySwapchainKHR || op == OP_DestroyImage || op == OP_DestroyImageView ||
+       op == OP_DestroyShaderModule || op == OP_DestroyPipeline {
+        with_device(node) { mut v => resource_before(mut v, op, args) }
+        return forward_call(op, fp, args)
+    }
+    if op == OP_DestroyCommandPool || op == OP_FreeCommandBuffers {
+        let _ = with_device(node) { mut v => record_before(mut v, op, args) }
+        return forward_call(op, fp, args)
+    }
+    if op == OP_CmdBindPipeline || op >= OP_CmdBeginRendering {
+        return with_device(node) { mut v =>
+            let event = record_before(mut v, op, args)
+            let status = forward_call(op, fp, args)
+            record_after(mut v, op, args, status, event)
+            prepare_draws(v, node + BATCH, args[0])
+            status
+        }
+    }
+    let result = forward_call(op, fp, args)
+    with_device(node) { mut v =>
+        if op < OP_CmdBindPipeline { resource_after(mut v, op, args, result) }
+        else { record_after(mut v, op, args, result, 0) }
+    }
+    result
+}

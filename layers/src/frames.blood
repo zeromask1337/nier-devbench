@@ -1,7 +1,7 @@
 namespace telemetry
 
-// The loader fills a small fixed batch. Ownership stays with the device and
-// no driver objects, C++ strings or open files cross the boundary.
+// Queue presentation fills a small batch owned by the device. Frame
+// serialization reads only the captured values and holds no driver objects.
 @repr(C) @derive(Copy)
 pub struct FrameSample {
     pub time_ns: u64
@@ -84,9 +84,4 @@ priv fn encode_frames(rows: [FrameSample], mut out: [u8]) -> u64 {
         at += 1
     }
     at
-}
-
-@export("db_encode_frames")
-pub fn db_encode_frames(rows: [FrameSample], mut out: [u8]) -> u64 {
-    encode_frames(rows, mut out)
 }

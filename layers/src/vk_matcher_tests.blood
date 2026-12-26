@@ -1,0 +1,60 @@
+namespace telemetry
+
+priv fn probe_case(raw: bool, extra: [u32]) -> Vec<u8> {
+    let code = std.bytes.Bytes.new()
+    for word in [
+        0x07230203u32, 0x10600, 0, 64, 0,
+        0x5000f, 4, 19, 0x6e69616d, 0,
+        0x30005, 2, 0x00353274,
+        0x40047, 2, 34, 3, 0x30047, 2, 24,
+        0x20014, 3, 0x40015, 4, 32, 0, 0x30016, 5, 32, 0x40017, 6, 5, 2,
+        0x40020, 7, 12, 6, 0x4002b, 4, 8, 0, 0x4002b, 4, 9, 1, 0x4002b, 5, 10, 0x3f800000,
+        0x4002b, 4, 11, 16, 0x4002b, 4, 12, 32, 0x4002b, 4, 13, 2,
+        0x40017, 14, 4, 2, 0x6001e, 15, 6, 14, 6, 14, 0x3001d, 16, 15,
+        0x3001e, 17, 16, 0x40020, 18, 12, 17,
+        0x50048, 15, 0, 35, 0, 0x50048, 15, 1, 35, 8,
+        0x50048, 15, 2, 35, 16, 0x50048, 15, 3, 35, 24, 0x40047, 16, 6, 32,
+        0x4003b, 18, 2, 12, 0x50036, 1, 19, 0, 20, 0x200f8, 21,
+    ] { code.push_u32_le(word) }
+    if raw {
+        for word in [0x81516u32, 7, 22, 2, 12, 25, 8, 2] { code.push_u32_le(word) }
+    } else {
+        for word in [0x70041u32, 7, 22, 2, 8, 25, 8] { code.push_u32_le(word) }
+    }
+    for word in [0x4003du32, 6, 23, 22] { code.push_u32_le(word) }
+    for word in extra { code.push_u32_le(word) }
+    if raw {
+        for word in [0x81516u32, 7, 24, 2, 12, 25, 11, 2] { code.push_u32_le(word) }
+    } else {
+        for word in [0x70041u32, 7, 24, 2, 8, 25, 13] { code.push_u32_le(word) }
+    }
+    for word in [0x4003du32, 6, 26, 24, 0x10038] { code.push_u32_le(word) }
+    code.into_vec()
+}
+
+test "probe reader requires both loads, a compatible layout and a single non-loop block" {
+    for raw in [true, false] {
+        assert shader_match(probe_case(raw, [])) == "probe_reader"
+        assert shader_match(probe_case(raw, [0x200f8, 32])) == ""
+        assert shader_match(probe_case(raw, [0x400f6, 24, 22, 0])) == ""
+        assert shader_match(probe_case(raw, [0x50044, 4, 31, 2, 0])) == ""
+        assert shader_match(probe_case(raw, [0xffffffff])) == ""
+    }
+    assert shader_match(probe_case(false, [0x40047, 16, 6, 32])) == ""
+    assert shader_match(probe_case(false, [0x30006, 15, 0])) == ""
+}
+
+test "distortion signatures strip debug and compact IDs while preserving literals" {
+    let plain = module_words([0x20011, 1, 0x5000f, 4, 3, 0x6e69616d, 0, 0x4002b, 3, 5, 42])
+    let other = module_words([0x30005, 7, 123, 0x20011, 1, 0x5000f, 4, 7, 0x6e69616d, 0, 0x4002b, 7, 1, 42])
+    assert compact_signature(plain) == ""
+    plain[5] = 6
+    other[5] = 6
+    let digest = compact_signature(plain)
+    assert digest.len() == 64 && digest == compact_signature(other)
+    other[other.len() - 4] = 43
+    assert compact_signature(other) != digest
+    plain[36] = 10
+    assert compact_signature(plain) == ""
+    assert shader_match(other) == ""
+}

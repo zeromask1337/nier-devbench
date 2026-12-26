@@ -1,0 +1,129 @@
+namespace telemetry
+
+// Keep just the next shader row in memory. Different VkPipeline handles
+// may refer to the same shaders, but a serial always identifies one snapshot.
+priv fn materialize_use(data: Recording, event: BurstEvent, counts: PipelineCounts) -> BurstUse {
+    let row = BurstUse {
+        event: event.event, frame: event.frame, parent: event.parent,
+        color_samples: event.samples, depth_samples: event.depth_samples,
+        pipeline: counts.pipeline, draws: counts.draws, indexed: counts.indexed,
+        vertices: counts.vertices, indices: counts.indices, first_draw: counts.first_draw,
+        dispatches: counts.dispatches,
+    }
+    if counts.pipeline != 0 && data.programs.get_view(counts.pipeline) is .Some(p) {
+        row.vs = p.vs.clone()
+        row.fs = p.fs.clone()
+        row.cs = p.cs.clone()
+        row.samples = p.samples
+        row.shading = p.shading
+        row.sample = p.sample
+        row.minimum = p.minimum
+    }
+    row
+}
+
+priv fn materialize_event(data: Recording, slot: u64) -> BurstEvent {
+    let link = data.slots[slot]
+    let event = slot.to_u32() * 2 + 1
+    let row = data.scopes[link.scope.to_u64()].row.clone()
+    if row.event != event {
+        row = BurstEvent { event, frame: link.frame, parent: row.event, bits: row.bits,
+                           draws: 1 }
+        row.op[0] = 'd'
+        row.op[1] = 'r'
+        row.op[2] = 'a'
+        row.op[3] = 'w'
+        if link.indexed {
+            row.indexed = 1
+            row.indices = link.count
+        } else {
+            row.vertices = link.count
+        }
+    }
+    let base = slot * 4
+    row.start_tick = data.ticks[base]
+    row.end_tick = data.ticks[base + 2]
+    if data.ticks[base + 1] != 0 && data.ticks[base + 3] != 0 { row.available = 1 }
+    row
+}
+
+priv fn publish_recording(dir: str, tag: str, info: BurstInfo, data: Recording)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slot = 0u64
+    let used = 0u64
+    publish_burst(dir, tag, info) { mut out =>
+        // Limit both streams even when one render pass has hundreds of
+        // pipeline uses. Resume it without duplicating its event row.
+        let events = 0u64
+        let uses = 0u64
+        while slot < data.slots.len() && events < 64 && uses < 64 {
+            let e = materialize_event(data, slot)
+            if used == 0 {
+                append_event(mut out.events, e, info.period_ns)?
+                out.event_count += 1
+                events += 1
+            }
+            let link = data.slots[slot]
+            if e.parent != 0 {
+                let u = materialize_use(data, e, PipelineCounts {
+                    pipeline: link.pipeline, draws: 1, indexed: e.indexed,
+                    vertices: e.vertices, indices: e.indices,
+                })
+                let _ = append_batch(mut out, [], [u], info.period_ns)?
+                uses += 1
+            } else {
+                let scope = link.scope.to_u64()
+                let n = data.scopes[scope].uses.len()
+                while used < n && uses < 64 {
+                    let u = materialize_use(data, e, data.scopes[scope].uses[used])
+                    let _ = append_batch(mut out, [], [u], info.period_ns)?
+                    used += 1
+                    uses += 1
+                }
+                if used < n { break }
+            }
+            used = 0
+            slot += 1
+        }
+        events != 0 || uses != 0
+    }?
+}
+
+priv fn record_flush(mut v: Device, force: bool) -> bool needs { std.Unsafe, VK, std.sys.Fs, std.sys.Stdio } {
+    let count = v.rec.data.slots.len() * 2
+    let result = 0i32
+    let missing = 0u32
+    if count > 0 {
+        // VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT.
+        // Reuse storage while draining, including when a pool is incomplete.
+        if v.rec.data.ticks.len() != count * 2 {
+            v.rec.data.ticks = Vec.filled<u64>(count * 2, 0)
+        } else {
+            for tick in mut v.rec.data.ticks { tick = 0 }
+        }
+        let dest = address(mut v.rec.data.ticks)
+        result = VK.i8(v.vk.GetQueryPoolResults, v.vk.handle, v.rec.pool, 0, count, count * 16, dest, 16, 5)
+        for i in 0..count {
+            if v.rec.data.ticks[i * 2 + 1] == 0 { missing += 1 }
+        }
+    }
+    if !force && missing != 0 && v.rec.drain < 64 { return false }
+    // A profile is incomplete without the corresponding frame log.
+    if v.frames < 0 {
+        std.sys.Stdio.eprintln("DevBench frame log failed for ${v.dir}${v.rec.tag}")
+        retire_active_pool(mut v.rec, v.vk)
+        return true
+    }
+    let info = BurstInfo {
+        pid: std.os.current_pid(), first_frame: v.rec.first,
+        frames: std.num.min(v.rec.count, v.rec.frame.wrapping_sub(v.rec.first)),
+        requested_frames: v.rec.count, period_ns: v.period, queries: count.to_u32(), missing,
+        skipped: v.rec.skipped, result,
+        profile_draws: if v.rec.detailed && v.rec.pre_reset { 1 } else { 0 },
+    }
+    publish_recording(v.dir, v.rec.tag, info, v.rec.data) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("DevBench could not publish ${v.dir}${v.rec.tag}"),
+    }
+    retire_active_pool(mut v.rec, v.vk)
+    true
+}

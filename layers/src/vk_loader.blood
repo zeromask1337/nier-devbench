@@ -1,0 +1,224 @@
+namespace telemetry
+
+// The loader and Vulkan structure offsets here follow the Linux LP64 ABI.
+// Link-info records must be advanced before calling the next layer.
+priv const INIT_FAILED: i32 = -3
+priv const NO_HOST_MEMORY: i32 = -1
+
+priv fn find_info(start: u64, kind: u32, function: u32 = std.u32.MAX) -> u64 needs { std.Unsafe } {
+    let p = start
+    while p != 0 {
+        if rd32(p) == kind && (function == std.u32.MAX || rd32(p, 16) == function) { return p }
+        p = rd64(p, 8)
+    }
+    0
+}
+
+priv fn profile_directory() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var("DEVBENCH_PROF_DIR") ?? ""
+    if dir.is_empty() { return "" }
+    if (std.sys.Env.var("DEVBENCH_PROF_ANY_PROCESS") ?? "") != "1" {
+        let data = std.sys.Fs.read("/proc/self/cmdline") ?? return ""
+        let stop = data.find_index { value => value == 0 } ?? data.len()
+        let start = 0u64
+        for i in 0..stop {
+            if data[i] == 47 || data[i] == 92 { start = i + 1 }
+        }
+        let name = std.text.from_utf8_slice(data[start..stop]) ?? return ""
+        if name.ascii_lower_str() != "nierautomata.exe" { return "" }
+    }
+    "$dir/"
+}
+
+@export("vkNegotiateLoaderLayerInterfaceVersion")
+pub fn negotiate(p: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK } {
+        if p == 0 || rd32(p, 16) < 2 { return INIT_FAILED }
+        wr32(p, 16, 2)
+        wr64(p, 24, VK.addr_GetInstanceProcAddr().raw())
+        wr64(p, 32, VK.addr_GetDeviceProcAddr().raw())
+        wr64(p, 40, 0)
+        0
+    } }
+}
+
+@c_fn("db_GetInstanceProcAddr")
+priv fn instance_proc(instance: u64, name: u64) -> u64 {
+    provide { std.Unsafe } { provide { VK } {
+        if name == 0 { return 0 }
+        if VK.compare(name, c"vkGetInstanceProcAddr") == 0 { return VK.addr_GetInstanceProcAddr().raw() }
+        if VK.compare(name, c"vkGetDeviceProcAddr") == 0 { return VK.addr_GetDeviceProcAddr().raw() }
+        if VK.compare(name, c"vkCreateInstance") == 0 { return VK.addr_CreateInstance().raw() }
+        let node = find_node(INSTANCES, instance)
+        if node == 0 { return 0 }
+        let next = VK.resolve(rd64(node, RESOLVER), instance, name)
+        if next == 0 { return 0 }
+        if VK.compare(name, c"vkCreateDevice") == 0 { return VK.addr_CreateDevice().raw() }
+        if VK.compare(name, c"vkDestroyInstance") == 0 { return VK.addr_DestroyInstance().raw() }
+        if VK.compare(name, c"vkDestroyDevice") == 0 { return VK.addr_DestroyDevice().raw() }
+        if rd64(node, ACTIVE) == 0 { return next }
+        hook(name, next)
+    } }
+}
+
+@c_fn("db_GetDeviceProcAddr")
+priv fn device_proc(device: u64, name: u64) -> u64 {
+    provide { std.Unsafe } { provide { VK } {
+        if name == 0 { return 0 }
+        if VK.compare(name, c"vkGetDeviceProcAddr") == 0 { return VK.addr_GetDeviceProcAddr().raw() }
+        let node = find_node(DEVICES, device)
+        if node == 0 { return 0 }
+        let next = VK.resolve(rd64(node, RESOLVER), device, name)
+        if next == 0 { return 0 }
+        if VK.compare(name, c"vkDestroyDevice") == 0 { return VK.addr_DestroyDevice().raw() }
+        if rd64(node, ACTIVE) == 0 { return next }
+        hook(name, next)
+    } }
+}
+
+@c_fn("db_CreateInstance")
+priv fn create_instance(info: u64, allocator: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK, std.sys.Host } {
+        if info == 0 || out == 0 { return INIT_FAILED }
+        let node = find_info(rd64(info, 8), 47, 0)
+        if node == 0 { return INIT_FAILED }
+        let link = rd64(node, 24)
+        if link == 0 { return INIT_FAILED }
+        let gipa = rd64(link, 8)
+        if gipa == 0 { return INIT_FAILED }
+        let create = VK.resolve(gipa, 0, c"vkCreateInstance".as_ptr())
+        if create == 0 { return INIT_FAILED }
+        let entry = allocate_node(INSTANCES)
+        if entry == 0 { return NO_HOST_MEMORY }
+        wr64(node, 24, rd64(link))
+        let status = VK.i3(create, info, allocator, out)
+        if status != 0 { VK.release(entry); return status }
+        let dir = profile_directory()
+        let enabled = !dir.is_empty()
+        wr64(entry, BOX, std.hot.box_new_shared(move dir))
+        insert_node(INSTANCES, entry, rd64(out), gipa, enabled)
+        0
+    } }
+}
+
+@c_fn("db_DestroyInstance")
+priv fn destroy_instance(instance: u64, allocator: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let node = find_node(INSTANCES, instance, true)
+        if node == 0 { return }
+        let destroy = VK.resolve(rd64(node, RESOLVER), instance, c"vkDestroyInstance".as_ptr())
+        std.hot.box_drop<str>(rd64(node, BOX))
+        VK.release(node)
+        if destroy != 0 { VK.v2(destroy, instance, allocator) }
+    } }
+}
+
+priv fn instance_dir(node: u64) -> str needs { std.Unsafe, VK } {
+    let mutex = VK.registry().raw()
+    let _ = VK.lock(mutex)
+    defer { let _ = VK.unlock(mutex) }
+    std.hot.with_box<str, str>(rd64(node, BOX)) { dir => dir.clone() }
+}
+
+priv fn physical_properties(mut v: Device, instance: u64, get: u64, chain: u64) needs { std.Unsafe, VK } {
+    let gpu = v.vk.gpu
+    v.vk.caps = VK.resolve(get, instance, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR".as_ptr())
+    let families = VK.resolve(get, instance, c"vkGetPhysicalDeviceQueueFamilyProperties".as_ptr())
+    let props = VK.resolve(get, instance, c"vkGetPhysicalDeviceProperties".as_ptr())
+    let memory = VK.resolve(get, instance, c"vkGetPhysicalDeviceMemoryProperties".as_ptr())
+    if families != 0 {
+        let count = [0u64]
+        let n = address(mut count)
+        VK.v3(families, gpu, n, 0)
+        if count[0] > 0 && count[0] <= 65536 {
+            // VkQueueFamilyProperties is 24 bytes with valid bits at +8.
+            let words = Vec.filled<u64>(3 * count[0], 0)
+            let data = address(mut words)
+            VK.v3(families, gpu, n, data)
+            for i in 0..std.num.min(count[0], words.len() / 3) {
+                v.families.push(Family { flags: words[i * 3].to_u32(), bits: words[i * 3 + 1].to_u32() })
+            }
+        }
+    }
+    if props != 0 {
+        let raw = [0u64; 103]
+        VK.v2(props, gpu, address(mut raw))
+        v.period = std.f32.from_bits(raw[90].to_u32()).to_f64()
+    }
+    if memory != 0 {
+        let raw = [0u64; 65]
+        VK.v2(memory, gpu, address(mut raw))
+        // Each VkMemoryType has 4-byte flags followed by a heap index.
+        for i in 0..std.num.min(raw[0].to_u32().to_u64(), 32u64) {
+            v.memory.push((raw[i] >> 32).to_u32())
+        }
+    }
+    let core = find_info(chain, 51)
+    let ext = find_info(chain, 1000261000)
+    v.host_reset = v.vk.ResetQueryPool != 0 &&
+        ((core != 0 && rd32(core, 160) != 0) || (ext != 0 && rd32(ext, 16) != 0))
+}
+
+@c_fn("db_CreateDevice")
+priv fn create_device(gpu: u64, info: u64, allocator: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { VK, std.sys.Host } {
+        if info == 0 || out == 0 { return INIT_FAILED }
+        let chain = rd64(info, 8)
+        let node = find_info(chain, 48, 0)
+        let parent = find_node(INSTANCES, gpu)
+        if node == 0 || parent == 0 { return INIT_FAILED }
+        let link = rd64(node, 24)
+        if link == 0 { return INIT_FAILED }
+        let gipa = rd64(link, 8)
+        let gdpa = rd64(link, 16)
+        if gipa == 0 || gdpa == 0 { return INIT_FAILED }
+        let loader = find_info(chain, 48, 1)
+        let instance = rd64(parent, HANDLE)
+        let create = VK.resolve(gipa, instance, c"vkCreateDevice".as_ptr())
+        if create == 0 { return INIT_FAILED }
+        let entry = allocate_node(DEVICES)
+        if entry == 0 { return NO_HOST_MEMORY }
+        wr64(node, 24, rd64(link))
+        let result = VK.i4(create, gpu, info, allocator, out)
+        if result != 0 { VK.release(entry); return result }
+        let d = rd64(out)
+        let v = Device { dir: instance_dir(parent) }
+        v.vk.handle = d
+        v.vk.gpu = gpu
+        let enabled = !v.dir.is_empty()
+        if enabled {
+            if loader != 0 { v.vk.set_loader = rd64(loader, 24) }
+            resolve_dispatch(mut v.vk, gdpa)
+            store_dispatch(entry, v.vk)
+            physical_properties(mut v, instance, gipa, chain)
+            v.capture = (std.sys.Env.var("DEVBENCH_CAPTURE_ENABLE") ?? "") == "1"
+            v.request = "${v.dir}request"
+            v.capture_file = "${v.dir}capture"
+            open_logs(mut v)
+        } else {
+            v.vk.DestroyDevice = VK.resolve(gdpa, d, c"vkDestroyDevice".as_ptr())
+        }
+        wr64(entry, BOX, std.hot.box_new_shared(move v))
+        insert_node(DEVICES, entry, d, gdpa, enabled)
+        0
+    } }
+}
+
+@c_fn("db_DestroyDevice")
+priv fn destroy_device(device: u64, allocator: u64) {
+    provide { std.Unsafe } { provide { VK, std.sys.Host } {
+        let node = find_node(DEVICES, device, true)
+        if node == 0 { return }
+        let destroy = with_device(node) { mut v =>
+            flush_frames(mut v)
+            if v.rec.pool != 0 { let _ = record_flush(mut v, true) }
+            record_destroy(mut v)
+            if v.frames >= 0 { let _ = VK.close(v.frames) }
+            if v.swaplog >= 0 { let _ = VK.close(v.swaplog) }
+            v.vk.DestroyDevice
+        }
+        std.hot.box_drop<Device>(rd64(node, BOX))
+        VK.release(node)
+        if destroy != 0 { VK.v2(destroy, device, allocator) }
+    } }
+}

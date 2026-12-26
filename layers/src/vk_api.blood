@@ -1,0 +1,363 @@
+namespace telemetry
+
+// Vulkan's Linux x86-64 ABI passes handles and integer parameters in
+// general-purpose argument slots. Callback declarations below preserve
+// the declared widths. The downstream table is private to each device.
+priv extern service VK {
+    @c_symbol("db_registry") fn registry() -> std.ffi.CFn<fn()>
+    // Compiler atomics for zero-initialized memory shared with driver threads.
+    fn key_load(addr: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn key_store(addr: u64, val: u64, order: i32) = "__atomic_store_8"
+    fn add(addr: u64, val: u32, order: i32) -> u32 = "__atomic_fetch_add_4"
+    fn take(addr: u64, val: u32, order: i32) -> u32 = "__atomic_exchange_4"
+    @c_symbol("db_record_command") fn command_entry() -> std.ffi.CFn<fn(u32, [u64])>
+    @indirect fn instrument(fp: u64, op: u32, args: [u64])
+    fn lock(addr: u64) -> i32 = "pthread_mutex_lock"
+    fn unlock(addr: u64) -> i32 = "pthread_mutex_unlock"
+    fn allocate(count: u64, size: u64) -> u64 = "calloc"
+    fn release(ptr: u64) = "free"
+    @c_symbol("db_shader_record") fn shader_reader() -> std.ffi.CFn<fn([u8], mut BurstStage) -> u32>
+    @indirect fn inspect(fp: u64, data: u64, length: u64, mut stage: BurstStage) -> u32
+    fn addr(@ptr mut data: [u64], zero: i32, n: u64) -> u64 = "memset"
+    fn compare(name: u64, expected: std.ffi.CStr) -> i32 = "strcmp"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn write(fd: i32, data: [u8]) -> i64 = "write"
+    fn seek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
+    fn access(@ptr path: [u8], mode: i32) -> i32 = "access"
+    @indirect fn resolve(fp: u64, handle: u64, name: u64) -> u64
+    @indirect fn v1(fp: u64, a0: u64)
+    @indirect fn i1(fp: u64, a0: u64) -> i32
+    @indirect fn v2(fp: u64, a0: u64, a1: u64)
+    @indirect fn i2(fp: u64, a0: u64, a1: u64) -> i32
+    @indirect fn v3(fp: u64, a0: u64, a1: u64, a2: u64)
+    @indirect fn i3(fp: u64, a0: u64, a1: u64, a2: u64) -> i32
+    @indirect fn v4(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64)
+    @indirect fn i4(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i32
+    @indirect fn v5(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64)
+    @indirect fn i5(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32
+    @indirect fn v6(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
+    @indirect fn i6(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i32
+    @indirect fn v7(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64)
+    @indirect fn i7(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i32
+    @indirect fn v8(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64)
+    @indirect fn i8(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> i32
+    @indirect fn v9(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64)
+    @indirect fn i9(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64) -> i32
+    @indirect fn v10(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64)
+    @indirect fn i10(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) -> i32
+    @c_symbol("db_GetInstanceProcAddr") fn addr_GetInstanceProcAddr() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("db_GetDeviceProcAddr") fn addr_GetDeviceProcAddr() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("db_CreateInstance") fn addr_CreateInstance() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("db_DestroyInstance") fn addr_DestroyInstance() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CreateDevice") fn addr_CreateDevice() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("db_DestroyDevice") fn addr_DestroyDevice() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_GetDeviceQueue") fn addr_GetDeviceQueue() -> std.ffi.CFn<fn(u64, u32, u32, u64)>
+    @c_symbol("db_GetDeviceQueue2") fn addr_GetDeviceQueue2() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_CreateSwapchainKHR") fn addr_CreateSwapchainKHR() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("db_DestroySwapchainKHR") fn addr_DestroySwapchainKHR() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_QueuePresentKHR") fn addr_QueuePresentKHR() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("db_CreateImage") fn addr_CreateImage() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("db_CreateImageView") fn addr_CreateImageView() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("db_DestroyImage") fn addr_DestroyImage() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_DestroyImageView") fn addr_DestroyImageView() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_CreateShaderModule") fn addr_CreateShaderModule() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("db_DestroyShaderModule") fn addr_DestroyShaderModule() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_CreateGraphicsPipelines") fn addr_CreateGraphicsPipelines() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64, u64) -> i32>
+    @c_symbol("db_CreateComputePipelines") fn addr_CreateComputePipelines() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64, u64) -> i32>
+    @c_symbol("db_DestroyPipeline") fn addr_DestroyPipeline() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_CmdBindPipeline") fn addr_CmdBindPipeline() -> std.ffi.CFn<fn(u64, u32, u64)>
+    @c_symbol("db_CreateCommandPool") fn addr_CreateCommandPool() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("db_DestroyCommandPool") fn addr_DestroyCommandPool() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_ResetCommandPool") fn addr_ResetCommandPool() -> std.ffi.CFn<fn(u64, u64, u32) -> i32>
+    @c_symbol("db_AllocateCommandBuffers") fn addr_AllocateCommandBuffers() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("db_FreeCommandBuffers") fn addr_FreeCommandBuffers() -> std.ffi.CFn<fn(u64, u64, u32, u64)>
+    @c_symbol("db_BeginCommandBuffer") fn addr_BeginCommandBuffer() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("db_ResetCommandBuffer") fn addr_ResetCommandBuffer() -> std.ffi.CFn<fn(u64, u32) -> i32>
+    @c_symbol("db_CmdBeginRendering") fn addr_CmdBeginRendering() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdBeginRenderingKHR") fn addr_CmdBeginRenderingKHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdEndRendering") fn addr_CmdEndRendering() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("db_CmdEndRenderingKHR") fn addr_CmdEndRenderingKHR() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("db_CmdDraw") fn addr_CmdDraw() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32)>
+    @c_symbol("db_CmdDrawIndexed") fn addr_CmdDrawIndexed() -> std.ffi.CFn<fn(u64, u32, u32, u32, i32, u32)>
+    @c_symbol("db_CmdDrawIndirect") fn addr_CmdDrawIndirect() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32)>
+    @c_symbol("db_CmdDrawIndexedIndirect") fn addr_CmdDrawIndexedIndirect() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32)>
+    @c_symbol("db_CmdDrawIndirectCount") fn addr_CmdDrawIndirectCount() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u32, u32)>
+    @c_symbol("db_CmdDrawIndirectCountKHR") fn addr_CmdDrawIndirectCountKHR() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u32, u32)>
+    @c_symbol("db_CmdDrawIndexedIndirectCount") fn addr_CmdDrawIndexedIndirectCount() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u32, u32)>
+    @c_symbol("db_CmdDrawIndexedIndirectCountKHR") fn addr_CmdDrawIndexedIndirectCountKHR() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u32, u32)>
+    @c_symbol("db_CmdDispatch") fn addr_CmdDispatch() -> std.ffi.CFn<fn(u64, u32, u32, u32)>
+    @c_symbol("db_CmdDispatchIndirect") fn addr_CmdDispatchIndirect() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_CmdPipelineBarrier") fn addr_CmdPipelineBarrier() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u64, u32, u64, u32, u64)>
+    @c_symbol("db_CmdPipelineBarrier2") fn addr_CmdPipelineBarrier2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdPipelineBarrier2KHR") fn addr_CmdPipelineBarrier2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyImage") fn addr_CmdCopyImage() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32, u32, u64)>
+    @c_symbol("db_CmdCopyBuffer") fn addr_CmdCopyBuffer() -> std.ffi.CFn<fn(u64, u64, u64, u32, u64)>
+    @c_symbol("db_CmdCopyBufferToImage") fn addr_CmdCopyBufferToImage() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64)>
+    @c_symbol("db_CmdCopyImageToBuffer") fn addr_CmdCopyImageToBuffer() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32, u64)>
+    @c_symbol("db_CmdBlitImage") fn addr_CmdBlitImage() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32, u32, u64, u32)>
+    @c_symbol("db_CmdResolveImage") fn addr_CmdResolveImage() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32, u32, u64)>
+    @c_symbol("db_CmdClearColorImage") fn addr_CmdClearColorImage() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32, u64)>
+    @c_symbol("db_CmdClearDepthStencilImage") fn addr_CmdClearDepthStencilImage() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32, u64)>
+    @c_symbol("db_CmdClearAttachments") fn addr_CmdClearAttachments() -> std.ffi.CFn<fn(u64, u32, u64, u32, u64)>
+    @c_symbol("db_CmdUpdateBuffer") fn addr_CmdUpdateBuffer() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>
+    @c_symbol("db_CmdFillBuffer") fn addr_CmdFillBuffer() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32)>
+    @c_symbol("db_CmdCopyImage2") fn addr_CmdCopyImage2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyImage2KHR") fn addr_CmdCopyImage2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyBuffer2") fn addr_CmdCopyBuffer2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyBuffer2KHR") fn addr_CmdCopyBuffer2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyBufferToImage2") fn addr_CmdCopyBufferToImage2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyBufferToImage2KHR") fn addr_CmdCopyBufferToImage2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyImageToBuffer2") fn addr_CmdCopyImageToBuffer2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdCopyImageToBuffer2KHR") fn addr_CmdCopyImageToBuffer2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdBlitImage2") fn addr_CmdBlitImage2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdBlitImage2KHR") fn addr_CmdBlitImage2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdResolveImage2") fn addr_CmdResolveImage2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdResolveImage2KHR") fn addr_CmdResolveImage2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdBeginRenderPass") fn addr_CmdBeginRenderPass() -> std.ffi.CFn<fn(u64, u64, u32)>
+    @c_symbol("db_CmdEndRenderPass") fn addr_CmdEndRenderPass() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("db_CmdBeginRenderPass2") fn addr_CmdBeginRenderPass2() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_CmdBeginRenderPass2KHR") fn addr_CmdBeginRenderPass2KHR() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("db_CmdEndRenderPass2") fn addr_CmdEndRenderPass2() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdEndRenderPass2KHR") fn addr_CmdEndRenderPass2KHR() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+priv fn hook(name: u64, fallback: u64) -> u64 needs { VK } {
+    if VK.compare(name, c"vkGetDeviceQueue") == 0 { return VK.addr_GetDeviceQueue().raw() }
+    if VK.compare(name, c"vkGetDeviceQueue2") == 0 { return VK.addr_GetDeviceQueue2().raw() }
+    if VK.compare(name, c"vkCreateSwapchainKHR") == 0 { return VK.addr_CreateSwapchainKHR().raw() }
+    if VK.compare(name, c"vkDestroySwapchainKHR") == 0 { return VK.addr_DestroySwapchainKHR().raw() }
+    if VK.compare(name, c"vkQueuePresentKHR") == 0 { return VK.addr_QueuePresentKHR().raw() }
+    if VK.compare(name, c"vkCreateImage") == 0 { return VK.addr_CreateImage().raw() }
+    if VK.compare(name, c"vkCreateImageView") == 0 { return VK.addr_CreateImageView().raw() }
+    if VK.compare(name, c"vkDestroyImage") == 0 { return VK.addr_DestroyImage().raw() }
+    if VK.compare(name, c"vkDestroyImageView") == 0 { return VK.addr_DestroyImageView().raw() }
+    if VK.compare(name, c"vkCreateShaderModule") == 0 { return VK.addr_CreateShaderModule().raw() }
+    if VK.compare(name, c"vkDestroyShaderModule") == 0 { return VK.addr_DestroyShaderModule().raw() }
+    if VK.compare(name, c"vkCreateGraphicsPipelines") == 0 { return VK.addr_CreateGraphicsPipelines().raw() }
+    if VK.compare(name, c"vkCreateComputePipelines") == 0 { return VK.addr_CreateComputePipelines().raw() }
+    if VK.compare(name, c"vkDestroyPipeline") == 0 { return VK.addr_DestroyPipeline().raw() }
+    if VK.compare(name, c"vkCmdBindPipeline") == 0 { return VK.addr_CmdBindPipeline().raw() }
+    if VK.compare(name, c"vkCreateCommandPool") == 0 { return VK.addr_CreateCommandPool().raw() }
+    if VK.compare(name, c"vkDestroyCommandPool") == 0 { return VK.addr_DestroyCommandPool().raw() }
+    if VK.compare(name, c"vkResetCommandPool") == 0 { return VK.addr_ResetCommandPool().raw() }
+    if VK.compare(name, c"vkAllocateCommandBuffers") == 0 { return VK.addr_AllocateCommandBuffers().raw() }
+    if VK.compare(name, c"vkFreeCommandBuffers") == 0 { return VK.addr_FreeCommandBuffers().raw() }
+    if VK.compare(name, c"vkBeginCommandBuffer") == 0 { return VK.addr_BeginCommandBuffer().raw() }
+    if VK.compare(name, c"vkResetCommandBuffer") == 0 { return VK.addr_ResetCommandBuffer().raw() }
+    if VK.compare(name, c"vkCmdBeginRendering") == 0 { return VK.addr_CmdBeginRendering().raw() }
+    if VK.compare(name, c"vkCmdBeginRenderingKHR") == 0 { return VK.addr_CmdBeginRenderingKHR().raw() }
+    if VK.compare(name, c"vkCmdEndRendering") == 0 { return VK.addr_CmdEndRendering().raw() }
+    if VK.compare(name, c"vkCmdEndRenderingKHR") == 0 { return VK.addr_CmdEndRenderingKHR().raw() }
+    if VK.compare(name, c"vkCmdDraw") == 0 { return VK.addr_CmdDraw().raw() }
+    if VK.compare(name, c"vkCmdDrawIndexed") == 0 { return VK.addr_CmdDrawIndexed().raw() }
+    if VK.compare(name, c"vkCmdDrawIndirect") == 0 { return VK.addr_CmdDrawIndirect().raw() }
+    if VK.compare(name, c"vkCmdDrawIndexedIndirect") == 0 { return VK.addr_CmdDrawIndexedIndirect().raw() }
+    if VK.compare(name, c"vkCmdDrawIndirectCount") == 0 { return VK.addr_CmdDrawIndirectCount().raw() }
+    if VK.compare(name, c"vkCmdDrawIndirectCountKHR") == 0 { return VK.addr_CmdDrawIndirectCountKHR().raw() }
+    if VK.compare(name, c"vkCmdDrawIndexedIndirectCount") == 0 { return VK.addr_CmdDrawIndexedIndirectCount().raw() }
+    if VK.compare(name, c"vkCmdDrawIndexedIndirectCountKHR") == 0 { return VK.addr_CmdDrawIndexedIndirectCountKHR().raw() }
+    if VK.compare(name, c"vkCmdDispatch") == 0 { return VK.addr_CmdDispatch().raw() }
+    if VK.compare(name, c"vkCmdDispatchIndirect") == 0 { return VK.addr_CmdDispatchIndirect().raw() }
+    if VK.compare(name, c"vkCmdPipelineBarrier") == 0 { return VK.addr_CmdPipelineBarrier().raw() }
+    if VK.compare(name, c"vkCmdPipelineBarrier2") == 0 { return VK.addr_CmdPipelineBarrier2().raw() }
+    if VK.compare(name, c"vkCmdPipelineBarrier2KHR") == 0 { return VK.addr_CmdPipelineBarrier2KHR().raw() }
+    if VK.compare(name, c"vkCmdCopyImage") == 0 { return VK.addr_CmdCopyImage().raw() }
+    if VK.compare(name, c"vkCmdCopyBuffer") == 0 { return VK.addr_CmdCopyBuffer().raw() }
+    if VK.compare(name, c"vkCmdCopyBufferToImage") == 0 { return VK.addr_CmdCopyBufferToImage().raw() }
+    if VK.compare(name, c"vkCmdCopyImageToBuffer") == 0 { return VK.addr_CmdCopyImageToBuffer().raw() }
+    if VK.compare(name, c"vkCmdBlitImage") == 0 { return VK.addr_CmdBlitImage().raw() }
+    if VK.compare(name, c"vkCmdResolveImage") == 0 { return VK.addr_CmdResolveImage().raw() }
+    if VK.compare(name, c"vkCmdClearColorImage") == 0 { return VK.addr_CmdClearColorImage().raw() }
+    if VK.compare(name, c"vkCmdClearDepthStencilImage") == 0 { return VK.addr_CmdClearDepthStencilImage().raw() }
+    if VK.compare(name, c"vkCmdClearAttachments") == 0 { return VK.addr_CmdClearAttachments().raw() }
+    if VK.compare(name, c"vkCmdUpdateBuffer") == 0 { return VK.addr_CmdUpdateBuffer().raw() }
+    if VK.compare(name, c"vkCmdFillBuffer") == 0 { return VK.addr_CmdFillBuffer().raw() }
+    if VK.compare(name, c"vkCmdCopyImage2") == 0 { return VK.addr_CmdCopyImage2().raw() }
+    if VK.compare(name, c"vkCmdCopyImage2KHR") == 0 { return VK.addr_CmdCopyImage2KHR().raw() }
+    if VK.compare(name, c"vkCmdCopyBuffer2") == 0 { return VK.addr_CmdCopyBuffer2().raw() }
+    if VK.compare(name, c"vkCmdCopyBuffer2KHR") == 0 { return VK.addr_CmdCopyBuffer2KHR().raw() }
+    if VK.compare(name, c"vkCmdCopyBufferToImage2") == 0 { return VK.addr_CmdCopyBufferToImage2().raw() }
+    if VK.compare(name, c"vkCmdCopyBufferToImage2KHR") == 0 { return VK.addr_CmdCopyBufferToImage2KHR().raw() }
+    if VK.compare(name, c"vkCmdCopyImageToBuffer2") == 0 { return VK.addr_CmdCopyImageToBuffer2().raw() }
+    if VK.compare(name, c"vkCmdCopyImageToBuffer2KHR") == 0 { return VK.addr_CmdCopyImageToBuffer2KHR().raw() }
+    if VK.compare(name, c"vkCmdBlitImage2") == 0 { return VK.addr_CmdBlitImage2().raw() }
+    if VK.compare(name, c"vkCmdBlitImage2KHR") == 0 { return VK.addr_CmdBlitImage2KHR().raw() }
+    if VK.compare(name, c"vkCmdResolveImage2") == 0 { return VK.addr_CmdResolveImage2().raw() }
+    if VK.compare(name, c"vkCmdResolveImage2KHR") == 0 { return VK.addr_CmdResolveImage2KHR().raw() }
+    if VK.compare(name, c"vkCmdBeginRenderPass") == 0 { return VK.addr_CmdBeginRenderPass().raw() }
+    if VK.compare(name, c"vkCmdEndRenderPass") == 0 { return VK.addr_CmdEndRenderPass().raw() }
+    if VK.compare(name, c"vkCmdBeginRenderPass2") == 0 { return VK.addr_CmdBeginRenderPass2().raw() }
+    if VK.compare(name, c"vkCmdBeginRenderPass2KHR") == 0 { return VK.addr_CmdBeginRenderPass2KHR().raw() }
+    if VK.compare(name, c"vkCmdEndRenderPass2") == 0 { return VK.addr_CmdEndRenderPass2().raw() }
+    if VK.compare(name, c"vkCmdEndRenderPass2KHR") == 0 { return VK.addr_CmdEndRenderPass2KHR().raw() }
+    fallback
+}
+
+priv fn resolve_dispatch(mut table: Dispatch, resolver: u64) needs { VK } {
+    let d = table.handle
+    table.GetDeviceQueue = VK.resolve(resolver, d, c"vkGetDeviceQueue".as_ptr())
+    table.GetDeviceQueue2 = VK.resolve(resolver, d, c"vkGetDeviceQueue2".as_ptr())
+    table.CreateSwapchainKHR = VK.resolve(resolver, d, c"vkCreateSwapchainKHR".as_ptr())
+    table.DestroySwapchainKHR = VK.resolve(resolver, d, c"vkDestroySwapchainKHR".as_ptr())
+    table.QueuePresentKHR = VK.resolve(resolver, d, c"vkQueuePresentKHR".as_ptr())
+    table.CreateImage = VK.resolve(resolver, d, c"vkCreateImage".as_ptr())
+    table.CreateImageView = VK.resolve(resolver, d, c"vkCreateImageView".as_ptr())
+    table.DestroyImage = VK.resolve(resolver, d, c"vkDestroyImage".as_ptr())
+    table.DestroyImageView = VK.resolve(resolver, d, c"vkDestroyImageView".as_ptr())
+    table.CreateShaderModule = VK.resolve(resolver, d, c"vkCreateShaderModule".as_ptr())
+    table.DestroyShaderModule = VK.resolve(resolver, d, c"vkDestroyShaderModule".as_ptr())
+    table.CreateGraphicsPipelines = VK.resolve(resolver, d, c"vkCreateGraphicsPipelines".as_ptr())
+    table.CreateComputePipelines = VK.resolve(resolver, d, c"vkCreateComputePipelines".as_ptr())
+    table.DestroyPipeline = VK.resolve(resolver, d, c"vkDestroyPipeline".as_ptr())
+    table.CmdBindPipeline = VK.resolve(resolver, d, c"vkCmdBindPipeline".as_ptr())
+    table.CreateCommandPool = VK.resolve(resolver, d, c"vkCreateCommandPool".as_ptr())
+    table.DestroyCommandPool = VK.resolve(resolver, d, c"vkDestroyCommandPool".as_ptr())
+    table.ResetCommandPool = VK.resolve(resolver, d, c"vkResetCommandPool".as_ptr())
+    table.AllocateCommandBuffers = VK.resolve(resolver, d, c"vkAllocateCommandBuffers".as_ptr())
+    table.FreeCommandBuffers = VK.resolve(resolver, d, c"vkFreeCommandBuffers".as_ptr())
+    table.BeginCommandBuffer = VK.resolve(resolver, d, c"vkBeginCommandBuffer".as_ptr())
+    table.ResetCommandBuffer = VK.resolve(resolver, d, c"vkResetCommandBuffer".as_ptr())
+    table.CmdBeginRendering = VK.resolve(resolver, d, c"vkCmdBeginRendering".as_ptr())
+    table.CmdBeginRenderingKHR = VK.resolve(resolver, d, c"vkCmdBeginRenderingKHR".as_ptr())
+    table.CmdEndRendering = VK.resolve(resolver, d, c"vkCmdEndRendering".as_ptr())
+    table.CmdEndRenderingKHR = VK.resolve(resolver, d, c"vkCmdEndRenderingKHR".as_ptr())
+    table.CmdDraw = VK.resolve(resolver, d, c"vkCmdDraw".as_ptr())
+    table.CmdDrawIndexed = VK.resolve(resolver, d, c"vkCmdDrawIndexed".as_ptr())
+    table.CmdDrawIndirect = VK.resolve(resolver, d, c"vkCmdDrawIndirect".as_ptr())
+    table.CmdDrawIndexedIndirect = VK.resolve(resolver, d, c"vkCmdDrawIndexedIndirect".as_ptr())
+    table.CmdDrawIndirectCount = VK.resolve(resolver, d, c"vkCmdDrawIndirectCount".as_ptr())
+    table.CmdDrawIndirectCountKHR = VK.resolve(resolver, d, c"vkCmdDrawIndirectCountKHR".as_ptr())
+    table.CmdDrawIndexedIndirectCount = VK.resolve(resolver, d, c"vkCmdDrawIndexedIndirectCount".as_ptr())
+    table.CmdDrawIndexedIndirectCountKHR = VK.resolve(resolver, d, c"vkCmdDrawIndexedIndirectCountKHR".as_ptr())
+    table.CmdDispatch = VK.resolve(resolver, d, c"vkCmdDispatch".as_ptr())
+    table.CmdDispatchIndirect = VK.resolve(resolver, d, c"vkCmdDispatchIndirect".as_ptr())
+    table.CmdPipelineBarrier = VK.resolve(resolver, d, c"vkCmdPipelineBarrier".as_ptr())
+    table.CmdPipelineBarrier2 = VK.resolve(resolver, d, c"vkCmdPipelineBarrier2".as_ptr())
+    table.CmdPipelineBarrier2KHR = VK.resolve(resolver, d, c"vkCmdPipelineBarrier2KHR".as_ptr())
+    table.CmdCopyImage = VK.resolve(resolver, d, c"vkCmdCopyImage".as_ptr())
+    table.CmdCopyBuffer = VK.resolve(resolver, d, c"vkCmdCopyBuffer".as_ptr())
+    table.CmdCopyBufferToImage = VK.resolve(resolver, d, c"vkCmdCopyBufferToImage".as_ptr())
+    table.CmdCopyImageToBuffer = VK.resolve(resolver, d, c"vkCmdCopyImageToBuffer".as_ptr())
+    table.CmdBlitImage = VK.resolve(resolver, d, c"vkCmdBlitImage".as_ptr())
+    table.CmdResolveImage = VK.resolve(resolver, d, c"vkCmdResolveImage".as_ptr())
+    table.CmdClearColorImage = VK.resolve(resolver, d, c"vkCmdClearColorImage".as_ptr())
+    table.CmdClearDepthStencilImage = VK.resolve(resolver, d, c"vkCmdClearDepthStencilImage".as_ptr())
+    table.CmdClearAttachments = VK.resolve(resolver, d, c"vkCmdClearAttachments".as_ptr())
+    table.CmdUpdateBuffer = VK.resolve(resolver, d, c"vkCmdUpdateBuffer".as_ptr())
+    table.CmdFillBuffer = VK.resolve(resolver, d, c"vkCmdFillBuffer".as_ptr())
+    table.CmdCopyImage2 = VK.resolve(resolver, d, c"vkCmdCopyImage2".as_ptr())
+    table.CmdCopyImage2KHR = VK.resolve(resolver, d, c"vkCmdCopyImage2KHR".as_ptr())
+    table.CmdCopyBuffer2 = VK.resolve(resolver, d, c"vkCmdCopyBuffer2".as_ptr())
+    table.CmdCopyBuffer2KHR = VK.resolve(resolver, d, c"vkCmdCopyBuffer2KHR".as_ptr())
+    table.CmdCopyBufferToImage2 = VK.resolve(resolver, d, c"vkCmdCopyBufferToImage2".as_ptr())
+    table.CmdCopyBufferToImage2KHR = VK.resolve(resolver, d, c"vkCmdCopyBufferToImage2KHR".as_ptr())
+    table.CmdCopyImageToBuffer2 = VK.resolve(resolver, d, c"vkCmdCopyImageToBuffer2".as_ptr())
+    table.CmdCopyImageToBuffer2KHR = VK.resolve(resolver, d, c"vkCmdCopyImageToBuffer2KHR".as_ptr())
+    table.CmdBlitImage2 = VK.resolve(resolver, d, c"vkCmdBlitImage2".as_ptr())
+    table.CmdBlitImage2KHR = VK.resolve(resolver, d, c"vkCmdBlitImage2KHR".as_ptr())
+    table.CmdResolveImage2 = VK.resolve(resolver, d, c"vkCmdResolveImage2".as_ptr())
+    table.CmdResolveImage2KHR = VK.resolve(resolver, d, c"vkCmdResolveImage2KHR".as_ptr())
+    table.CmdBeginRenderPass = VK.resolve(resolver, d, c"vkCmdBeginRenderPass".as_ptr())
+    table.CmdEndRenderPass = VK.resolve(resolver, d, c"vkCmdEndRenderPass".as_ptr())
+    table.CmdBeginRenderPass2 = VK.resolve(resolver, d, c"vkCmdBeginRenderPass2".as_ptr())
+    table.CmdBeginRenderPass2KHR = VK.resolve(resolver, d, c"vkCmdBeginRenderPass2KHR".as_ptr())
+    table.CmdEndRenderPass2 = VK.resolve(resolver, d, c"vkCmdEndRenderPass2".as_ptr())
+    table.CmdEndRenderPass2KHR = VK.resolve(resolver, d, c"vkCmdEndRenderPass2KHR".as_ptr())
+    table.DestroyDevice = VK.resolve(resolver, d, c"vkDestroyDevice".as_ptr())
+    table.CreateQueryPool = VK.resolve(resolver, d, c"vkCreateQueryPool".as_ptr())
+    table.DestroyQueryPool = VK.resolve(resolver, d, c"vkDestroyQueryPool".as_ptr())
+    table.GetQueryPoolResults = VK.resolve(resolver, d, c"vkGetQueryPoolResults".as_ptr())
+    table.CmdResetQueryPool = VK.resolve(resolver, d, c"vkCmdResetQueryPool".as_ptr())
+    table.CmdWriteTimestamp = VK.resolve(resolver, d, c"vkCmdWriteTimestamp".as_ptr())
+    table.ResetQueryPool = VK.resolve(resolver, d, c"vkResetQueryPool".as_ptr())
+    table.ResetQueryPoolEXT = VK.resolve(resolver, d, c"vkResetQueryPoolEXT".as_ptr())
+    table.GetSwapchainImagesKHR = VK.resolve(resolver, d, c"vkGetSwapchainImagesKHR".as_ptr())
+    table.CreateBuffer = VK.resolve(resolver, d, c"vkCreateBuffer".as_ptr())
+    table.DestroyBuffer = VK.resolve(resolver, d, c"vkDestroyBuffer".as_ptr())
+    table.GetBufferMemoryRequirements = VK.resolve(resolver, d, c"vkGetBufferMemoryRequirements".as_ptr())
+    table.AllocateMemory = VK.resolve(resolver, d, c"vkAllocateMemory".as_ptr())
+    table.FreeMemory = VK.resolve(resolver, d, c"vkFreeMemory".as_ptr())
+    table.BindBufferMemory = VK.resolve(resolver, d, c"vkBindBufferMemory".as_ptr())
+    table.MapMemory = VK.resolve(resolver, d, c"vkMapMemory".as_ptr())
+    table.UnmapMemory = VK.resolve(resolver, d, c"vkUnmapMemory".as_ptr())
+    table.InvalidateMappedMemoryRanges = VK.resolve(resolver, d, c"vkInvalidateMappedMemoryRanges".as_ptr())
+    table.CreateFence = VK.resolve(resolver, d, c"vkCreateFence".as_ptr())
+    table.DestroyFence = VK.resolve(resolver, d, c"vkDestroyFence".as_ptr())
+    table.WaitForFences = VK.resolve(resolver, d, c"vkWaitForFences".as_ptr())
+    table.QueueSubmit = VK.resolve(resolver, d, c"vkQueueSubmit".as_ptr())
+    table.EndCommandBuffer = VK.resolve(resolver, d, c"vkEndCommandBuffer".as_ptr())
+    table.QueueWaitIdle = VK.resolve(resolver, d, c"vkQueueWaitIdle".as_ptr())
+    if table.ResetQueryPool == 0 { table.ResetQueryPool = table.ResetQueryPoolEXT }
+}
+
+priv fn store_dispatch(node: u64, table: Dispatch) needs { std.Unsafe } {
+    wr64(node, driver_offset(OP_GetDeviceQueue), table.GetDeviceQueue)
+    wr64(node, driver_offset(OP_GetDeviceQueue2), table.GetDeviceQueue2)
+    wr64(node, driver_offset(OP_CreateSwapchainKHR), table.CreateSwapchainKHR)
+    wr64(node, driver_offset(OP_DestroySwapchainKHR), table.DestroySwapchainKHR)
+    wr64(node, driver_offset(OP_QueuePresentKHR), table.QueuePresentKHR)
+    wr64(node, driver_offset(OP_CreateImage), table.CreateImage)
+    wr64(node, driver_offset(OP_CreateImageView), table.CreateImageView)
+    wr64(node, driver_offset(OP_DestroyImage), table.DestroyImage)
+    wr64(node, driver_offset(OP_DestroyImageView), table.DestroyImageView)
+    wr64(node, driver_offset(OP_CreateShaderModule), table.CreateShaderModule)
+    wr64(node, driver_offset(OP_DestroyShaderModule), table.DestroyShaderModule)
+    wr64(node, driver_offset(OP_CreateGraphicsPipelines), table.CreateGraphicsPipelines)
+    wr64(node, driver_offset(OP_CreateComputePipelines), table.CreateComputePipelines)
+    wr64(node, driver_offset(OP_DestroyPipeline), table.DestroyPipeline)
+    wr64(node, driver_offset(OP_CmdBindPipeline), table.CmdBindPipeline)
+    wr64(node, driver_offset(OP_CreateCommandPool), table.CreateCommandPool)
+    wr64(node, driver_offset(OP_DestroyCommandPool), table.DestroyCommandPool)
+    wr64(node, driver_offset(OP_ResetCommandPool), table.ResetCommandPool)
+    wr64(node, driver_offset(OP_AllocateCommandBuffers), table.AllocateCommandBuffers)
+    wr64(node, driver_offset(OP_FreeCommandBuffers), table.FreeCommandBuffers)
+    wr64(node, driver_offset(OP_BeginCommandBuffer), table.BeginCommandBuffer)
+    wr64(node, driver_offset(OP_ResetCommandBuffer), table.ResetCommandBuffer)
+    wr64(node, driver_offset(OP_CmdBeginRendering), table.CmdBeginRendering)
+    wr64(node, driver_offset(OP_CmdBeginRenderingKHR), table.CmdBeginRenderingKHR)
+    wr64(node, driver_offset(OP_CmdEndRendering), table.CmdEndRendering)
+    wr64(node, driver_offset(OP_CmdEndRenderingKHR), table.CmdEndRenderingKHR)
+    wr64(node, driver_offset(OP_CmdDraw), table.CmdDraw)
+    wr64(node, driver_offset(OP_CmdDrawIndexed), table.CmdDrawIndexed)
+    wr64(node, driver_offset(OP_CmdDrawIndirect), table.CmdDrawIndirect)
+    wr64(node, driver_offset(OP_CmdDrawIndexedIndirect), table.CmdDrawIndexedIndirect)
+    wr64(node, driver_offset(OP_CmdDrawIndirectCount), table.CmdDrawIndirectCount)
+    wr64(node, driver_offset(OP_CmdDrawIndirectCountKHR), table.CmdDrawIndirectCountKHR)
+    wr64(node, driver_offset(OP_CmdDrawIndexedIndirectCount), table.CmdDrawIndexedIndirectCount)
+    wr64(node, driver_offset(OP_CmdDrawIndexedIndirectCountKHR), table.CmdDrawIndexedIndirectCountKHR)
+    wr64(node, driver_offset(OP_CmdDispatch), table.CmdDispatch)
+    wr64(node, driver_offset(OP_CmdDispatchIndirect), table.CmdDispatchIndirect)
+    wr64(node, driver_offset(OP_CmdPipelineBarrier), table.CmdPipelineBarrier)
+    wr64(node, driver_offset(OP_CmdPipelineBarrier2), table.CmdPipelineBarrier2)
+    wr64(node, driver_offset(OP_CmdPipelineBarrier2KHR), table.CmdPipelineBarrier2KHR)
+    wr64(node, driver_offset(OP_CmdCopyImage), table.CmdCopyImage)
+    wr64(node, driver_offset(OP_CmdCopyBuffer), table.CmdCopyBuffer)
+    wr64(node, driver_offset(OP_CmdCopyBufferToImage), table.CmdCopyBufferToImage)
+    wr64(node, driver_offset(OP_CmdCopyImageToBuffer), table.CmdCopyImageToBuffer)
+    wr64(node, driver_offset(OP_CmdBlitImage), table.CmdBlitImage)
+    wr64(node, driver_offset(OP_CmdResolveImage), table.CmdResolveImage)
+    wr64(node, driver_offset(OP_CmdClearColorImage), table.CmdClearColorImage)
+    wr64(node, driver_offset(OP_CmdClearDepthStencilImage), table.CmdClearDepthStencilImage)
+    wr64(node, driver_offset(OP_CmdClearAttachments), table.CmdClearAttachments)
+    wr64(node, driver_offset(OP_CmdUpdateBuffer), table.CmdUpdateBuffer)
+    wr64(node, driver_offset(OP_CmdFillBuffer), table.CmdFillBuffer)
+    wr64(node, driver_offset(OP_CmdCopyImage2), table.CmdCopyImage2)
+    wr64(node, driver_offset(OP_CmdCopyImage2KHR), table.CmdCopyImage2KHR)
+    wr64(node, driver_offset(OP_CmdCopyBuffer2), table.CmdCopyBuffer2)
+    wr64(node, driver_offset(OP_CmdCopyBuffer2KHR), table.CmdCopyBuffer2KHR)
+    wr64(node, driver_offset(OP_CmdCopyBufferToImage2), table.CmdCopyBufferToImage2)
+    wr64(node, driver_offset(OP_CmdCopyBufferToImage2KHR), table.CmdCopyBufferToImage2KHR)
+    wr64(node, driver_offset(OP_CmdCopyImageToBuffer2), table.CmdCopyImageToBuffer2)
+    wr64(node, driver_offset(OP_CmdCopyImageToBuffer2KHR), table.CmdCopyImageToBuffer2KHR)
+    wr64(node, driver_offset(OP_CmdBlitImage2), table.CmdBlitImage2)
+    wr64(node, driver_offset(OP_CmdBlitImage2KHR), table.CmdBlitImage2KHR)
+    wr64(node, driver_offset(OP_CmdResolveImage2), table.CmdResolveImage2)
+    wr64(node, driver_offset(OP_CmdResolveImage2KHR), table.CmdResolveImage2KHR)
+    wr64(node, driver_offset(OP_CmdBeginRenderPass), table.CmdBeginRenderPass)
+    wr64(node, driver_offset(OP_CmdEndRenderPass), table.CmdEndRenderPass)
+    wr64(node, driver_offset(OP_CmdBeginRenderPass2), table.CmdBeginRenderPass2)
+    wr64(node, driver_offset(OP_CmdBeginRenderPass2KHR), table.CmdBeginRenderPass2KHR)
+    wr64(node, driver_offset(OP_CmdEndRenderPass2), table.CmdEndRenderPass2)
+    wr64(node, driver_offset(OP_CmdEndRenderPass2KHR), table.CmdEndRenderPass2KHR)
+}

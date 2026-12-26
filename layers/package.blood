@@ -1,8 +1,12 @@
 Package {
     name: "telemetry"
-    version: "0.1.0"
+    version: "0.2.0"
     ffi: Ffi {
-        symbols: ["db_next_burst", "db_publish_burst", "db_save_capture", "db_identify",
-                  "db_encode_frames", "db_take_request"]
+        symbols: [
+            "vkNegotiateLoaderLayerInterfaceVersion", "db_*", "@indirect",
+            "__atomic_load_8", "__atomic_store_8", "__atomic_fetch_add_4", "__atomic_exchange_4",
+            "pthread_mutex_lock", "pthread_mutex_unlock", "calloc", "free",
+            "memset", "strcmp", "open", "close", "write", "lseek", "access"
+        ]
     }
 }

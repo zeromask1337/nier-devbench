@@ -1,0 +1,151 @@
+namespace telemetry
+
+// The renderer's packing and normal-reader predicates accept two adjacent
+// float2 loads from one read-only fragment buffer named t25. Test the same
+// preconditions without constructing the renderer's rewritten module.
+// Store only definitions we saw. An untrusted SPIR-V bound is not a size.
+priv struct Probe {
+    defs: Map<u32, u64> = Map.new<u32, u64>()
+    uint: u32 = 0
+    float_type: u32 = 0
+    f2: u32 = 0
+    bool_type: u32 = 0
+    zero: u32 = 0
+    one: u32 = 0
+    sixteen: u32 = 0
+    float_one: u32 = 0
+    global_ptr: u32 = 0
+    block: u32 = 0
+    read_block: u32 = 0
+    pointer: u32 = 0
+    index: u32 = 0
+    access: u32 = 0
+    mask: u32 = 0
+    descriptor: bool = false
+    readonly: bool = false
+    fragment: bool = false
+    functions: bool = false
+}
+
+priv fn definition(s: Probe, w: [u32], id: u32, header: u32) -> u64 {
+    let at = s.defs.get(id) ?? return 0
+    if w[at] == header { at } else { 0 }
+}
+
+priv fn probe_constant(s: Probe, w: [u32], id: u32) -> u32 {
+    let at = definition(s, w, id, 0x4002b)
+    if at != 0 && s.uint != 0 && w[at + 1] == s.uint { return w[at + 3] }
+    0xffffffff
+}
+
+priv fn probe_access(mut s: Probe, w: [u32], p: u64, op: u32, n: u64) -> bool {
+    if n < 7 || s.block == 0 || s.f2 == 0 || w.len() - (p + n) < 4 { return false }
+    let load = p + n
+    if (w[load] & 65535) != 61 || w[load] >> 16 < 4 || w[load + 1] != s.f2 || w[load + 3] != w[p + 2] {
+        return false
+    }
+    let ptr = definition(s, w, w[p + 1], 0x40020)
+    if ptr == 0 || w[ptr + 2] != 12 || w[ptr + 3] != s.f2 { return false }
+    if s.mask == 0 {
+        s.read_block = s.block
+        s.pointer = w[p + 1]
+        s.index = w[p + 5]
+        s.access = op
+    }
+    if s.block != s.read_block || w[p + 1] != s.pointer || w[p + 5] != s.index || op != s.access { return false }
+    let offset = probe_constant(s, w, w[p + 6])
+    let stride = probe_constant(s, w, w[p + 4])
+    if op == 5398 {
+        // OpRawAccessChainNV with RobustnessPerElementNV.
+        if n != 8 || w[p + 7] != 2 || stride != 32 || (offset != 0 && offset != 16) { return false }
+    } else if n != 7 || stride != 0 || (offset != 0 && offset != 2) { return false }
+    if offset == 0 && w[p + 6] != s.zero { return false }
+    let bit = if offset == 0 { 1u32 } else { 2u32 }
+    if (s.mask & bit) != 0 { return false }
+    s.mask |= bit
+    true
+}
+
+priv fn probe_layout(s: Probe, w: [u32]) -> bool {
+    let ptr = definition(s, w, s.global_ptr, 0x40020)
+    if ptr == 0 || w[ptr + 2] != 12 { return false }
+    let block = definition(s, w, w[ptr + 3], 0x3001e)
+    if block == 0 { return false }
+    let array = definition(s, w, w[block + 2], 0x3001d)
+    if array == 0 { return false }
+    let elem = definition(s, w, w[array + 2], 0x6001e)
+    if elem == 0 || w[elem + 2] != s.f2 || w[elem + 4] != s.f2 || w[elem + 3] != w[elem + 5] { return false }
+    let pad = definition(s, w, w[elem + 3], 0x40017)
+    if pad == 0 || w[pad + 2] != s.uint || w[pad + 3] != 2 { return false }
+    let elements = w[elem + 1]
+    let array_id = w[array + 1]
+    let members = 0u32
+    let strides = 0u32
+    let p = 5u64
+    while p < w.len() {
+        let n = (w[p] >> 16).to_u64()
+        let op = w[p] & 65535
+        if op == 72 && n >= 3 && w[p + 1] == elements {
+            let member = w[p + 2]
+            if n != 5 || member >= 4 || w[p + 3] != 35 || w[p + 4] != 8 * member { return false }
+            members |= 1u32 << member
+        }
+        if op == 6 && n >= 2 && w[p + 1] == elements { return false }
+        if op == 29 && p != array && n == 3 && w[p + 2] == elements { return false }
+        if op == 30 && p != block && n > 2 {
+            for i in 2..n { if w[p + i] == array_id { return false } }
+        }
+        if op == 71 && n == 4 && w[p + 1] == array_id && w[p + 2] == 6 {
+            if w[p + 3] != 32 { return false }
+            strides += 1
+        }
+        p += n
+    }
+    members == 15 && strides == 1
+}
+
+priv fn probe_reader(w: [u32], name: u32) -> bool {
+    if w.len() < 8 || name == 0 || name >= w[3] || w[3] > 0xffffffbf { return false }
+    let s = Probe {}
+    let p = 5u64
+    while p < w.len() {
+        let n = (w[p] >> 16).to_u64()
+        let op = w[p] & 65535
+        if n == 0 || n > w.len() - p { return false }
+        if (op >= 19 && op <= 39) || op == 43 {
+            let id = if op == 43 { 2u64 } else { 1u64 }
+            if n <= id || w[p + id] >= w[3] { return false }
+            s.defs.insert(w[p + id], p)
+        }
+        if op == 54 { s.functions = true }
+        if op == 15 && n >= 3 && w[p + 1] == 4 { s.fragment = true }
+        if op == 20 && n == 2 { s.bool_type = w[p + 1] }
+        if op == 21 && n == 4 && w[p + 2] == 32 && w[p + 3] == 0 { s.uint = w[p + 1] }
+        if op == 22 && n == 3 && w[p + 2] == 32 { s.float_type = w[p + 1] }
+        if op == 23 && n == 4 && w[p + 2] == s.float_type && w[p + 3] == 2 { s.f2 = w[p + 1] }
+        if op == 43 && n == 4 {
+            if w[p + 1] == s.uint {
+                if w[p + 3] == 0 { s.zero = w[p + 2] }
+                if w[p + 3] == 1 { s.one = w[p + 2] }
+                if w[p + 3] == 16 { s.sixteen = w[p + 2] }
+            }
+            if w[p + 1] == s.float_type && w[p + 3] == 0x3f800000 { s.float_one = w[p + 2] }
+        }
+        if op == 59 && n == 4 && w[p + 2] == name && w[p + 3] == 12 { s.global_ptr = w[p + 1] }
+        if op == 71 && n >= 3 && w[p + 1] == name {
+            if n == 4 && w[p + 2] == 34 { s.descriptor = true }
+            if w[p + 2] == 24 { s.readonly = true }
+        }
+        if op == 248 && n == 2 { s.block = w[p + 1] }
+        if op == 246 && s.mask != 0 && s.block == s.read_block { return false }
+        if op == 68 && n >= 4 && w[p + 3] == name { return false }
+        if (op == 5398 || op == 65) && n >= 4 && w[p + 3] == name {
+            if !probe_access(mut s, w, p, op, n) { return false }
+        }
+        p += n
+    }
+    if !s.fragment || !s.functions || !s.descriptor || !s.readonly || s.global_ptr == 0 || s.index == 0 ||
+        s.bool_type == 0 || s.float_type == 0 || s.uint == 0 || s.float_one == 0 || s.zero == 0 ||
+        s.one == 0 || s.mask != 3 { return false }
+    if s.access == 5398 { s.sixteen != 0 } else { probe_layout(s, w) }
+}

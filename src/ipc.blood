@@ -298,7 +298,7 @@ priv fn CompanionClient._settle(c: CompanionClient, end: u64, frames: i64, phase
     }
 }
 
-// Columns written by layers/devbench_prof.cpp. Older logs can omit columns.
+// Columns written by layers/src/frames.blood. Older logs can omit columns.
 @derive(std.Json)
 pub struct FrameRow {
     frame: i64 = 0
