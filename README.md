@@ -87,6 +87,9 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --release
 ./bin/devbench analyze discover --src "$SRC" --prof-dir <prof_dir>
 ./bin/devbench analyze counters --dxvk <d3d11.log> --stderr <steam-524220.log>
 
+# Compare all RGB pixels without rendering a heatmap, strip or crops
+./bin/devbench diff before.png after.png --out runs/metrics --metrics-only
+
 # Historical renderer datasets, using readers from the selected revision
 ./bin/devbench analyze paired --src "$SRC" <trial-directory>
 ./bin/devbench analyze verify-results --src "$SRC" <release-results>
@@ -108,6 +111,10 @@ Saved profiles use the burst's first frame and frame count to seek into
 ordered native layer logs. Other CSV layouts use the sequential reader.
 An unfinished final frame is ignored. The event and shader readers reuse
 field storage across rows.
+
+`diff --metrics-only` writes just `comparison.json` and records that file
+in evidence. Existing images in the output directory stay untouched. Use a
+fresh directory for a full `diff` when you need the strip and crops for review.
 
 ## Agent workflow and evidence
 

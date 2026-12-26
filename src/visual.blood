@@ -25,7 +25,7 @@ pub struct ComparisonResult {
     max_delta: u8
     pct_diff_gt_2: f64
     pct_diff_gt_8: f64
-    comparison_strip: str
+    @std.Json(omit_empty) comparison_strip: str
     crops: Vec<ComparisonCrop>
 }
 
@@ -146,13 +146,16 @@ priv fn heat_color(delta: u64) -> u32 {
 
 priv fn visual_delta(a: [u8], b: [u8], mut peak: [u8], mut heat: [u8], mut r: ComparisonResult) {
     let colors = [0u32; 256]
-    for i in 0..256u64 { colors[i] = heat_color(i) }
+    if !heat.is_empty() {
+        for i in 0..256u64 { colors[i] = heat_color(i) }
+    }
     let total = 0u64
     let squares = 0u64
     let gt2 = 0u64
     let gt8 = 0u64
     let largest = 0u8
-    for i in 0..peak.len() {
+    let pixels = a.len() / 4
+    for i in 0..pixels {
         let j = i * 4
         let high = 0u8
         for c in 0..3u64 {
@@ -166,10 +169,10 @@ priv fn visual_delta(a: [u8], b: [u8], mut peak: [u8], mut heat: [u8], mut r: Co
         if high > 2 { gt2 += 1 }
         if high > 8 { gt8 += 1 }
         largest = std.num.max(high, largest)
-        peak[i] = high
-        std.bytes.store_u32_le_slice(mut heat, j, colors[high.to_u64()])
+        if !peak.is_empty() { peak[i] = high }
+        if !heat.is_empty() { std.bytes.store_u32_le_slice(mut heat, j, colors[high.to_u64()]) }
     }
-    let n = peak.len().to_f64()
+    let n = pixels.to_f64()
     r.mae_rgb = total.to_f64() / (3.0 * n)
     r.rmse_rgb = std.f64.sqrt(squares.to_f64() / (3.0 * n))
     if r.rmse_rgb > 0.0 { r.psnr_db = .Some(20.0 * std.f64.log10(255.0 / r.rmse_rgb)) }
@@ -356,6 +359,7 @@ priv struct ComparisonOptions {
     label_b: str = "NVR 3.1"
     crop_size: i64 = 320
     num_crops: i64 = 4
+    metrics_only: bool = false
 }
 
 priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, opts: ComparisonOptions)
@@ -382,14 +386,28 @@ priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, opts: Com
         width: a.w, height: a.h, resolution_ok: a.w == FRAME_WIDTH && a.h == FRAME_HEIGHT,
         label_a: opts.label_a.clone(), label_b: opts.label_b.clone(), mae_rgb: 0.0, rmse_rgb: 0.0,
         psnr_db: .None, max_delta: 0, pct_diff_gt_2: 0.0, pct_diff_gt_8: 0.0,
-        comparison_strip: "comparison_strip.png", crops: [],
+        comparison_strip: "", crops: [],
     }
-    let peak = Vec.filled<u8>(w * h, 0)
-    let heat = image.Image { w: a.w, h: a.h, pixels: Vec.filled<u8>(w * h * 4, 0) }
-    visual_delta(a.pixels, b.pixels, mut peak, mut heat.pixels, mut r)
+    let peak = if opts.metrics_only || num_crops == 0 { Vec.new<u8>() } else { Vec.filled<u8>(w * h, 0) }
+    let colors = if opts.metrics_only { Vec.new<u8>() } else { Vec.filled<u8>(w * h * 4, 0) }
+    visual_delta(a.pixels, b.pixels, mut peak, mut colors, mut r)
+    if !opts.metrics_only {
+        let heat = image.Image { w: a.w, h: a.h, pixels: move colors }
+        r.comparison_strip = "comparison_strip.png"
+        render_comparison(a, b, heat, peak, out_dir, opts, mut r)?
+    }
+    std.sys.write_text(std.path.join(out_dir, "comparison.json"), "${comparison_to_json(r)}\n") catch { e => fail io_to_dev(e) }
+    r
+}
+
+priv fn render_comparison(a: image.Image, b: image.Image, heat: image.Image, peak: [u8],
+    out_dir: str, opts: ComparisonOptions, mut r: ComparisonResult)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { DevError } {
+    let w = a.w.to_u64()
+    let h = a.h.to_u64()
     let height = std.num.max(1u64, std.f64.round_ties_even(640.0 * h.to_f64() / w.to_f64()).to_u64())
-    let side = std.num.min(crop_size.to_u64(), std.num.min(w, h))
-    let points = visual_regions(peak, w, h, side, num_crops.to_u64())
+    let side = std.num.min(opts.crop_size.to_u64(), std.num.min(w, h))
+    let points = visual_regions(peak, w, h, side, opts.num_crops.to_u64())
     let jobs = Vec.with_capacity<(str, u64, u64, Option<(u64, u64)>)>(points.len() + 1)
     jobs.push((std.path.join(out_dir, r.comparison_strip), 640, height, .None))
     for point in points {
@@ -402,8 +420,6 @@ priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, opts: Com
         try visual_strip(job.0, a, b, heat, r, job.1, job.2, job.3)
     })
     for res in move results { res? }
-    std.sys.write_text(std.path.join(out_dir, "comparison.json"), "${comparison_to_json(r)}\n") catch { e => fail io_to_dev(e) }
-    r
 }
 
 // Pillow's RGB Lanczos filter rounds to 8 bits after each axis. A single

@@ -180,6 +180,7 @@ priv enum DevCommand {
         @cli.Command(default: "NVR 3.1") label_b: str
         @cli.Command(default: "320") crop_size: i64
         @cli.Command(default: "4") num_crops: i64
+        @cli.Command(help: "Write comparison.json without rendering the strip or crops") metrics_only: bool
     }
     /// Analyze saved profiles, coverage, counters or frame logs
     Analyze(AnalysisCommand)
@@ -892,9 +893,9 @@ priv fn dispatch(cmd: DevCommand, expected_source: str = "") -> str
         },
         .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths())?,
         .Report { run_dir, out } => generate_html_report(run_dir, out)?,
-        .Diff { png_a, png_b, out, label_a, label_b, crop_size, num_crops } =>
+        .Diff { png_a, png_b, out, label_a, label_b, crop_size, num_crops, metrics_only } =>
             comparison_to_json(compare_images(png_a, png_b, out, ComparisonOptions {
-                label_a: label_a.clone(), label_b: label_b.clone(), crop_size, num_crops,
+                label_a: label_a.clone(), label_b: label_b.clone(), crop_size, num_crops, metrics_only,
             })?),
         .Analyze(action) => analyze_saved(action)?,
     }

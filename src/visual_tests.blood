@@ -16,6 +16,7 @@ test "visual identical full frame and null PSNR" {
         visual_save(path, visual_fixture(FRAME_WIDTH, FRAME_HEIGHT, 0xff800000))?
         let r = compare_images(path, path, dir.path(), ComparisonOptions { num_crops: 0 })?
         assert r.resolution_ok && r.crops.is_empty()
+        assert r.comparison_strip == "comparison_strip.png" && std.sys.Fs.exists(dir.join(r.comparison_strip)?)?
         assert r.mae_rgb == 0.0 && r.rmse_rgb == 0.0 && r.max_delta == 0
         assert r.pct_diff_gt_2 == 0.0 && r.pct_diff_gt_8 == 0.0 && r.psnr_db.is_none()
         let json = std.sys.Fs.read_text(dir.join("comparison.json")?)?
@@ -59,6 +60,16 @@ test "visual known delta and exact nearest neighbor crops" {
         assert r.rmse_rgb == std.f64.sqrt(63.0)
         assert std.f64.abs((r.psnr_db ?? 0.0) - 10.0 * std.f64.log10(65025.0 / 63.0)) < 0.0000001
         assert r.crops.len() == 4 && r.crops[0].path == "crop_01.png"
+        let numbers = dir.join("numbers")?
+        std.sys.Fs.make_dir_all(numbers)?
+        std.sys.write_text("$numbers/comparison_strip.png", "existing")?
+        let fast = compare_images(ap, bp, numbers, ComparisonOptions { metrics_only: true })?
+        assert fast.mae_rgb == r.mae_rgb && fast.rmse_rgb == r.rmse_rgb && fast.psnr_db == r.psnr_db
+        assert fast.max_delta == r.max_delta && fast.pct_diff_gt_2 == r.pct_diff_gt_2 && fast.pct_diff_gt_8 == r.pct_diff_gt_8
+        assert fast.comparison_strip.is_empty() && fast.crops.is_empty()
+        assert std.sys.Fs.list(numbers)?.len() == 2
+        assert std.sys.Fs.read_text("$numbers/comparison_strip.png")? == "existing"
+        assert std.json.Value.parse(std.sys.Fs.read_text("$numbers/comparison.json")?)?.get_view("comparison_strip").is_none()
         let strip = visual_load(dir.join(r.comparison_strip)?)?
         assert strip.w == 1920 && strip.h == 396
         assert std.bytes.load_u32_le(strip.pixels, 0) == 0xffffcaaf

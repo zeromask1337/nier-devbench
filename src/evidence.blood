@@ -211,11 +211,13 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
         },
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } =>
             record_artifact(mut record, output)?,
-        .Diff { out, .. } => {
-            let comparison = std.json.decode<ComparisonResult>(output) catch { e => fail json_to_dev(e) }
+        .Diff { out, metrics_only, .. } => {
             record_artifact(mut record, "$out/comparison.json")?
-            record_artifact(mut record, "$out/${comparison.comparison_strip}")?
-            for crop in comparison.crops { record_artifact(mut record, "$out/${crop.path}")? }
+            if !metrics_only {
+                let comparison = std.json.decode<ComparisonResult>(output) catch { e => fail json_to_dev(e) }
+                record_artifact(mut record, "$out/${comparison.comparison_strip}")?
+                for crop in comparison.crops { record_artifact(mut record, "$out/${crop.path}")? }
+            }
         },
         _ => (),
     }

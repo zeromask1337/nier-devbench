@@ -242,6 +242,17 @@ test "cli diff and report dispatch" {
         assert dispatch(parse_command(["report", tmp.path(), "--out", html.clone()])?)? == html
         let page = std.sys.Fs.read_text(html)?
         assert page.contains("data:image/png;base64,") && page.contains("PSNR ∞")
+        let metrics = tmp.join("metrics")?
+        let args: Vec<str> = ["diff", png.clone(), png.clone(), "--metrics-only", "--out", metrics.clone()]
+        let metrics_cmd = parse_command(args)?
+        let quick = dispatch(metrics_cmd)?
+        let doc = std.json.Value.parse(quick)?
+        assert doc.get("psnr_db")?.is_null() && doc.get_view("comparison_strip").is_none()
+        assert doc.get("crops")?.len() == 0 && std.sys.Fs.list(metrics)?.len() == 1
+        assert std.sys.Fs.read_text("$metrics/comparison.json")? == "$quick\n"
+        let record = begin_record(metrics_cmd, args, RunnerPaths {})?
+        record_result(metrics_cmd, mut record, quick)?
+        assert record.artifacts.len() == 1
     } }
 }
 
