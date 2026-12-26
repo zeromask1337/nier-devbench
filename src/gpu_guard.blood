@@ -314,6 +314,40 @@ pub fn GateWindow.evidence<T>(window: GateWindow<T>, tag: str, profile: bool = f
     w.finish()
 }
 
+// A persistent blocker explains why the gate stopped retrying even if an
+// earlier sample in the same attempt caught a transient desktop repaint.
+priv fn rejected_sample(attempt: GateAttempt) -> str {
+    if !attempt.pre.ok && !attempt.pre.history.is_empty() {
+        return std.json.encode(attempt.pre.history[attempt.pre.history.len() - 1])
+    }
+    let first = ""
+    for sample in attempt.samples {
+        if sample.ok { continue }
+        if !sample.retryable { return std.json.encode(sample) }
+        if first.is_empty() { first = std.json.encode(sample) }
+    }
+    if attempt.post is .Some(post) && !post.ok && (!post.retryable || first.is_empty()) {
+        return std.json.encode(post)
+    }
+    first
+}
+
+priv fn gate_failure<T>(window: GateWindow<T>, dir: str, tag: str, profile: bool = false)
+    -> DevError needs { std.sys.Fs } {
+    let role = if profile { "profile" } else { "timing" }
+    let path = std.path.join(dir, "$tag.$role.rejected.json")
+    let title = if profile { "GPU gate rejected profile $tag" } else { "GPU gate rejected $tag" }
+    let evidence = window.evidence(tag, profile)
+    // The session profiler directory survives launcher teardown and retries
+    // that replace the top-level results directory.
+    std.sys.Fs.write_atomic(path, evidence) catch {
+        e => return runtime_err("$title (could not save $path, ${std.text.show(e)}): $evidence"),
+    }
+    let n = window.attempts.len()
+    let detail = if n > 0 { rejected_sample(window.attempts[n - 1]) } else { "" }
+    runtime_err("$title after $n attempt(s). Evidence $path\n$detail")
+}
+
 pub struct GpuGate {
     retries: i64 = 5
     backoff: f64 = 0.5

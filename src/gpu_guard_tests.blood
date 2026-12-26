@@ -97,6 +97,30 @@ priv layer ScriptedGpu(move script: Vec<str>): GpuProbe {
     }
 }
 
+test "gpu rejection keeps all samples on disk and prints the persistent blocker" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, ScriptedGpu(["clean", "competitor"]) } {
+        std.sys.Fs.make_dir_all("/prof")?
+        let gate = GpuGate.new(0)?
+        let pre = gate.pre_window()?
+        let samples = Vec.filled<GateSampleReport>(60, validate_sample(good_gpu()))
+        samples.push(validate_sample(good_gpu(), gpu_desktop("Hyprland")))
+        let blocked = validate_sample(good_gpu(), [], ["112 cc1plus"])
+        let window = GateWindow<u64> { ok: false, result: .None,
+            attempts: [GateAttempt { ok: false, pre, samples, post: .Some(blocked) }] }
+        let full = window.evidence("desert", true)
+        let message = gate_failure(window, "/prof", "desert", true).message
+        let path = "/prof/desert.profile.rejected.json"
+        assert message.contains(path) && message.contains("112 cc1plus") && !message.contains("Hyprland")
+        assert message.len() * 10 < full.len() && std.sys.Fs.read_text(path)? == full
+        let pre_failure = GateWindow<u64> { ok: false, result: .None,
+            attempts: [GateAttempt { ok: false, pre: gate.pre_window()? }] }
+        assert gate_failure(pre_failure, "/prof", "desert").message.contains("other-game")
+        assert std.sys.Fs.read_text("/prof/desert.timing.rejected.json")? == pre_failure.evidence("desert")
+        std.sys.write_text("/file", "not a directory")?
+        assert gate_failure(window, "/file", "desert", true).message.contains(full)
+    }
+}
+
 test "gpu transient pre gate and whole window retry" {
     provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["desktop", "clean", "desktop", "clean", "clean"]) } {
         let tmp = std.r#test.TempDir.new()?

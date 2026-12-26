@@ -666,7 +666,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
         prepare_sample(ctx.client, spec, ctx.stabilize)?
         measure_window(ctx.client, ctx.ctl, mode, plan.seconds, ctx.game_pid)?
     }?
-    if !window.ok { fail runtime_err("GPU gate rejected $tag: ${window.evidence(tag)}") }
+    if !window.ok { fail gate_failure(window, ctx.ctl.prof_dir, tag) }
     let (stats, cpu) = window.result ?? fail runtime_err("Missing measurement for $tag")
     summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: move window.attempts })
     let row = BenchmarkRow { stats, location: spec.id.clone(), motion: mode.clone(), tag: tag.clone(),
@@ -678,7 +678,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
             let _ = ctx.client.camera_motion(mode, plan.seconds)?
             ctx.ctl.trigger_profile(tag, 24, 30.0, plan.profile_draws)?
         }?
-        if !burst.ok { fail runtime_err("GPU gate rejected profile $tag: ${burst.evidence(tag, true)}") }
+        if !burst.ok { fail gate_failure(burst, ctx.ctl.prof_dir, tag, true) }
         let path = burst.result ?? fail runtime_err("Missing profile path for $tag")
         summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
         let profile = analyze_profile(load_profile(path, .None)?)?

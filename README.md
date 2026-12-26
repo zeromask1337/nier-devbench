@@ -132,6 +132,16 @@ durations exclude startup, travel, readbacks and retries.
 `sweep` and `abba` support `--capture-once` for one still after the first
 motion of each visit. All requested timings and profiles are preserved.
 
+Before starting Steam, timed commands check the lock, compilers and
+persistent GPU activity. Each timed session reserves the host across
+warps, warm-up, sampling and captures. The reservation ends between
+sessions. VVL skips these timing checks. The [retry guide](docs/benchmark-retries.md)
+explains how to interpret a rejected window and find its full history.
+
+After a warp, DevBench retries a player pin only when the companion explicitly
+reports `arrival pending`. Up to four pauses of 125, 250, 500 and 1,000 ms
+share the original IPC deadline. Disconnects and timeouts are never replayed.
+
 ## Agent workflow and evidence
 
 Use the [local agent policy](agents/policy.md) and [installation instructions](agents/README.md).

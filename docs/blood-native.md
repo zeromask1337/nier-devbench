@@ -282,7 +282,10 @@ consistent speedup for forced recompilation.
   prefix. The build rejects unrecognized IR or unexpected imports. The
   Windows runtime still depends on the verified executable layout.
 
-## Validation scope
+## Validation of the original native port
+
+These results describe the port before the
+[workflow and cache changes](../README.md#budget-a-benchmark).
 
 The release suites passed 133 CLI tests, 26 layer tests and 10 companion
 tests with the verdict cache disabled. The root suite exercised the headless
