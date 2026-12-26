@@ -6,10 +6,23 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 [[ -r "$root/layers/devbench_prof.so" ]] || { echo 'Build the layer first.' >&2; exit 1; }
 exec 9>>"${NVR_BENCH_LOCK:-${XDG_RUNTIME_DIR:-/run/user/$UID}/nvr-benchmark.lock}"
 flock -xn 9 || { echo 'DevBench is busy.' >&2; exit 1; }
+# Keep locked dependencies available offline, even if the host cache lives
+# under /tmp. Give Blood a separate writable compiler cache in the sandbox.
+pkgs=${BLOOD_PKG_CACHE:-}
+if [[ -z $pkgs && -n ${BLOOD_CACHE_DIR:-} ]]; then
+    # A compiler-only cache may have an empty or partial package store.
+    pkgs=$BLOOD_CACHE_DIR/v1/pkgs
+    while read -r hash; do
+        [[ -r $pkgs/$hash/package.blood ]] || { pkgs=; break; }
+    done < <(sed -nE 's/^[[:space:]]*hash: "blake3:([0-9a-f]{64})"$/\1/p' "$root/package.lock")
+fi
+pkgs=${pkgs:-${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}
 # Expand the child script only inside its private mount and network namespaces.
 # shellcheck disable=SC2016
 exec bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / \
     --tmpfs /tmp --dev-bind /dev /dev --proc /proc --ro-bind "$root" "$root" --chdir "$root" \
+    --ro-bind "$pkgs" /tmp/blood-pkgs --setenv BLOOD_PKG_CACHE /tmp/blood-pkgs \
+    --setenv BLOOD_CACHE_DIR /tmp/blood \
     --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv TMPDIR /tmp \
     --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY --setenv DISPLAY :195 -- /bin/bash -c '
     set -euo pipefail
