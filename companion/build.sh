@@ -10,64 +10,86 @@ exec 8>>build/companion.lock
 flock -x 8
 work=$(mktemp -d "$PWD/build/.control.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-
-# Blood 0.0.23 has a Windows IR target but no Windows static-library target.
-# Link just the application and constant shards. The standalone executable's
-# runtime, exception handlers, thread initializers and entry point stay out.
 (
     cd core
     BLOOD_CPU=generic blood build --release --emit ir --target windows-x64 -o "$work/ir"
 )
-exports=ndb_camera,ndb_change_camera,ndb_pin,ndb_arrive,ndb_decode,ndb_reply
-llvm-link "$work"/ir/*-shard_*.ll "$work"/ir/*-const_shard_*.ll |
-    opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$exports" -o "$work/control.bc"
-clang --target=x86_64-pc-windows-msvc -c -O3 -Wno-override-module -ffp-contract=off \
-    "$work/control.bc" -o "$work/control.obj"
 
-# Fail closed on new runtime dependencies, including compiler-generated
-# calls from helpers that are no longer provably allocation and trap free.
-llvm-nm --undefined-only --format=just-symbols "$work/control.obj" > "$work/imports"
+# Blood 0.0.23 only emits Windows IR for a program. Keep its actual callback
+# wrappers, TLS and checked-arithmetic traps. Do not initialize a standalone
+# program or replace the host's exception filter. Use the same fallback
+# symbols as MSVC /alternatename when targeting the GNU linker.
+rt=("$work"/ir/*-rt.ll)
+mapfile -t variables < <(grep -l '^@ndb_variables = external global i8$' "$work"/ir/*-shard_*.ll)
+if [[ ${#rt[@]} != 1 || ${#variables[@]} != 1 ]] ||
+   [[ $(grep -h -c '^@llvm.global_ctors = ' "$work"/ir/*.ll | grep -v '^0$') != 1 ]] ||
+   ! grep -q '^@llvm.global_ctors = appending global \[1 x .*ptr @__blood_rt_init, ptr null }]$' "${rt[0]}" ||
+   [[ $(grep -c '/alternatename:' "${rt[0]}") != 3 ]]; then
+    echo "Unexpected Windows IR layout. Review the Blood DLL link before updating the compiler." >&2
+    exit 1
+fi
+sed -i -e '/^@llvm.global_ctors = /d' -e '/^!llvm.linker.options = /d' -e '/^!.*alternatename:/d' \
+    -e '/^declare .*@blood_restore_abnormal_exit/d' -e '/^declare .*@__b2_stage_ids_ptr/d' \
+    -e 's/@blood_restore_abnormal_exit/@__blood_default_blood_restore_abnormal_exit/g' \
+    -e 's/@__b2_stage_ids_ptr/@__blood_default___b2_stage_ids_ptr/g' "${rt[0]}"
+# Reserve zero-filled, aligned PE storage for windows.blood's shared slots.
+sed -i 's/^@ndb_variables = external global i8$/@ndb_variables = hidden global [4096 x i8] zeroinitializer, align 16/' "${variables[0]}"
+
+# Only DllMain and the seven entries in the ordinal map are external.
+exports=DllMain,$(awk '$1 ~ /^XInput/ {print $1}' src/xinput1_4.def | paste -sd,)
+llvm-link "$work"/ir/*.ll |
+    opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$exports" -o "$work/dll.bc"
+windows=(clang --target=x86_64-w64-windows-gnu -c -O3 -Wno-override-module -ffp-contract=off -fno-emulated-tls)
+"${windows[@]}" "$work/dll.bc" -o "$work/dll.obj"
+
+# Review new dependencies explicitly. Only Windows, libgcc's stack probe,
+# UCRT and the compiler's diagnostics may be needed on a foreign thread.
+llvm-nm --undefined-only --format=just-symbols "$work/dll.obj" > "$work/imports"
 while read -r symbol; do
     case "$symbol" in
-        _fltused|cos|sin|hypot|remainderf|trunc|memcmp|memcpy|memset|ndb_decimal|ndb_travel_id|ndb_i64|ndb_f32|ndb_f64) ;;
-        *) echo "Unexpected dependency in Blood companion core: $symbol" >&2; exit 1 ;;
+        AcquireSRWLockExclusive|CloseHandle|CreateFileA|CreateThread|CreateToolhelp32Snapshot|FlushInstructionCache|\
+        FreeLibrary|GetCurrentProcess|GetCurrentProcessId|GetCurrentThreadId|GetEnvironmentVariableA|GetLastError|\
+        GetModuleFileNameA|GetModuleHandleA|GetModuleHandleExA|GetProcAddress|GetProcessHeap|GetProcessIdOfThread|\
+        GetStdHandle|GetSystemDirectoryA|GetTickCount64|HeapAlloc|HeapFree|HeapReAlloc|InitOnceExecuteOnce|\
+        LoadLibraryA|LoadLibraryExA|OpenThread|QueryPerformanceCounter|QueryPerformanceFrequency|ReleaseSRWLockExclusive|\
+        ResumeThread|RtlCaptureStackBackTrace|RtlLookupFunctionEntry|SetLastError|Sleep|SleepConditionVariableSRW|\
+        SuspendThread|Thread32First|Thread32Next|TlsAlloc|TlsFree|TlsGetValue|TlsSetValue|VirtualAlloc|VirtualFree|\
+        VirtualProtect|VirtualQuery|WakeConditionVariable|WriteFile|WSACleanup|WSAStartup|accept|bind|closesocket|\
+        listen|recv|send|setsockopt|socket|___chkstk_ms|_aligned_free|_exit|_tls_index|cos|hypot|memcmp|memcpy|\
+        memset|remainderf|sin|snprintf|strlen|trunc) ;;
+        *) echo "Unexpected dependency in Blood companion: $symbol" >&2; exit 1 ;;
     esac
 done < "$work/imports"
 
 if [[ ${1:-} == --check ]]; then
-    # Recompile the same IR for the host to exercise the C layouts and
-    # callbacks. The Blood suite separately inspects the final Windows PE.
+    # Compile the portable callbacks from the same shards for an independent
+    # ABI consumer. No fixture or C++ code participates in the DLL link.
+    api=ndb_camera,ndb_change_camera,ndb_pin,ndb_arrive,ndb_decode,ndb_reply
+    llvm-link "$work"/ir/*-shard_*.ll "$work"/ir/*-const_shard_*.ll "$work"/ir/*-entry.ll |
+        opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$api" -o "$work/control.bc"
     clang -c -O3 -Wno-override-module -ffp-contract=off "$work/control.bc" -o "$work/host.o"
-    g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/control.cpp src/codec.cpp \
-        "$work/host.o" -o "$work/check"
+    g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/control.cpp "$work/host.o" -o "$work/check"
     "$work/check"
+    if [[ -n ${DEVBENCH_TEST_WINE:-} ]]; then
+        "${windows[@]}" "$work/control.bc" -o "$work/control.obj"
+    fi
 fi
 
 DEV=${DEV:-/home/flippy/.cache/na-render.r0A5gU24/dev}
 target="$DEV/usr/x86_64-w64-mingw32"
 export PATH="$DEV/usr/bin:$PATH"
 export LD_LIBRARY_PATH="$DEV/usr/lib"
-# Keep the C headers after libstdc++ so its include_next directives resolve.
-# This MinGW uses POSIX threads. Link winpthreads statically too so the
-# staging directory needs only the proxy DLL.
-# MinGW derives a preferred image base from the output path. Use the same
-# basename in each private build directory while keeping ASLR enabled.
-src="$PWD/src"
+root=$PWD
 (
+    # A stable output basename keeps MinGW's preferred image base stable.
     cd "$work"
-    mingw=(x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror
-        -static-libgcc -static-libstdc++ -static '-Wl,--enable-stdcall-fixup,--no-insert-timestamp'
-        -B"$target/bin" -idirafter "$target/include" -L"$target/lib")
-    # Keep both native translation units reusable across Blood changes.
-    # Always relink the freshly checked Windows callback object.
-    for name in dllmain codec; do
-        bash ../../../tools/cache-cxx.sh "$name" "$src/$name.cpp" "${mingw[@]}" -shared
-    done
-    "${mingw[@]}" -shared ../dllmain.o ../codec.o control.obj "$src/xinput1_4.def" \
-        -o xinput1_4.dll -lws2_32 -lkernel32 -luser32
+    mingw=(-static-libgcc -static '-Wl,--no-insert-timestamp' -B"$target/bin" -L"$target/lib")
+    x86_64-w64-mingw32-gcc "${mingw[@]}" -shared dll.obj "$root/src/xinput1_4.def" \
+        -o xinput1_4.dll -lws2_32 -lkernel32
     if [[ ${1:-} == --check && -n ${DEVBENCH_TEST_WINE:-} ]]; then
-        "${mingw[@]}" "$src/../tests/control.cpp" ../codec.o control.obj -o check.exe
-        bash "$src/../tests/windows.sh" "$DEVBENCH_TEST_WINE"
+        x86_64-w64-mingw32-g++ "${mingw[@]}" -std=c++17 -O2 -Wall -Wextra -Werror \
+            -static-libstdc++ -idirafter "$target/include" "$root/tests/control.cpp" control.obj -o check.exe
+        bash "$root/tests/windows.sh" "$DEVBENCH_TEST_WINE"
     fi
 )
 mv -f -- "$work/xinput1_4.dll" build/xinput1_4.dll

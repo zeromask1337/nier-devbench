@@ -1,8 +1,9 @@
 namespace companion
 
-// These callbacks are leaf operations on data owned by the native adapter.
-// They can run on a foreign thread without adopting it into a Blood runtime.
-extern service Math {
+// The portable protocol and pose math use the platform C runtime only.
+extern service Crt {
+    fn length(key: std.ffi.CStr) -> u64 = "strlen"
+    fn compare(key: std.ffi.CStr, @ptr data: [u8], n: u64) -> i32 = "memcmp"
     fn sin(x: f64) -> f64 = "sin"
     fn cos(x: f64) -> f64 = "cos"
     fn hypot(x: f64, y: f64) -> f64 = "hypot"
@@ -17,7 +18,7 @@ pub struct Pose {
     eye: Vec3 = Vec3{}
     target: Vec3 = Vec3{}
     up: Vec3 = Vec3 { y: 1.0 }
-    fov: f32 = 0.0
+    fov: f32 = 0.87266463
 }
 
 priv const STILL: u32 = 0
@@ -25,7 +26,7 @@ priv const ORBIT: u32 = 1
 priv const PAN: u32 = 2
 priv const RUN: u32 = 3
 
-@repr(C)
+@repr(C) @derive(Copy)
 pub struct Path {
     baseline: Pose = Pose{}
     mode: u32 = STILL
@@ -58,29 +59,29 @@ priv fn valid(p: Pose) -> bool {
     std.f64.is_finite(length) && length > 1e-5 && std.f64.is_finite(cross) && cross > 1e-6 * length
 }
 
-priv fn evaluate(script: Path, seconds: f64) -> Pose needs { Math } {
+priv fn evaluate(script: Path, seconds: f64) -> Pose needs { Crt } {
     let p = script.baseline
     if script.mode == STILL { return p }
     let phase = std.f64.TAU * (seconds / script.duration) * script.speed
     let x = p.target.x.to_f64() - p.eye.x.to_f64()
     let z = p.target.z.to_f64() - p.eye.z.to_f64()
     if script.mode == PAN {
-        let angle = Math.sin(phase) * script.amplitude
-        let c = Math.cos(angle)
-        let s = Math.sin(angle)
+        let angle = Crt.sin(phase) * script.amplitude
+        let c = Crt.cos(angle)
+        let s = Crt.sin(angle)
         p.target.x = (p.eye.x.to_f64() + x*c + z*s).to_f32()
         p.target.z = (p.eye.z.to_f64() + z*c - x*s).to_f32()
     } else {
-        let distance = Math.hypot(x, z)
+        let distance = Crt.hypot(x, z)
         if distance > 1e-6 {
             if script.mode == ORBIT {
                 let scale = if script.radius > 0.0 { script.radius / distance } else { 1.0 }
-                let s = Math.sin(phase)
-                let c = Math.cos(phase)
+                let s = Crt.sin(phase)
+                let c = Crt.cos(phase)
                 p.eye.x = (p.target.x.to_f64() - scale * (x*c + z*s)).to_f32()
                 p.eye.z = (p.target.z.to_f64() - scale * (z*c - x*s)).to_f32()
             } else {
-                let scale = Math.sin(phase) * script.amplitude * 6.0 / distance
+                let scale = Crt.sin(phase) * script.amplitude * 6.0 / distance
                 let dx = (x * scale).to_f32()
                 let dz = (z * scale).to_f32()
                 p.eye.x += dx
@@ -93,8 +94,7 @@ priv fn evaluate(script: Path, seconds: f64) -> Pose needs { Math } {
     p
 }
 
-@c_fn("ndb_camera", signal_safe: true)
-pub fn camera(script: Path, seconds: f64, mut p: Pose) -> i32 needs { Math } {
+pub fn camera(script: Path, seconds: f64, mut p: Pose) -> i32 needs { Crt } {
     p = evaluate(script, seconds)
     if valid(p) { 1 } else { 0 }
 }
@@ -108,7 +108,7 @@ priv fn validate(script: Path) -> Option<std.ffi.CStr> {
     .None
 }
 
-@repr(C)
+@repr(C) @derive(Copy)
 pub struct Script {
     path: Path = Path{}
     start: i64 = 0
@@ -116,12 +116,11 @@ pub struct Script {
     once: u32 = 0
 }
 
-// Construct the entire next script before the adapter commits it. A moving
+// Construct the entire next script before committing it. A moving
 // path starts at the old path's current pose, never its original baseline.
-@c_fn("ndb_change_camera", signal_safe: true)
 pub fn change_camera(req: Request, live: Pose, available: i32, elapsed: f64, mut script: Script)
-    -> Option<std.ffi.CStr> needs { Math } {
-    let next = Script { path: req.path.clone(), locked: req.lock }
+    -> Option<std.ffi.CStr> needs { Crt } {
+    let next = Script { path: req.path, locked: req.lock }
     if req.command == CAMERA_SET {
         if req.has_fov == 0 {
             let f = live.fov.to_f64()
@@ -150,7 +149,6 @@ pub struct Arrival {
 
 // A travel must leave the origin first. Both types of warp require three
 // consecutive stable ticks before applying the requested destination pose.
-@c_fn("ndb_arrive", signal_safe: true)
 pub fn arrive(mut gate: Arrival, now: i64, left_origin: i32, travel: i32, at_target: i32, playing: i32) -> i32 {
     if gate.expires == 0 || now > gate.expires {
         gate.expires = 0
@@ -168,13 +166,12 @@ pub fn arrive(mut gate: Arrival, now: i64, left_origin: i32, travel: i32, at_tar
 
 // Ignore minor jitter. A full pose reset also resets the engine's position
 // history, so reserve it for a displacement over 35 cm.
-@c_fn("ndb_pin", signal_safe: true)
-pub fn pin(target: Vec3, position: Vec3, velocity: Vec3, yaw: f32, current: f32) -> i32 needs { Math } {
+pub fn pin(target: Vec3, position: Vec3, velocity: Vec3, yaw: f32, current: f32) -> i32 needs { Crt } {
     let dx = target.x - position.x
     let dy = target.y - position.y
     let dz = target.z - position.z
     let distance = dx*dx + dy*dy + dz*dz
-    let delta = Math.remainder(yaw - current, std.f32.TAU)
+    let delta = Crt.remainder(yaw - current, std.f32.TAU)
     let speed = velocity.x*velocity.x + velocity.y*velocity.y + velocity.z*velocity.z
     if !std.f32.is_finite(distance) || !std.f32.is_finite(delta) || !std.f32.is_finite(speed) { return -1 }
     if distance > 0.35f32 * 0.35f32 { return 2 }

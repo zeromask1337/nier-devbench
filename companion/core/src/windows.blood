@@ -1,0 +1,142 @@
+namespace companion
+
+// Windows x64 only. Handles, addresses and SIZE_T are 64 bits, BOOL and
+// DWORD are 32 bits. No callback needs the application's allocator or TLS.
+priv extern service Win {
+    // These are addresses of zero-initialized, 16-byte aligned DLL storage.
+    // They are data symbols and must only be used through .raw().
+    @c_symbol("ndb_variables") fn variables() -> std.ffi.CFn<fn()>
+    @c_symbol("ndb_initialize") fn initializer() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("ndb_scene_tick") fn tick() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("ndb_camera_commit") fn commit() -> std.ffi.CFn<fn(u64, u32, u32)>
+    @c_symbol("ndb_load_proxy") fn proxy() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    fn once(addr: u64, cb: u64, arg: u64, ctx: u64) -> i32 = "InitOnceExecuteOnce"
+    fn system_dir(@ptr mut path: [u8], size: u32) -> u32 = "GetSystemDirectoryA"
+    fn load(@ptr path: [u8]) -> u64 = "LoadLibraryA"
+    fn unload(module: u64) -> i32 = "FreeLibrary"
+    fn proc(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn env(name: std.ffi.CStr, @ptr mut out: [u8], size: u32) -> u32 = "GetEnvironmentVariableA"
+    fn library(name: u64) -> u64 = "GetModuleHandleA"
+    fn retain(flags: u32, addr: u64, mut handle: u64) -> i32 = "GetModuleHandleExA"
+    fn thread(attrs: u64, stack: u64, cb: u64, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn pid() -> u32 = "GetCurrentProcessId"
+    fn tid() -> u32 = "GetCurrentThreadId"
+    fn process() -> u64 = "GetCurrentProcess"
+    fn frequency(mut hz: i64) -> i32 = "QueryPerformanceFrequency"
+    fn qpc(mut now: i64) -> i32 = "QueryPerformanceCounter"
+    fn clock_ms() -> u64 = "GetTickCount64"
+    fn sleep(ms: u32) = "Sleep"
+    fn lock(addr: u64) = "AcquireSRWLockExclusive"
+    fn unlock(addr: u64) = "ReleaseSRWLockExclusive"
+    fn wait(cv: u64, lock: u64, timeout: u32, flags: u32) -> i32 = "SleepConditionVariableSRW"
+    fn wake(cv: u64) = "WakeConditionVariable"
+    fn tls_alloc() -> u32 = "TlsAlloc"
+    fn tls_free(i: u32) -> i32 = "TlsFree"
+    fn tls_get(i: u32) -> u64 = "TlsGetValue"
+    fn tls_set(i: u32, value: u64) -> i32 = "TlsSetValue"
+    fn stdhandle(id: u32) -> u64 = "GetStdHandle"
+    fn file(@ptr path: [u8], access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileA"
+    fn write(h: u64, @ptr text: [u8], n: u32, mut sent: u32, async_io: u64) -> i32 = "WriteFile"
+    fn query(addr: u64, mut mem: Region, n: u64) -> u64 = "VirtualQuery"
+    fn reserve(addr: u64, n: u64, flags: u32, protection: u32) -> u64 = "VirtualAlloc"
+    fn release(addr: u64, size: u64, flags: u32) -> i32 = "VirtualFree"
+    fn protect(addr: u64, n: u64, protection: u32, mut old: u32) -> i32 = "VirtualProtect"
+    fn flush(process: u64, addr: u64, size: u64) -> i32 = "FlushInstructionCache"
+    fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn first(h: u64, mut e: ThreadEntry) -> i32 = "Thread32First"
+    fn next(h: u64, mut e: ThreadEntry) -> i32 = "Thread32Next"
+    fn open_thread(access: u32, inherit: i32, tid: u32) -> u64 = "OpenThread"
+    fn owner(h: u64) -> u32 = "GetProcessIdOfThread"
+    fn suspend(h: u64) -> u32 = "SuspendThread"
+    fn resume(h: u64) -> u32 = "ResumeThread"
+    fn last_error() -> u32 = "GetLastError"
+    fn heap() -> u64 = "GetProcessHeap"
+    fn alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn resize(heap: u64, flags: u32, ptr: u64, bytes: u64) -> u64 = "HeapReAlloc"
+    fn free(heap: u64, flags: u32, ptr: u64) -> i32 = "HeapFree"
+    @indirect fn input(fp: u64, index: u32, data: u64) -> u32
+    @indirect fn options(fp: u64, index: u32, flags: u32, data: u64) -> u32
+    @indirect fn battery(fp: u64, index: u32, kind: u8, data: u64) -> u32
+    @indirect fn enable(fp: u64, enabled: i32)
+    @indirect fn audio(fp: u64, index: u32, render: u64, nr: u64, capture: u64, nc: u64) -> u32
+}
+
+@repr(C) @derive(Copy)
+priv struct Region {
+    address: u64 = 0, allocation: u64 = 0, protection: u32 = 0, partition: u32 = 0,
+    size: u64 = 0, state: u32 = 0, access: u32 = 0, kind: u32 = 0, padding: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct ThreadEntry {
+    size: u32 = 28, usage: u32 = 0, id: u32 = 0, pid: u32 = 0,
+    pri: i32 = 0, delta: i32 = 0, flags: u32 = 0
+}
+
+// Shared storage layout. Each lock, condition variable, and INIT_ONCE is
+// one pointer-sized word, initially zero. Data blocks have disjoint owners.
+priv const SELF: u64 = 0
+priv const BASE: u64 = 8
+priv const FREQUENCY: u64 = 16
+priv const TLS_INDEX: u64 = 24
+priv const CAMERA_LOCK: u64 = 32
+priv const STATE_LOCK: u64 = 40
+priv const COMPLETED: u64 = 48
+priv const INPUT_ONCE: u64 = 56
+priv const INPUT_FUNCTIONS: u64 = 64 // seven pointers
+priv const HOOKS: u64 = 128
+priv const CAMERA_STATE: u64 = 256
+priv const SCRIPT_STATE: u64 = 336
+priv const SHARED: u64 = 448
+priv const SIMULATION: u64 = 1024
+
+@inline
+priv fn slot(offset: u64) -> u64 needs { Win } {
+    Win.variables().raw() + offset
+}
+
+@inline
+priv fn load<T: std.Copy>(p: u64) -> T needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<T>(p).read()
+}
+
+@inline
+priv fn store<T: std.Copy>(p: u64, value: T) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(p).write(move value)
+}
+
+priv fn now() -> i64 needs { Win } {
+    let n = 0i64
+    let _ = Win.qpc(mut n)
+    n
+}
+
+priv fn hz() -> i64 needs { Win, std.Unsafe } { load<i64>(slot(FREQUENCY)) }
+priv fn base() -> u64 needs { Win, std.Unsafe } { load<u64>(slot(BASE)) }
+
+priv fn write_log(h: u64, line: [u8]) needs { Win } {
+    if h == 0 || h == std.u64.MAX { return }
+    let n = 0u32
+    let _ = Win.write(h, line, line.len().to_u32(), mut n, 0)
+}
+
+priv fn log_line(msg: [u8]) needs { Win } { log_detail(msg, b"") }
+
+priv fn log_detail(msg: [u8], detail: [u8]) needs { Win } {
+    let line = [0u8; 512]
+    let n = 0u64
+    for b in b"[devbench] " { line[n] = b; n += 1 }
+    for b in msg { if n < 511 { line[n] = b; n += 1 } }
+    for b in detail { if n < 511 { line[n] = b; n += 1 } }
+    line[n] = 10
+    write_log(Win.stdhandle(0xfffffff4), line[..n + 1])
+    let path = [0u8; 2048]
+    let len = Win.env(c"DEVBENCH_CTRL_LOG", mut path, 2048)
+    if len == 0 || len >= 2048 { return }
+    let file = Win.file(path, 4, 3, 0, 4, 128, 0)
+    if file != std.u64.MAX {
+        write_log(file, line[..n + 1])
+        let _ = Win.close(file)
+    }
+}

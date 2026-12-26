@@ -1,0 +1,157 @@
+namespace companion
+
+@repr(C) @derive(Copy)
+priv struct Address {
+    family: u16 = 2
+    port: u16
+    loopback: u32 = 0x0100007f
+    padding: u64 = 0
+}
+
+priv extern service Socket {
+    fn start(version: u16, @ptr mut data: [u64]) -> i32 = "WSAStartup"
+    fn finish() -> i32 = "WSACleanup"
+    fn create(family: i32, kind: i32, protocol: i32) -> u64 = "socket"
+    fn option(s: u64, level: i32, key: i32, @ptr value: [u32], size: i32) -> i32 = "setsockopt"
+    fn bind(s: u64, address: Address, size: i32) -> i32 = "bind"
+    fn listen(s: u64, backlog: i32) -> i32 = "listen"
+    fn accept(s: u64, address: u64, size: u64) -> u64 = "accept"
+    fn recv(s: u64, @ptr mut buf: [u8], n: i32, flags: i32) -> i32 = "recv"
+    fn send(s: u64, @ptr buf: [u8], n: i32, flags: i32) -> i32 = "send"
+    fn close(s: u64) -> i32 = "closesocket"
+}
+
+priv fn serve(client: u64, mut fields: [Field]) needs { Win, Socket, Crt, std.Unsafe } {
+    let timeout = [1000u32]
+    if Socket.option(client, 0xffff, 0x1006, timeout, 4) != 0 ||
+       Socket.option(client, 0xffff, 0x1005, timeout, 4) != 0 { return }
+    let msg = Message{}
+    let used = 0u64
+    let size = 0u64
+    let deadline = Win.clock_ms() + 1000
+    while used < msg.data.len() && Win.clock_ms() < deadline {
+        let remaining = (msg.data.len() - used).to_i32()
+        let n = Socket.recv(client, mut msg.data[used..], remaining, 0)
+        if n <= 0 { return }
+        let end = used + n.to_u64()
+        while used < end && msg.data[used] != 10 { used += 1 }
+        if used < end {
+            size = dispatch(mut msg, used, mut fields)
+            break
+        }
+    }
+    if size == 0 { size = reply(Response{}, b"missing newline or oversized request", mut msg) }
+    let sent = 0u64
+    while sent < size {
+        let n = Socket.send(client, msg.data[sent..size], (size - sent).to_i32(), 0)
+        if n <= 0 { break }
+        sent += n.to_u64()
+    }
+}
+
+priv fn log_listening(port: u32) needs { Win } {
+    let digits = [0u8; 5]
+    let i = digits.len()
+    let n = port
+    while n != 0 && i != 0 {
+        i -= 1
+        digits[i] = '0' + (n % 10).to_u8()
+        n /= 10
+    }
+    log_detail(b"signatures verified, hooks installed, listening on 127.0.0.1:", digits[i..])
+}
+
+priv fn run_server(listener: u64, port: u32, size: u64) needs { Win, Socket, Crt, std.Unsafe } {
+    let local = Address { port: ((port % 256) * 256 + port / 256).to_u16() }
+    if Socket.option(listener, 0xffff, 4, [1u32], 4) != 0 ||
+       Socket.bind(listener, local, 16) != 0 || Socket.listen(listener, 8) != 0 {
+        log_line(b"cannot bind loopback IPC socket")
+        return
+    }
+    let index = Win.tls_alloc()
+    if index == std.u32.MAX { log_line(b"cannot allocate thread state"); return }
+    store(slot(TLS_INDEX), index)
+    store(slot(CAMERA_STATE), CameraState{})
+    store(slot(SCRIPT_STATE), Script{})
+    store(slot(SHARED), Shared{})
+    store(slot(SIMULATION), Simulation{})
+    if !install_hooks(size) {
+        let _ = Win.tls_free(index)
+        log_line(b"failed to install paired call hooks")
+        return
+    }
+    log_listening(port)
+    // Each field needs at least five bytes. Only this worker uses the
+    // scratch records, which are reused across all connections.
+    let fields = [Field{}; 1638]
+    while true {
+        let client = Socket.accept(listener, 0, 0)
+        if client == std.u64.MAX { Win.sleep(50); continue }
+        serve(client, mut fields)
+        let _ = Socket.close(client)
+    }
+}
+
+priv fn parse_port(value: [u8]) -> u32 {
+    let port = 0u32
+    for byte in value {
+        if byte < '0' || byte > '9' { return 0 }
+        port = port * 10 + (byte - '0').to_u32()
+        if port > 65535 { return 0 }
+    }
+    port
+}
+
+priv fn enabled() -> bool needs { Win } {
+    let value = [0u8; 2]
+    Win.env(c"DEVBENCH_ENABLE", mut value, 2) == 1 && value[0] == '1'
+}
+
+@c_fn("ndb_initialize")
+priv fn initialize(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win, Socket, Crt } {
+        let value = [0u8; 16]
+        let n = Win.env(c"DEVBENCH_IPC_PORT", mut value, 16).to_u64()
+        let port = 17920u32
+        if n != 0 {
+            if n >= value.len() { log_line(b"invalid IPC port"); return 0 }
+            port = parse_port(value[..n])
+            if port == 0 { log_line(b"invalid IPC port"); return 0 }
+        } else if !enabled() { return 0 }
+        let image = Win.library(0)
+        let size = validate_image(image)
+        if size == 0 { log_line(b"unsupported host image, hooks disabled"); return 0 }
+        let frequency = 0i64
+        if Win.frequency(mut frequency) == 0 || frequency <= 0 { return 0 }
+        store(slot(BASE), image)
+        store(slot(FREQUENCY), frequency)
+        let data = [0u64; 64] // WSADATA, 408 bytes on Windows x64
+        if Socket.start(0x0202, mut data) != 0 { log_line(b"WSAStartup failed"); return 0 }
+        let listener = Socket.create(2, 1, 6)
+        if listener == std.u64.MAX {
+            log_line(b"IPC socket creation failed")
+        } else {
+            // Keep the worker and both call targets resident until exit.
+            let module = 0u64
+            if Win.retain(5, load<u64>(slot(SELF)), mut module) != 0 { run_server(listener, port, size) }
+            let _ = Socket.close(listener)
+        }
+        let _ = Socket.finish()
+        0
+    } }
+}
+
+@c_fn("DllMain")
+pub fn dll_main(module: u64, reason: u32, _reserved: u64) -> i32 {
+    provide { std.Unsafe } { provide { Win } {
+        if reason == 1 {
+            store(slot(SELF), module)
+            let value = [0u8; 2]
+            if Win.env(c"DEVBENCH_IPC_PORT", mut value, 2) != 0 || enabled() {
+                let thread = Win.thread(0, 0, Win.initializer().raw(), 0, 0, 0)
+                if thread != 0 { let _ = Win.close(thread) }
+            }
+        } else if reason == 0 { detach() }
+        1
+    } }
+}

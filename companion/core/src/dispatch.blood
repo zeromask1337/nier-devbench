@@ -1,0 +1,127 @@
+namespace companion
+
+// One socket thread, one request at a time. Never retry after a two-second
+// timeout. A queued command can still be cancelled, a running one cannot.
+priv fn submit(c: Mutation, mut result: StateSnapshot) -> u64 needs { Win, std.Unsafe } {
+    Win.lock(slot(STATE_LOCK))
+    defer { Win.unlock(slot(STATE_LOCK)) }
+    let shared = load<Shared>(slot(SHARED))
+    if shared.status == RUNNING { return c"previous command still running".as_ptr() }
+    shared.command = c
+    shared.status = QUEUED
+    store(slot(SHARED), shared)
+    let deadline = Win.clock_ms() + 2000
+    while shared.status != DONE {
+        let start = Win.clock_ms()
+        if start >= deadline {
+            if shared.status == RUNNING { return c"simulation timeout, execution already started".as_ptr() }
+            shared.status = IDLE
+            store(slot(SHARED), shared)
+            return c"simulation timeout, request cancelled".as_ptr()
+        }
+        let _ = Win.wait(slot(COMPLETED), slot(STATE_LOCK), (deadline - start).to_u32(), 0)
+        shared = load<Shared>(slot(SHARED))
+    }
+    shared.status = IDLE
+    store(slot(SHARED), shared)
+    if shared.failure == 0 { result = shared.result }
+    shared.failure
+}
+
+priv fn mutation(req: Request, text: [u8], mut c: Mutation) -> u64 {
+    c = Mutation { action: req.command, position: req.position, yaw: req.yaw, pin_player: req.pin_player,
+                   has_position: req.has_position, has_yaw: req.has_yaw, transporter: req.transporter }
+    if req.command == TRAVEL {
+        if transporter(req.transporter) is .None { return c"invalid transporter index".as_ptr() }
+    } else if req.command == SCENE {
+        let start = req.name.start.to_u64()
+        let end = req.name.end.to_u64()
+        if start >= end || end > text.len() || end - start >= c.name.len() {
+            return c"invalid subphase length".as_ptr()
+        }
+        c.group = req.group
+        for i in start..end { c.name[i - start] = text[i] }
+    } else if req.command != TELEPORT && req.command != STABILIZE {
+        return c"unknown command".as_ptr()
+    }
+    0
+}
+
+priv fn read_camera(mut res: Response) needs { Win, std.Unsafe } {
+    Win.lock(slot(CAMERA_LOCK))
+    res.cam = load<CameraState>(slot(CAMERA_STATE))
+    res.script = load<Script>(slot(SCRIPT_STATE))
+    Win.unlock(slot(CAMERA_LOCK))
+}
+
+priv fn camera_command(req: Request, mut res: Response) -> u64 needs { Win, Crt, std.Unsafe } {
+    read_camera(mut res)
+    if req.command == CAMERA_GET {
+        if res.cam.available == 0 { return c"no live camera commit".as_ptr() }
+        return 0
+    }
+    let elapsed = if res.script.locked != 0 { (now() - res.script.start).to_f64() / hz().to_f64() } else { 0.0 }
+    if change_camera(req, res.cam.pose, res.cam.available.to_i32(), elapsed, mut res.script) is .Some(err) {
+        return err.as_ptr()
+    }
+    res.script.start = now()
+    Win.lock(slot(CAMERA_LOCK))
+    store(slot(SCRIPT_STATE), res.script)
+    Win.unlock(slot(CAMERA_LOCK))
+    0
+}
+
+priv fn telemetry(mut res: Response) needs { Win, std.Unsafe } {
+    Win.lock(slot(STATE_LOCK))
+    res.state = load<Shared>(slot(SHARED)).state
+    Win.unlock(slot(STATE_LOCK))
+    read_camera(mut res)
+    res.pid = Win.pid()
+    if res.command == PING { return }
+    let image = base()
+    if load<u32>(image + RVA_SCENE_STATE) != 1 || res.state.ticks == 0 {
+        let cached = res.state.fade_id
+        phase_status(image, mut res.state)
+        if res.state.fade_id != cached { res.state.fading = 0 }
+        res.state.gameplay = 0
+        res.state.has_player = 0
+        res.state.stabilized = 0
+        res.state.title_state = -1
+        res.state.title_step = -1
+        res.state.position = Vec3{}
+        res.state.velocity = Vec3{}
+        res.state.yaw = 0.0
+    }
+}
+
+priv fn handle(req: Request, line: [u8], mut res: Response) -> u64 needs { Win, Crt, std.Unsafe } {
+    res.command = req.command
+    if req.command == PING || req.command == STATE {
+        telemetry(mut res)
+        return 0
+    }
+    if req.command >= SCENE && req.command <= STABILIZE {
+        let c = Mutation{}
+        let err = mutation(req, line, mut c)
+        if err != 0 { return err }
+        return submit(c, mut res.state)
+    }
+    camera_command(req, mut res)
+}
+
+// Errors are addresses of static NUL-terminated strings. All request spans
+// are consumed before we reuse the same 8 KiB buffer for the JSON response.
+priv fn dispatch(mut msg: Message, n: u64, mut fields: [Field]) -> u64 needs { Win, Crt, std.Unsafe } {
+    let req = Request{}
+    let res = Response{}
+    let reason = if decode(mut msg.data[..n], mut fields, mut req) is .Some(err) { err.as_ptr() }
+        else { handle(req, msg.data[..n], mut res) }
+    if reason == 0 { return reply(res, [], mut msg) }
+    let bytes = [0u8; 128]
+    for i in 0..bytes.len() {
+        let byte = load<u8>(reason + i)
+        if byte == 0 { return reply(res, bytes[..i], mut msg) }
+        bytes[i] = byte
+    }
+    reply(res, b"internal companion error", mut msg)
+}

@@ -1,37 +1,10 @@
 #!/usr/bin/env bash
-# Offline regression checks for the two build caches and CLI publication.
+# Offline regression checks for CLI publication.
 set -euo pipefail
 base=$(cd "$(dirname "$0")/.." && pwd -P)
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
 cd "$temp"
-mkdir -p build/staging
-(
-    cd build/staging
-    printf '#include "value.h"\nint get() { return VALUE; }\n' > adapter.cpp
-    echo '#define VALUE 73' > value.h
-    compile_adapter() {
-        bash "$base/tools/cache-cxx.sh" adapter adapter.cpp g++ -std=c++20 "$@"
-    }
-    compile_adapter -O2
-    cp ../adapter.o original.o
-    inode=$(stat -c '%i' ../adapter.o)
-    compile_adapter -O2
-    [[ $(stat -c '%i' ../adapter.o) == "$inode" ]]
-    printf 'damaged\n' > ../adapter.o
-    compile_adapter -O2
-    cmp ../adapter.o original.o
-    echo '#define VALUE 99' > value.h
-    compile_adapter -O2
-    if cmp -s ../adapter.o original.o; then exit 1; fi
-    inode=$(stat -c '%i' ../adapter.o)
-    compile_adapter -O0
-    [[ $(stat -c '%i' ../adapter.o) != "$inode" ]]
-    cp ../adapter.o previous.o
-    echo '#error expected compile failure' > value.h
-    if compile_adapter -O0 2>/dev/null; then exit 1; fi
-    cmp ../adapter.o previous.o
-)
 
 # An identical CLI can be built while test-nvr holds the shared lock. A
 # different one can only replace it after the lock has been released.
@@ -59,4 +32,4 @@ grep -q 'DevBench is busy' blocked.log
 cmp bin/devbench /bin/true
 ./build.sh >/dev/null
 cmp bin/devbench /bin/false
-echo "Build cache and CLI publication checks passed"
+echo "CLI publication checks passed"

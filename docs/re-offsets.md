@@ -3,8 +3,8 @@
 Static investigation of `NieRAutomata.exe` with SHA-256
 `09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`.
 No game launch, process attachment, patches, save access or live tests. The
-[companion header](../companion/src/offsets.hpp) carries the machine-readable
-layouts and 38 exact byte checks. Names there describe observed use.
+[companion address book](../companion/core/src/offsets.blood) carries the machine-readable
+layouts and 38 byte patterns. The runtime verifies 23 of those patterns before enabling the companion. Names there describe observed use.
 
 **Confidence.** Addresses, bytes, reads, writes, call edges and asset spellings
 below were checked directly. Interpretations of control flow are identified as

@@ -1,19 +1,17 @@
 # DevBench companion
 
-The Blood core owns the flat request grammar, command validation, JSON replies,
-camera paths, arrival stability and pose correction decisions. The MinGW adapter
-owns the XInput ABI, engine signatures and object lifetimes, Windows APIs, thread
-synchronization and sockets. It also supplies the existing table of static
-transporter keys and locale-independent numeric conversion. Only copied values
-and bounded byte buffers cross the interface in [control.hpp](src/control.hpp).
+The production Windows x64 proxy is written in Blood. Its only source outside
+[core/src](core/src) is the [XInput ordinal map](src/xinput1_4.def) used by
+the linker. MinGW supplies the Windows import libraries, CRT and linker.
+The C++ files under [tests](tests) are independent ABI consumers used only
+by `--check`.
 
 ## Build and test
 
-Run the following from the DevBench repository root on x86-64 Linux. The build
-requires Blood 0.0.23, a matching set of LLVM tools (`clang`, `llvm-link`, `opt`
-and `llvm-nm`), and the existing MinGW-w64 development tree. Override `DEV` to
-select another compatible MinGW tree. The checks also need `g++` and
-`llvm-readobj`.
+From the DevBench repository root on x86-64 Linux, use Blood 0.0.23, a
+matching set of LLVM tools (`clang`, `llvm-link`, `opt`, `llvm-nm`), and the
+existing MinGW-w64 development tree. Override `DEV` to select another tree.
+The checks also use host `g++` and `llvm-readobj`.
 
 ```bash
 ./companion/build.sh
@@ -22,42 +20,52 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --release src/companion_build_tests.blood
 ```
 
 The root companion test calls `./companion/build.sh --check`. It recompiles
-the optimized core IR for the Linux host and exercises the C interface with
-bounded requests, malformed input, motion transitions and exact JSON replies.
-The build then links the Windows DLL and the test checks its sections, imports
-and exported XInput ordinals. The root test skips if MinGW or `llvm-readobj` is
-unavailable. The explicit `--check` build requires the toolchain. These tests run
-without launching Steam or the game and do not exercise live engine calls.
+the portable callbacks for Linux from the same Windows IR and checks the
+C layouts, malformed input, motion transitions and exact JSON replies. It
+also inspects the final DLL's sections, imports and exported XInput ordinals.
+The root test skips if MinGW or `llvm-readobj` is unavailable, except when
+Wine testing was explicitly requested.
 
-To also execute the Windows x64 callbacks and load the final DLL, set
-`DEVBENCH_TEST_WINE` to an absolute Wine executable path with a sibling
-`wineserver`. This check runs in a temporary home and prefix without a
-display or inherited game flags. It uses a different filename for the
-proxy so the built-in XInput library cannot satisfy the load.
+To check the Windows callbacks and DLL, supply MinGW `g++` and set
+`DEVBENCH_TEST_WINE` to a Wine executable with a sibling `wineserver`.
 
 ```bash
 DEVBENCH_TEST_WINE="/path/to/bin/wine" ./companion/build.sh --check
 ```
 
+The Windows check uses a temporary home and prefix without a display or
+inherited game flags. It loads the DLL under a distinct filename, checks
+lazy XInput lookup and confirms that the enabled proxy rejects the synthetic
+test host before opening a listener. These tests run without Steam or the
+game. Live engine calls and installation on a supported game remain untested.
+
 ## Windows build boundary
 
-Blood 0.0.23 can emit Windows LLVM IR but has no Windows static-library target.
-[build.sh](build.sh) asks Blood for Windows x64 IR, links the application and
-constant modules, and lets LLVM retain only the named C callbacks and their
-dependencies. [main.blood](core/src/main.blood) keeps those callbacks reachable
-for IR generation. The Windows executable entry point and runtime initialization
-stay out of the DLL. The build checks the resulting COFF object's undefined
-symbols before linking. The DLL is published by rename only after the build
-succeeds.
+Blood 0.0.23 emits Windows LLVM IR for executables. [main.blood](core/src/main.blood)
+keeps the DLL and test entry points reachable during IR generation.
+[build.sh](build.sh) drops the standalone process initializer, resolves the
+compiler's MSVC fallback names for the GNU linker, and reserves aligned
+zero-filled storage for the slots in [windows.blood](core/src/windows.blood).
+LLVM retains the XInput and loader entry points, their callbacks, compiler
+TLS and trap routines. The build checks the IR layout and undefined COFF
+symbols before linking. It publishes the DLL by rename after successful checks.
 
-Keep callbacks free of heap ownership, TLS and host process initialization. They
-run on foreign threads and use Blood's `@c_fn(..., signal_safe: true)` calling
-boundary. A violated runtime invariant here can trap the host process. Check
-every externally supplied size, offset and numeric range explicitly. Any
-compiler update needs a fresh review of the IR modules, import set and PE tests.
+Check external sizes, offsets and numeric ranges before use. A failed runtime
+invariant can trap the host process. Review the IR, imports and PE checks
+again before changing compilers.
 
-The decoder accepts one newline-terminated request per connection. The socket
-limit is 8192 bytes including the newline. Parsing decodes escapes in place and
-uses a bounded field table on the sole socket thread. Copy all input spans
-before the buffer is reused for output. Formatting returns zero on overflow so
-the adapter never transmits a partial JSON reply.
+## Runtime boundaries
+
+The default path forwards XInput only. An explicit IPC port or
+`DEVBENCH_ENABLE=1` starts the worker. [guard.blood](core/src/guard.blood)
+validates the image against [offsets.blood](core/src/offsets.blood) and checks
+the signatures again before installing the paired calls. It resumes paused
+threads before writing diagnostics.
+
+The single socket worker accepts one newline-terminated request per loopback
+connection, up to 8192 bytes including the newline. It decodes escapes in
+place, reuses bounded scratch storage, copies commands before reusing the
+buffer, and discards an overflowing response. Only the game callbacks follow
+engine pointers. The worker can sample fixed phase storage when ticks stop.
+A queued request times out after two seconds. A request already running
+finishes on the simulation thread and is never retried automatically.

@@ -1,0 +1,347 @@
+namespace companion
+
+// Only these game-thread callbacks may follow in-game pointers or call
+// the engine. All addresses and call signatures come from offsets.blood.
+priv extern service Engine {
+    @indirect fn scene(fp: u64, scene: u64) -> i32
+    @indirect fn player(fp: u64) -> u64
+    @indirect fn reset(fp: u64, player: u64, mut pos: Vector, mut rot: Vector)
+    @indirect fn request(fp: u64, scene: u64, group: i32, @ptr name: [u8]) -> i32
+    @indirect fn fade_finished(fp: u64, id: i32) -> i32
+    @indirect fn derive(fp: u64, cam: u64)
+    @indirect fn fov(fp: u64, matrices: u64, angle: f32)
+    @indirect fn camera(fp: u64, cam: u64, a: u32, b: u32)
+    @indirect fn hash(fp: u64, key: std.ffi.CStr) -> u32
+    @indirect fn intern(fp: u64, pool: u64, hash: u32, key: std.ffi.CStr, len: u64) -> u64
+    @indirect fn travel(fp: u64, travel: u64, mut text: u64) -> u8
+    @indirect fn release(fp: u64, mut text: u64)
+    @indirect fn dimension(fp: u64, logical: u8) -> u32
+    @indirect fn antialias(fp: u64) -> u32
+}
+
+@align(16) @repr(C) @derive(Copy)
+priv struct Vector { xyz: Vec3, w: f32 }
+
+@c_fn("ndb_camera_commit")
+priv fn camera_commit(cam: u64, a: u32, b: u32) {
+    provide { std.Unsafe } { provide { Win, Engine, Crt } {
+        let image = base()
+        let main_camera = cam == image + RVA_CAMERA && load<u64>(cam) == image + RVA_CAMERA_VTABLE &&
+            load<u64>(cam + MATRICES) != 0
+        if main_camera {
+            Win.lock(slot(CAMERA_LOCK))
+            let script = load<Script>(slot(SCRIPT_STATE))
+            if script.once != 0 {
+                let next = script
+                next.once = 0
+                store(slot(SCRIPT_STATE), next)
+            }
+            Win.unlock(slot(CAMERA_LOCK))
+            if script.locked != 0 || script.once != 0 {
+                let pose = Pose{}
+                let elapsed = (now() - script.start).to_f64() / hz().to_f64()
+                if camera(script.path, elapsed, mut pose) != 0 {
+                    store(cam + EYE, pose.eye)
+                    store(cam + TARGET, pose.target)
+                    store(cam + UP, pose.up)
+                    Engine.derive(image + CODE_DERIVE_ANGLES, cam)
+                    Engine.fov(image + CODE_SET_FOV, cam + MATRICES, pose.fov)
+                }
+            }
+        }
+        Engine.camera(image + CODE_CAMERA_COMMIT, cam, a, b)
+        Win.lock(slot(CAMERA_LOCK))
+        let state = load<CameraState>(slot(CAMERA_STATE))
+        state.commits += 1
+        state.tid = Win.tid()
+        if main_camera {
+            let matrices = load<u64>(cam + MATRICES)
+            if matrices != 0 {
+                state.pose = Pose { eye: load<Vec3>(cam + EYE), target: load<Vec3>(cam + TARGET),
+                                    up: load<Vec3>(cam + UP), fov: load<f32>(matrices + FOV_Y) }
+                state.pitch = load<f32>(cam + PITCH)
+                state.yaw = load<f32>(cam + YAW)
+                state.roll = load<f32>(cam + ROLL)
+                state.distance = load<f32>(cam + DISTANCE)
+                state.available = 1
+            }
+        }
+        store(slot(CAMERA_STATE), state)
+        Win.unlock(slot(CAMERA_LOCK))
+    } }
+}
+
+priv fn bit(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+priv fn same_name(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] { return false }
+        if a[i] == 0 { break }
+    }
+    true
+}
+
+// Also safe during loading on the socket thread. Read fixed storage only
+// and never dereference the phase object in this path.
+priv fn phase_status(image: u64, mut s: StateSnapshot) needs { std.Unsafe } {
+    s.scene_state = load<u32>(image + RVA_SCENE_STATE)
+    s.phase_state = load<u32>(image + RVA_PHASE_STATE)
+    s.pending = load<u32>(image + RVA_PHASE_PENDING)
+    s.fade_id = load<i32>(image + RVA_SCENE_FADE_ID)
+    s.phase = load<Phase>(image + RVA_CURRENT_PHASE)
+    let requested = load<Phase>(image + RVA_REQUESTED_PHASE)
+    s.loading = bit(s.scene_state != 1 || s.phase_state != 2 || s.phase.group != requested.group ||
+                    !same_name(s.phase.name, requested.name) || load<u64>(image + RVA_PHASE_OBJECT) == 0)
+    s.title = bit(s.phase.group == 0xf00)
+}
+
+priv fn controlled_player(image: u64) -> u64 needs { Engine, std.Unsafe } {
+    let player = Engine.player(image + CODE_CONTROLLED_PLAYER)
+    if player != 0 && load<u64>(player) == image + RVA_PLAYER_VTABLE { player } else { 0 }
+}
+
+priv fn sample_player(image: u64, mut s: StateSnapshot) needs { Engine, std.Unsafe } {
+    let actor = controlled_player(image)
+    s.has_player = bit(actor != 0)
+    if actor != 0 {
+        s.position = load<Vec3>(actor + POSITION)
+        s.yaw = load<f32>(actor + ROTATION + 4)
+        s.velocity = load<Vec3>(actor + VELOCITY)
+    }
+    let g = s.phase.group
+    s.gameplay = bit(s.loading == 0 && s.fading == 0 && s.title == 0 && actor != 0 &&
+                     (g == 0x100 || g == 0x200 || g == 0x300 || g == 0x400))
+}
+
+priv fn sample_scene(image: u64, mut s: StateSnapshot) needs { Engine, std.Unsafe } {
+    phase_status(image, mut s)
+    s.fading = bit(s.fade_id != -1 && Engine.fade_finished(image + CODE_FADE_FINISHED, s.fade_id) == 0)
+    let obj = load<u64>(image + RVA_PHASE_OBJECT)
+    if s.title != 0 && obj != 0 && load<u64>(obj) == image + RVA_TITLE_VTABLE && load<i32>(obj + 8) == 0xf00 {
+        s.title_state = load<i32>(obj + RVA_TITLE_CONTROLLER_OFFSET)
+        s.title_step = load<i32>(obj + RVA_TITLE_CONTROLLER_OFFSET + 4)
+    }
+    sample_player(image, mut s)
+    s.width = load<u32>(image + RVA_SETTINGS_WIDTH)
+    s.height = load<u32>(image + RVA_SETTINGS_HEIGHT)
+    s.aa = load<u32>(image + RVA_SETTINGS_AA)
+    s.smaa = load<u32>(image + RVA_SMAA)
+    if load<u64>(image + RVA_DEVICE) != 0 {
+        s.active_width = Engine.dimension(image + CODE_DEVICE_WIDTH, 0)
+        s.active_height = Engine.dimension(image + CODE_DEVICE_HEIGHT, 0)
+        s.active_aa = Engine.antialias(image + CODE_DEVICE_AA)
+    }
+}
+
+@repr(C) @derive(Copy)
+priv struct Mutation {
+    action: u32 = SCENE
+    group: i32 = 0
+    name: [u8; 32] = [0u8; 32]
+    transporter: u32 = 0
+    pin_player: u32 = 0
+    has_position: u32 = 0
+    has_yaw: u32 = 0
+    position: Vec3 = Vec3{}
+    yaw: f32 = 0.0
+}
+
+priv fn reset_pose(image: u64, player: u64, position: Vec3, yaw: f32) needs { Engine, std.Unsafe } {
+    let pos = Vector { xyz: position, w: load<f32>(player + POSITION + 12) }
+    let rot = Vector { xyz: load<Vec3>(player + ROTATION), w: load<f32>(player + ROTATION + 12) }
+    rot.xyz.y = yaw
+    Engine.reset(image + CODE_RESET_POSE, player, mut pos, mut rot)
+}
+
+priv fn teleport(image: u64, c: Mutation) -> u64 needs { Engine, std.Unsafe } {
+    let player = controlled_player(image)
+    if player == 0 { return c"controlled player unavailable".as_ptr() }
+    let yaw = if c.has_yaw != 0 { c.yaw } else { load<f32>(player + ROTATION + 4) }
+    reset_pose(image, player, c.position, yaw)
+    0
+}
+
+priv fn execute(image: u64, scene: u64, s: StateSnapshot, c: Mutation) -> u64 needs { Engine, Crt, std.Unsafe } {
+    if scene != image + RVA_SCENE || s.loading != 0 { return c"scene is transitioning".as_ptr() }
+    if c.action == TELEPORT { return teleport(image, c) }
+    if c.action == SCENE {
+        if Engine.request(image + CODE_REQUEST_SCENE, scene, c.group, c.name) != 0 { return 0 }
+        return c"scene request rejected".as_ptr()
+    }
+    if load<u64>(image + RVA_FAST_TRAVEL) != image + RVA_FAST_TRAVEL_VTABLE {
+        return c"invalid FastTravel object".as_ptr()
+    }
+    let key = transporter(c.transporter) ?? return c"invalid transporter index".as_ptr()
+    let hash = Engine.hash(image + CODE_HASH_TEXT, key)
+    let text = Engine.intern(image + CODE_INTERN_TEXT, image + RVA_STRING_POOL, hash, key, Crt.length(key))
+    if text == 0 { return c"could not intern transporter key".as_ptr() }
+    let accepted = Engine.travel(image + CODE_TRAVEL, image + RVA_FAST_TRAVEL, mut text)
+    Engine.release(image + CODE_RELEASE_TEXT, mut text)
+    if accepted != 0 { 0 } else { c"travel rejected".as_ptr() }
+}
+
+// Engine objects do not outlive a simulation tick. Only stable handles,
+// phase identity and the desired pose travel between calls.
+@repr(C) @derive(Copy)
+priv struct PlayerPin {
+    active: u32 = 0
+    handle: u32 = 0
+    hash: u32 = 0
+    group: i32 = 0
+    position: Vec3 = Vec3{}
+    yaw: f32 = 0.0
+}
+
+priv fn PlayerPin.update(mut p: PlayerPin, image: u64, scene: u64, mut s: StateSnapshot,
+                         requested: bool, c: Mutation) -> u64 needs { Engine, Crt, std.Unsafe } {
+    if requested { p.active = c.pin_player }
+    if p.active == 0 { return 0 }
+    p.active = 0 // stop on any failed precondition
+    if scene != image + RVA_SCENE { return c"scene mismatch".as_ptr() }
+    if s.loading != 0 { return c"scene loading".as_ptr() }
+    if s.fading != 0 { return c"scene fading".as_ptr() }
+    if s.gameplay == 0 { return c"not in gameplay".as_ptr() }
+    let player = controlled_player(image)
+    let current = load<u32>(image + RVA_PLAYER_HANDLE)
+    if player == 0 { return c"controlled player unavailable".as_ptr() }
+    if load<u32>(player + ACTION) == 0xd3 { return c"player in action 0xd3".as_ptr() }
+    if current == 0 { return c"player handle zero".as_ptr() }
+    if requested {
+        p.handle = current
+        p.hash = s.phase.hash
+        p.group = s.phase.group
+        p.position = if c.has_position != 0 { c.position } else { s.position }
+        p.yaw = if c.has_yaw != 0 { c.yaw } else { s.yaw }
+    }
+    if p.handle != current || p.hash != s.phase.hash || p.group != s.phase.group {
+        return c"player or phase changed".as_ptr()
+    }
+    let adjustment = pin(p.position, s.position, s.velocity, p.yaw, s.yaw)
+    if adjustment < 0 { return c"non-finite player pose".as_ptr() }
+    if adjustment == 2 {
+        reset_pose(image, player, p.position, p.yaw)
+        sample_player(image, mut s)
+    } else if adjustment == 1 {
+        store(player + POSITION, p.position)
+        store(player + ROTATION + 4, p.yaw)
+        store(player + VELOCITY, Vec3{})
+        sample_player(image, mut s)
+    }
+    s.stabilized = s.has_player
+    p.active = s.stabilized.to_u32()
+    if p.active != 0 { 0 } else { c"player lost after pose reset".as_ptr() }
+}
+
+@repr(C) @derive(Copy)
+priv struct Destination {
+    command: Mutation = Mutation{}
+    origin: Phase = Phase{}
+    gate: Arrival = Arrival{}
+}
+
+priv fn arrival_ready(mut d: Destination, s: StateSnapshot) -> bool {
+    if d.gate.expires == 0 { return false }
+    let changed = s.loading != 0 || s.phase.group != d.origin.group || !same_name(s.phase.name, d.origin.name)
+    let destination = s.phase.group == d.command.group && same_name(s.phase.name, d.command.name)
+    arrive(mut d.gate, s.timestamp, bit(changed).to_i32(), bit(d.command.action == TRAVEL).to_i32(),
+           bit(destination).to_i32(), s.gameplay.to_i32()) != 0
+}
+
+@repr(C) @derive(Copy)
+priv struct Simulation {
+    player: PlayerPin = PlayerPin{}
+    arrival: Destination = Destination{}
+}
+
+priv const IDLE: u32 = 0
+priv const QUEUED: u32 = 1
+priv const RUNNING: u32 = 2
+priv const DONE: u32 = 3
+
+@repr(C) @derive(Copy)
+priv struct Shared {
+    state: StateSnapshot = StateSnapshot{}
+    command: Mutation = Mutation{}
+    status: u32 = IDLE
+    failure: u64 = 0 // address of a static error message, or zero
+    result: StateSnapshot = StateSnapshot{}
+}
+
+priv fn Simulation.step(mut sim: Simulation, image: u64, scene: u64, mut s: StateSnapshot,
+                        claimed: bool, c: Mutation) -> u64 needs { Engine, Win, Crt, std.Unsafe } {
+    if claimed && c.action == STABILIZE {
+        if c.pin_player != 0 && sim.arrival.gate.expires != 0 && s.timestamp <= sim.arrival.gate.expires {
+            return c"arrival pending".as_ptr()
+        }
+        let reason = sim.player.update(image, scene, mut s, true, c)
+        if c.pin_player != 0 && s.stabilized == 0 {
+            if reason != 0 { return reason }
+            return c"cannot pin player outside stable gameplay".as_ptr()
+        }
+    } else if claimed {
+        sim.player = PlayerPin{}
+        let failure = execute(image, scene, s, c)
+        if failure != 0 { return failure }
+        sim.arrival = Destination{}
+        if c.action != TELEPORT && c.has_position != 0 {
+            sim.arrival = Destination { command: c, origin: s.phase, gate: Arrival { expires: s.timestamp + 30 * hz() } }
+        }
+        let updated = StateSnapshot { ticks: s.ticks, timestamp: s.timestamp, tid: s.tid, fps: s.fps }
+        sample_scene(image, mut updated)
+        s = updated
+        sim.arrival.gate.transitioned = s.loading.to_u32()
+    } else if arrival_ready(mut sim.arrival, s) {
+        if teleport(image, sim.arrival.command) == 0 { sample_player(image, mut s) }
+        sim.arrival = Destination{}
+    } else {
+        let _ = sim.player.update(image, scene, mut s, false, c)
+    }
+    0
+}
+
+priv fn tick(image: u64, scene: u64) needs { Engine, Win, Crt, std.Unsafe } {
+    let s = StateSnapshot { timestamp: now(), tid: Win.tid() }
+    Win.lock(slot(STATE_LOCK))
+    let shared = load<Shared>(slot(SHARED))
+    s.ticks = shared.state.ticks + 1
+    s.fps = shared.state.fps
+    if shared.state.timestamp != 0 && s.timestamp > shared.state.timestamp {
+        let rate = hz().to_f64() / (s.timestamp - shared.state.timestamp).to_f64()
+        s.fps = if s.fps != 0.0 { s.fps * 0.9 + rate * 0.1 } else { rate }
+    }
+    let claimed = shared.status == QUEUED
+    if claimed {
+        shared.status = RUNNING
+        store(slot(SHARED), shared)
+    }
+    Win.unlock(slot(STATE_LOCK))
+    sample_scene(image, mut s)
+    let sim = load<Simulation>(slot(SIMULATION))
+    let failure = sim.step(image, scene, mut s, claimed, shared.command)
+    store(slot(SIMULATION), sim)
+    Win.lock(slot(STATE_LOCK))
+    // Preserve requests received during the engine calls.
+    let next = load<Shared>(slot(SHARED))
+    next.state = s
+    if claimed {
+        next.failure = failure
+        next.result = s
+        next.status = DONE
+    }
+    store(slot(SHARED), next)
+    Win.unlock(slot(STATE_LOCK))
+    if claimed { Win.wake(slot(COMPLETED)) }
+}
+
+@c_fn("ndb_scene_tick")
+priv fn scene_tick(scene: u64) -> i32 {
+    provide { std.Unsafe } { provide { Win, Engine, Crt } {
+        let image = base()
+        let tls = load<u32>(slot(TLS_INDEX))
+        if Win.tls_get(tls) != 0 || Win.tls_set(tls, 1) == 0 { return Engine.scene(image + CODE_SCENE_TICK, scene) }
+        let result = Engine.scene(image + CODE_SCENE_TICK, scene)
+        tick(image, scene)
+        let _ = Win.tls_set(tls, 0)
+        result
+    } }
+}

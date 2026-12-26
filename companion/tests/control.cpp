@@ -4,14 +4,26 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <xinput.h>
 #endif
-#include "../src/control.hpp"
+#include "control.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <string>
+
+// Only the portable application shards are linked into this host test.
+// Treat every compiler trap as a failing process, including on malformed
+// input. The shipping Windows DLL uses the compiler's own trap routines.
+extern "C" {
+[[noreturn]] void __blood_trap_bounds(void*, uint64_t, uint64_t) { std::abort(); }
+[[noreturn]] void __blood_trap_bounds_check(void*) { std::abort(); }
+[[noreturn]] void __blood_trap_integer_overflow(void*) { std::abort(); }
+[[noreturn]] void __blood_trap_division_by_zero(void*) { std::abort(); }
+}
 
 using namespace ndb::control;
 using std::string;
@@ -95,6 +107,14 @@ int main() {
     assert(proxy);
     auto fn = GetProcAddress(proxy, "XInputGetState");
     assert(fn && fn == GetProcAddress(proxy, MAKEINTRESOURCEA(2)));
+    // Exercise lazy resolution on the test thread with an out-of-range
+    // pad index. No controller is required in this disposable prefix.
+    decltype(&XInputGetState) getState;
+    static_assert(sizeof(getState) == sizeof(fn));
+    std::memcpy(&getState, &fn, sizeof(getState));
+    XINPUT_STATE state{};
+    assert(getState(4, &state) != ERROR_SUCCESS);
+    assert(getState(4, &state) != ERROR_SUCCESS);
     assert(FreeLibrary(proxy));
 #endif
     replies();
@@ -164,4 +184,27 @@ int main() {
     assert(!ndb_arrive(&gate, 3, 0, 1, 0, 1));
     assert(ndb_arrive(&gate, 4, 0, 1, 0, 1));
     assert(!ndb_arrive(&gate, 101, 0, 1, 0, 1) && !gate.expires);
+#ifdef _WIN32
+    // This small synthetic PE must fail validation before any socket or
+    // in-process patch. Keep the module loaded until the test process exits.
+    assert(SetEnvironmentVariableA("DEVBENCH_CTRL_LOG", "guard.log"));
+    assert(SetEnvironmentVariableA("DEVBENCH_ENABLE", "1"));
+    assert(LoadLibraryA(".\\devbench-test.dll"));
+    for (unsigned attempt = 0; attempt < 200; ++attempt) {
+        HANDLE file = CreateFileA("guard.log", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            char log[256]{};
+            DWORD n = 0;
+            assert(ReadFile(file, log, sizeof(log), &n, nullptr));
+            assert(CloseHandle(file));
+            if (n) {
+                assert(string(log, n) == "[devbench] unsupported host image, hooks disabled\n");
+                return 0;
+            }
+        }
+        Sleep(10);
+    }
+    assert(false && "companion did not reject the unsupported test host");
+#endif
 }

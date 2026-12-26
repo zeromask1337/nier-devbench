@@ -4,7 +4,24 @@ Package {
     entry: "companion.main"
     ffi: Ffi {
         symbols: [
-            "ndb_*", "sin", "cos", "hypot", "remainderf",
+            "ndb_*", "@indirect", "AcquireSRWLockExclusive", "CloseHandle",
+            "CreateFileA", "CreateThread", "CreateToolhelp32Snapshot", "DllMain",
+            "FlushInstructionCache", "FreeLibrary", "GetCurrentProcess", "GetCurrentProcessId",
+            "GetCurrentThreadId", "GetEnvironmentVariableA", "GetLastError", "GetModuleHandleA",
+            "GetModuleHandleExA", "GetProcAddress", "GetProcessHeap", "GetProcessIdOfThread",
+            "GetStdHandle", "GetSystemDirectoryA", "GetTickCount64", "HeapAlloc",
+            "HeapFree", "HeapReAlloc", "InitOnceExecuteOnce", "LoadLibraryA",
+            "OpenThread", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReleaseSRWLockExclusive",
+            "ResumeThread", "Sleep", "SleepConditionVariableSRW", "SuspendThread",
+            "Thread32First", "Thread32Next", "TlsAlloc", "TlsFree",
+            "TlsGetValue", "TlsSetValue", "VirtualAlloc", "VirtualFree",
+            "VirtualProtect", "VirtualQuery", "WSACleanup", "WSAStartup",
+            "WakeConditionVariable", "WriteFile", "XInputEnable", "XInputGetAudioDeviceIds",
+            "XInputGetBatteryInformation", "XInputGetCapabilities", "XInputGetKeystroke", "XInputGetState",
+            "XInputSetState", "accept", "bind", "closesocket",
+            "cos", "hypot", "listen", "memcmp",
+            "recv", "remainderf", "send", "setsockopt",
+            "sin", "socket", "strlen",
         ]
         linux: Link { libs: ["m"] }
     }

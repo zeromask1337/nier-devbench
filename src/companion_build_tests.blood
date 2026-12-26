@@ -25,7 +25,10 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
     provide { std.sys.Host } {
         let root = cli_paths().project
         let dev = std.sys.Env.var("DEV") ?? "/home/flippy/.cache/na-render.r0A5gU24/dev"
-        if !companion_which("x86_64-w64-mingw32-g++", "$dev/usr/bin") || !companion_which("llvm-readobj", "") {
+        let wine = std.sys.Env.var("DEVBENCH_TEST_WINE") ?? ""
+        if !companion_which("x86_64-w64-mingw32-gcc", "$dev/usr/bin") || !companion_which("llvm-readobj", "") {
+            // An explicit Windows test must never silently skip the toolchain.
+            assert wine.is_empty()
             return
         }
         let build = std.sys.command(std.path.join(root, "companion/build.sh"))
@@ -35,8 +38,13 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         let out = std.sys.Process.run_status(build)?
         let combined = "${out.stdout}\n${out.stderr}"
         let lower = to_lower_ascii(combined)
-        assert out.status == .Code { code: 0 }
-        assert !lower.contains("warning:") && !lower.contains("error:")
+        if out.status != (.Code { code: 0 }) || lower.contains("warning:") || lower.contains("error:") {
+            std.sys.Stdio.eprintln("Companion build failed with ${std.text.show(out.status)}\n$combined")
+            assert false
+        }
+        if !wine.is_empty() {
+            assert combined.contains("Windows companion callbacks and DLL load passed")
+        }
 
         // 1. x64 DLL, NX-compat, zero RWX sections
         let headers = companion_readobj(root, ["--file-headers", "--sections"])?
@@ -95,6 +103,11 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
 
         // 3. Standalone Win32 imports only (no libstdc++/libgcc/libwinpthread/xinput)
         let imports = companion_readobj(root, ["--coff-imports"])?
+        assert !imports.contains("SetUnhandledExceptionFilter")
+        assert !imports.contains("SetThreadStackGuarantee")
+        assert imports.contains("InitOnceExecuteOnce")
+        assert imports.contains("SleepConditionVariableSRW")
+        assert imports.contains("WSAStartup")
         let libs = Set.new<str>()
         for line in imports.lines() {
             let t = line.trim()

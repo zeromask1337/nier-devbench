@@ -1,0 +1,90 @@
+namespace companion
+
+// Resolve the real XInput only on first use, outside DllMain. Publish all
+// seven addresses together with INIT_ONCE, including negative results.
+@c_fn("ndb_load_proxy")
+priv fn load_proxy(_once: u64, _argument: u64, _context: u64) -> i32 {
+    provide { std.Unsafe } { provide { Win } {
+        let path = [0u8; 260]
+        let suffix = b"\\xinput1_4.dll\0"
+        let n = Win.system_dir(mut path, 260).to_u64()
+        if n == 0 || n > path.len() - suffix.len() { return 1 }
+        for i in 0..suffix.len() { path[n + i] = suffix[i] }
+        let module = Win.load(path)
+        if module == 0 { return 1 }
+        if module == load<u64>(slot(SELF)) {
+            let _ = Win.unload(module)
+            return 1
+        }
+        let names = [c"XInputGetState", c"XInputSetState", c"XInputGetCapabilities",
+                     c"XInputEnable", c"XInputGetBatteryInformation", c"XInputGetKeystroke",
+                     c"XInputGetAudioDeviceIds"]
+        for i in 0..names.len() {
+            store(slot(INPUT_FUNCTIONS + i * 8), Win.proc(module, names[i]))
+        }
+        1
+    } }
+}
+
+priv fn resolve(index: u64) -> u64 needs { Win, std.Unsafe } {
+    if Win.once(slot(INPUT_ONCE), Win.proxy().raw(), 0, 0) == 0 { return 0 }
+    load<u64>(slot(INPUT_FUNCTIONS + 8 * index))
+}
+
+priv const DISCONNECTED: u32 = 1167
+
+@c_fn("XInputGetState")
+pub fn get_state(index: u32, state: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let fp = resolve(0)
+        if fp == 0 { DISCONNECTED } else { Win.input(fp, index, state) }
+    } }
+}
+
+@c_fn("XInputSetState")
+pub fn set_state(index: u32, vibration: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let fp = resolve(1)
+        if fp == 0 { DISCONNECTED } else { Win.input(fp, index, vibration) }
+    } }
+}
+
+@c_fn("XInputGetCapabilities")
+pub fn capabilities(index: u32, flags: u32, caps: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let fp = resolve(2)
+        if fp == 0 { DISCONNECTED } else { Win.options(fp, index, flags, caps) }
+    } }
+}
+
+@c_fn("XInputEnable")
+pub fn enable(enabled: i32) {
+    provide { std.Unsafe } { provide { Win } {
+        let fp = resolve(3)
+        if fp != 0 { Win.enable(fp, enabled) }
+    } }
+}
+
+@c_fn("XInputGetBatteryInformation")
+pub fn battery(index: u32, kind: u8, data: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let fp = resolve(4)
+        if fp == 0 { DISCONNECTED } else { Win.battery(fp, index, kind, data) }
+    } }
+}
+
+@c_fn("XInputGetKeystroke")
+pub fn keystroke(index: u32, flags: u32, data: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let fp = resolve(5)
+        if fp == 0 { DISCONNECTED } else { Win.options(fp, index, flags, data) }
+    } }
+}
+
+@c_fn("XInputGetAudioDeviceIds")
+pub fn audio(index: u32, render: u64, nr: u64, capture: u64, nc: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let fp = resolve(6)
+        if fp == 0 { DISCONNECTED } else { Win.audio(fp, index, render, nr, capture, nc) }
+    } }
+}

@@ -1,0 +1,102 @@
+namespace companion
+
+test "x64 wire, Windows API and shared storage layouts stay compatible" {
+    assert std.mem.size_of<Region>() == 48
+    assert std.mem.size_of<ThreadEntry>() == 28
+    assert std.mem.size_of<Address>() == 16
+    assert std.mem.size_of<Vector>() == 16 && std.mem.align_of<Vector>() == 16
+    assert std.mem.size_of<Phase>() == PHASE_SIZE
+    assert std.mem.size_of<Vec3>() == 12 && std.mem.size_of<Pose>() == 40
+    assert std.mem.size_of<StateSnapshot>() == 160 && std.mem.size_of<CameraState>() == 72
+    assert std.mem.size_of<Script>() == 96 && std.mem.size_of<Response>() == 336
+    assert std.mem.size_of<Message>() == 8200 && std.mem.size_of<Field>() == 40
+    assert std.mem.size_of<Request>() == 136
+    assert INPUT_FUNCTIONS + 7 * 8 <= HOOKS
+    assert HOOKS + std.mem.size_of<Hooks>() <= CAMERA_STATE
+    assert CAMERA_STATE + std.mem.size_of<CameraState>() <= SCRIPT_STATE
+    assert SCRIPT_STATE + std.mem.size_of<Script>() <= SHARED
+    assert SHARED + std.mem.size_of<Shared>() <= SIMULATION
+    assert SIMULATION + std.mem.size_of<Simulation>() <= 4096
+}
+
+test "socket port must be exact, nonzero and fit the WinSock field" {
+    assert parse_port(b"1") == 1 && parse_port(b"017920") == 17920
+    assert parse_port(b"65535") == 65535
+    assert parse_port(b"65536") == 0 && parse_port(b"4294967297") == 0
+    assert parse_port(b"0") == 0 && parse_port(b"") == 0
+    assert parse_port(b"+1") == 0 && parse_port(b" 1") == 0 && parse_port(b"1 ") == 0
+}
+
+test "queued scene names own a bounded NUL-terminated copy of the input" {
+    let c = Mutation{}
+    let req = Request { command: SCENE, group: 0x100, name: Span { start: 1, end: 4 } }
+    let bytes = [34u8, 97, 47, 98, 34]
+    assert mutation(req, bytes, mut c) == 0
+    bytes[1] = 0
+    assert c.group == 0x100 && c.name[..4] == b"a/b\0"
+    req.name.end = 1
+    assert mutation(req, bytes, mut c) != 0
+    req.name.end = 6
+    assert mutation(req, bytes, mut c) != 0
+    req.name.end = 33
+    assert mutation(req, [97u8; 33], mut c) != 0
+    req.name.end = 32
+    assert mutation(req, [97u8; 33], mut c) == 0 && c.name[30] == 97 && c.name[31] == 0
+    req.command = TRAVEL
+    req.transporter = 23
+    assert mutation(req, bytes, mut c) != 0
+    req.transporter = 22
+    assert mutation(req, bytes, mut c) == 0 && c.transporter == 22
+}
+
+test "arrival treats phase names as bounded C names and distinguishes the phase group" {
+    let d = Destination { command: Mutation { group: 0x100 }, gate: Arrival { expires: 10 } }
+    let s = StateSnapshot { timestamp: 1, loading: 0, gameplay: 1 }
+    s.phase.group = 0x200
+    assert !arrival_ready(mut d, s) && d.gate.stable == 0
+    s.phase.group = 0x100
+    s.phase.name[2] = 97 // past the terminator
+    assert !arrival_ready(mut d, s) && d.gate.stable == 1
+    s.phase.name[0] = 97
+    assert !arrival_ready(mut d, s) && d.gate.stable == 0
+    d.command.action = TRAVEL
+    d.gate = Arrival { expires: 10 }
+    d.origin = s.phase
+    assert !arrival_ready(mut d, s) && d.gate.transitioned == 0
+    s.loading = 1
+    s.gameplay = 0
+    assert !arrival_ready(mut d, s) && d.gate.transitioned == 1
+    s.loading = 0
+    s.gameplay = 1
+    assert !arrival_ready(mut d, s) && !arrival_ready(mut d, s) && arrival_ready(mut d, s)
+}
+
+test "wire decimals preserve exact integers, signs, and shortest scientific exponents" {
+    let r = Response { command: TELEPORT }
+    let out = Message{}
+    r.state.position = Vec3 { x: 0.0001, y: 1e-8, z: 1e6 }
+    r.state.yaw = 123456792.0
+    let n = reply(r, [], mut out)
+    assert out.data[..n] == b"{\"ok\":true,\"player_pos\":[1e-04,1e-08,1e+06],\"player_rot_y\":123456792}\n"
+    r.state.position = Vec3 { x: -0.0, y: 0.001, z: 10000.0 }
+    r.state.yaw = 3.4028235e+38
+    let m = reply(r, [], mut out)
+    assert out.data[..m] == b"{\"ok\":true,\"player_pos\":[-0,0.001,10000],\"player_rot_y\":3.4028235e+38}\n"
+}
+
+test "wire parser rejects nonzero underflow, overflow and malformed numeric fields" {
+    provide { Crt } {
+        let fields = [Field{}; 4]
+        let req = Request{}
+        for value in [b"1e-4000", b"1e+4000"] {
+            let bytes = [0u8; 64]
+            let i = 0u64
+            for b in b"{\"cmd\":\"ping\",\"v\":" { bytes[i] = b; i += 1 }
+            for b in value { bytes[i] = b; i += 1 }
+            bytes[i] = '}'
+            assert decode(mut bytes[..i + 1], mut fields, mut req).is_some()
+            bytes[i - 7] = '0'
+            assert decode(mut bytes[..i + 1], mut fields, mut req).is_none()
+        }
+    }
+}

@@ -1,7 +1,7 @@
 namespace companion
 
 test "camera paths preserve the reference pose and elapsed phase" {
-    provide { Math } {
+    provide { Crt } {
         let baseline = Pose { eye: Vec3 { z: -4.0 }, fov: 1.0 }
         let p = Pose{}
         let path = Path { baseline, mode: ORBIT }
@@ -25,7 +25,7 @@ test "camera paths preserve the reference pose and elapsed phase" {
 }
 
 test "a rejected camera transition retains the previous locked path" {
-    provide { Math } {
+    provide { Crt } {
         let old = Script { locked: 1, start: 5 }
         old.path.baseline = Pose { eye: Vec3 { z: -2.0 }, fov: 1.0 }
         let req = Request { command: CAMERA_MOTION, lock: 1 }
@@ -39,7 +39,7 @@ test "a rejected camera transition retains the previous locked path" {
 }
 
 test "stabilization ignores tiny drift and catches non-finite state" {
-    provide { Math } {
+    provide { Crt } {
         let origin = Vec3{}
         assert pin(Vec3 { x: 0.05 }, origin, origin, std.f32.TAU, 0.0) == 0
         assert pin(Vec3 { x: 0.35 }, origin, origin, 0.0, 0.0) == 1

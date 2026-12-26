@@ -36,13 +36,6 @@ pub struct Request {
     path: Path = Path{}
 }
 
-extern service Wire {
-    // Reuse the C++ standard library's locale-independent decimal conversion
-    // and the adapter's table of static engine key strings.
-    fn decimal(token: [u8]) -> f64 = "ndb_decimal"
-    fn travel_id(name: [u8]) -> u32 = "ndb_travel_id"
-}
-
 @derive(Copy)
 priv struct BadRequest { message: std.ffi.CStr }
 priv fn bad(message: std.ffi.CStr) -> BadRequest { BadRequest { message } }
@@ -105,7 +98,7 @@ priv fn digits(data: [u8], mut i: u64) fails { BadRequest } {
     if i == start { fail bad(c"expected digits") }
 }
 
-priv fn number(data: [u8], mut i: u64) -> f64 needs { Wire } fails { BadRequest } {
+priv fn number(data: [u8], mut i: u64) -> f64 fails { BadRequest } {
     space(data, mut i)
     let start = i
     if i < data.len() && data[i] == 45 { i += 1 }
@@ -120,7 +113,14 @@ priv fn number(data: [u8], mut i: u64) -> f64 needs { Wire } fails { BadRequest 
         digits(data, mut i)?
     }
     if start >= i || i > data.len() { fail bad(c"invalid number") }
-    let n = Wire.decimal(data[start..i])
+    let n = std.num.parse_f64_bytes(data[start..i]) ?? fail bad(c"invalid number")
+    // from_chars rejected underflow as well as overflow.
+    if n == 0.0 {
+        for c in data[start..i] {
+            if c == 'e' || c == 'E' { break }
+            if c >= '1' && c <= '9' { fail bad(c"invalid number") }
+        }
+    }
     if !std.f64.is_finite(n) { fail bad(c"invalid number") }
     n
 }
@@ -130,7 +130,7 @@ priv fn scalar(n: f64) -> f32 fails { BadRequest } {
     n.to_f32()
 }
 
-priv fn field(mut data: [u8], mut i: u64) -> Field needs { Wire } fails { BadRequest } {
+priv fn field(mut data: [u8], mut i: u64) -> Field fails { BadRequest } {
     let key = quoted(mut data, mut i)?
     require(data, mut i, 58)?
     space(data, mut i)
@@ -162,7 +162,7 @@ priv fn matches(data: [u8], span: Span, value: [u8]) -> bool {
     a <= b && b <= data.len() && data[a..b] == value
 }
 
-priv fn parse(mut data: [u8], mut fields: [Field]) -> u64 needs { Wire } fails { BadRequest } {
+priv fn parse(mut data: [u8], mut fields: [Field]) -> u64 fails { BadRequest } {
     let i = 0u64
     let n = 0u64
     require(data, mut i, 123)?
@@ -211,15 +211,19 @@ priv fn decimal(f: Field, fallback: f64) -> f64 fails { BadRequest } {
     scalar(if f.kind == 0 { fallback } else { check(f, NUMBER)?.number })?.to_f64()
 }
 
-priv fn travel_key(data: [u8], f: Field) -> u32 needs { Wire } fails { BadRequest } {
+priv fn travel_key(data: [u8], f: Field) -> u32 needs { Crt } fails { BadRequest } {
     let name = check(f, TEXT)?.text
     let a = name.start.to_u64()
     let b = name.end.to_u64()
     if a > b || b > data.len() { fail bad(c"invalid JSON") }
-    Wire.travel_id(data[a..b])
+    for i in 1..23u32 {
+        let key = transporter(i) ?? continue
+        if Crt.length(key) == b - a && Crt.compare(key, data[a..b], b - a) == 0 { return i }
+    }
+    0
 }
 
-priv fn travel(data: [u8], id: Field, key: Field) -> u32 needs { Wire } fails { BadRequest } {
+priv fn travel(data: [u8], id: Field, key: Field) -> u32 needs { Crt } fails { BadRequest } {
     let index = 0u32
     if id.kind == NUMBER {
         if id.number < 1.0 || id.number > 22.0 || id.number != std.f64.trunc(id.number) {
@@ -239,7 +243,7 @@ priv fn travel(data: [u8], id: Field, key: Field) -> u32 needs { Wire } fails { 
     index
 }
 
-// These IDs are the wire-to-adapter ABI, independent of engine enumeration.
+// The wire protocol command IDs are fixed, independent of engine enumeration.
 priv const PING: u32 = 0
 priv const STATE: u32 = 1
 priv const SCENE: u32 = 2
@@ -251,7 +255,7 @@ priv const CAMERA_UNLOCK: u32 = 7
 priv const CAMERA_SET: u32 = 8
 priv const CAMERA_MOTION: u32 = 9
 
-priv fn command(data: [u8], fields: [Field]) -> Request needs { Wire } fails { BadRequest } {
+priv fn command(data: [u8], fields: [Field]) -> Request needs { Crt } fails { BadRequest } {
     let cmd = check(lookup(data, fields, b"cmd"), TEXT)?.text
     if matches(data, cmd, b"ping") { return Request { command: PING } }
     if matches(data, cmd, b"state") { return Request { command: STATE } }
@@ -341,10 +345,39 @@ priv fn command(data: [u8], fields: [Field]) -> Request needs { Wire } fails { B
     req
 }
 
-@c_fn("ndb_decode", signal_safe: true)
-pub fn decode(mut data: [u8], mut fields: [Field], mut dst: Request) -> Option<std.ffi.CStr> needs { Wire } {
+pub fn decode(mut data: [u8], mut fields: [Field], mut dst: Request) -> Option<std.ffi.CStr> needs { Crt } {
     if data.len() >= 8192 { return .Some(c"missing newline or oversized request") }
     let n = parse(mut data, mut fields) catch { e => return .Some(e.message) }
     dst = command(data, fields[0..n]) catch { e => return .Some(e.message) }
     .None
+}
+
+// Hashing and interning happen on the simulation thread. These are
+// permanent, NUL-terminated keys, never pointers into a request buffer.
+priv fn transporter(index: u32) -> Option<std.ffi.CStr> {
+    match index {
+        1 => .Some(c"ft_BK"),
+        2 => .Some(c"ft_RC"),
+        3 => .Some(c"ft_CC"),
+        4 => .Some(c"ft_CRb"),
+        5 => .Some(c"ft_CS"),
+        6 => .Some(c"ft_DC"),
+        7 => .Some(c"ft_DI"),
+        8 => .Some(c"ft_DO"),
+        9 => .Some(c"ft_DD"),
+        10 => .Some(c"ft_AP"),
+        11 => .Some(c"ft_AP_C"),
+        12 => .Some(c"ft_AP_T2"),
+        13 => .Some(c"ft_AP_T"),
+        14 => .Some(c"ft_PV"),
+        15 => .Some(c"ft_FC"),
+        16 => .Some(c"ft_FC2"),
+        17 => .Some(c"ft_FC3"),
+        18 => .Some(c"ft_RME"),
+        19 => .Some(c"ft_RMI2"),
+        20 => .Some(c"ft_RMI"),
+        21 => .Some(c"ft_SC"),
+        22 => .Some(c"ft_AS"),
+        _ => .None,
+    }
 }

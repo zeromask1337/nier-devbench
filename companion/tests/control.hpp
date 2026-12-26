@@ -1,8 +1,8 @@
 #pragma once
 
-// The portable companion/core package and its native adapter share this ABI.
+// Independent ABI mirror used only by the cross-language smoke test.
 // No game pointers, C++ containers or allocation ownership cross the boundary.
-#include "offsets.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -81,7 +81,7 @@ struct StateSnapshot {
     int64_t ticks = 0, timestamp = 0;
     double fps = 0;
     uint32_t tid = 0;
-    offsets::Phase phase{};
+    struct Phase { int32_t group; uint32_t hash; char name[32]; } phase{};
     uint32_t phaseState = 0, sceneState = 0, pending = 0;
     int32_t fadeId = -1;
     bool loading = true, fading = false, gameplay = false, title = false, hasPlayer = false;

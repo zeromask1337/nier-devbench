@@ -3,20 +3,64 @@ namespace companion
 // Blood emits Windows IR from a program entry. Root the C callbacks here.
 // Only the named callbacks and their dependencies are linked into the DLL.
 pub fn main() {
-    provide { Math, Wire, Numbers } {
+    let _ = dll_main(0, 0, 0)
+    let _ = initialize(0)
+    let _ = scene_tick(0)
+    camera_commit(0, 0, 0)
+    let _ = load_proxy(0, 0, 0)
+    let _ = get_state(0, 0)
+    let _ = set_state(0, 0)
+    let _ = capabilities(0, 0, 0)
+    enable(0)
+    let _ = battery(0, 0, 0)
+    let _ = keystroke(0, 0, 0)
+    let _ = audio(0, 0, 0, 0, 0)
+    provide { Crt } {
         let path = Path{}
         let pose = Pose{}
-        let _ = camera(path, 0.0, mut pose)
-        let _ = pin(pose.eye, pose.target, pose.up, 0.0, 0.0)
+        let _ = abi_camera(path, 0.0, mut pose)
+        let _ = abi_pin(pose.eye, pose.target, pose.up, 0.0, 0.0)
         let line = [0u8]
         let fields = [Field{}]
         let req = Request{}
-        let _ = decode(mut line, mut fields, mut req)
+        let _ = abi_decode(mut line, mut fields, mut req)
         let script = Script{}
-        let _ = change_camera(req, pose, 0, 0.0, mut script)
+        let _ = abi_change_camera(req, pose, 0, 0.0, mut script)
         let message = Message{}
-        let _ = reply(Response{}, [], mut message)
+        let _ = abi_reply(Response{}, [], mut message)
         let gate = Arrival{}
-        let _ = arrive(mut gate, 0, 0, 0, 0, 0)
+        let _ = abi_arrive(mut gate, 0, 0, 0, 0, 0)
     }
+}
+
+// Independent ABI fixtures call these entry points. They do not appear in the DLL.
+@c_fn("ndb_decode", signal_safe: true)
+pub fn abi_decode(mut data: [u8], mut fields: [Field], mut dst: Request) -> Option<std.ffi.CStr> needs { Crt } {
+    decode(mut data, mut fields, mut dst)
+}
+
+@c_fn("ndb_reply", signal_safe: true)
+pub fn abi_reply(r: Response, err: [u8], mut w: Message) -> u64 {
+    reply(r, err, mut w)
+}
+
+@c_fn("ndb_camera", signal_safe: true)
+pub fn abi_camera(script: Path, seconds: f64, mut p: Pose) -> i32 needs { Crt } {
+    camera(script, seconds, mut p)
+}
+
+@c_fn("ndb_change_camera", signal_safe: true)
+pub fn abi_change_camera(req: Request, live: Pose, available: i32, elapsed: f64, mut script: Script)
+    -> Option<std.ffi.CStr> needs { Crt } {
+    change_camera(req, live, available, elapsed, mut script)
+}
+
+@c_fn("ndb_arrive", signal_safe: true)
+pub fn abi_arrive(mut gate: Arrival, now: i64, left_origin: i32, travel: i32, at_target: i32, playing: i32) -> i32 {
+    arrive(mut gate, now, left_origin, travel, at_target, playing)
+}
+
+@c_fn("ndb_pin", signal_safe: true)
+pub fn abi_pin(target: Vec3, position: Vec3, velocity: Vec3, yaw: f32, current: f32) -> i32 needs { Crt } {
+    pin(target, position, velocity, yaw, current)
 }
