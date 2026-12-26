@@ -364,6 +364,7 @@ struct StateSnapshot {
     u32 phaseState = 0, sceneState = 0, pending = 0;
     i32 fadeId = -1;
     bool loading = true, fading = false, gameplay = false, title = false, hasPlayer = false;
+    bool stabilized = false;
     i32 titleState = -1, titleStep = -1;
     Vec3 position{}, velocity{};
     float yaw = 0;
@@ -427,27 +428,89 @@ void sampleScene(StateSnapshot& s) {
     }
 }
 
-enum class Action { Scene, Travel, Teleport };
+enum class Action { Scene, Travel, Teleport, Stabilize };
 struct Mutation {
     Action action = Action::Scene;
     i32 group = 0;
     char name[32]{};
     const char* key = nullptr;
+    bool pinPlayer = false;
     bool hasPosition = false, hasYaw = false;
     Vec3 position{};
     float yaw = 0;
 };
 
+void resetPose(PlayerPrefix* player, Vec3 position, float yaw) {
+    alignas(16) Vec4 pos = player->position;
+    alignas(16) Vec4 rot = player->rotation;
+    writeXYZ(pos, position);
+    rot.y = yaw;
+    engine<abi::ResetPose>(code::resetPose)(player, &pos, &rot);
+}
+
 const char* teleport(const Mutation& command) {
     auto player = controlledPlayer();
     if (!player) return "controlled player unavailable";
-    alignas(16) Vec4 pos = player->position;
-    alignas(16) Vec4 rot = player->rotation;
-    writeXYZ(pos, command.position);
-    if (command.hasYaw) rot.y = command.yaw;
-    engine<abi::ResetPose>(code::resetPose)(player, &pos, &rot);
+    resetPose(player, command.position, command.hasYaw ? command.yaw : player->rotation.y);
     return nullptr;
 }
+
+// Simulation-thread only. Never carry a behavior pointer across ticks or
+// apply an old destination to a replacement actor or a different phase.
+struct PlayerPin {
+    bool active = false;
+    u32 handle = 0, phaseHash = 0;
+    i32 group = 0;
+    Vec3 position{};
+    float yaw = 0;
+
+    void update(ScenePrefix* scene, StateSnapshot& s, const Mutation* request) {
+        if (request) active = request->pinPlayer;
+        if (!active) return;
+        if (scene != &at<ScenePrefix>(rva::scene) || !s.gameplay || s.loading || s.fading || s.pending) {
+            active = false;
+            return;
+        }
+        auto player = controlledPlayer();
+        const auto current = at<u32>(rva::playerHandle);
+        if (!player || player->action == 0xd3 || !current) {
+            active = false;
+            return;
+        }
+        if (request) {
+            handle = current;
+            phaseHash = s.phase.hash;
+            group = s.phase.group;
+            position = request->hasPosition ? request->position : s.position;
+            yaw = request->hasYaw ? request->yaw : s.yaw;
+        }
+        if (handle != current || phaseHash != s.phase.hash || group != s.phase.group) {
+            active = false;
+            return;
+        }
+        const float dx = position.x - s.position.x, dy = position.y - s.position.y;
+        const float dz = position.z - s.position.z;
+        const float distance2 = dx*dx + dy*dy + dz*dz;
+        const float delta = std::remainder(yaw - s.yaw, float(2 * pi));
+        const Vec3 v = s.velocity;
+        const float speed2 = v.x*v.x + v.y*v.y + v.z*v.z;
+        if (!std::isfinite(distance2) || !std::isfinite(delta) || !std::isfinite(speed2)) {
+            active = false;
+            return;
+        }
+        // Only a substantial displacement warrants resetting position history.
+        if (distance2 > .35f * .35f) {
+            resetPose(player, position, yaw);
+            samplePlayer(s);
+        } else if (distance2 > .05f * .05f || std::abs(delta) > .02f || speed2 > .01f * .01f) {
+            writeXYZ(player->position, position);
+            player->rotation.y = yaw;
+            writeXYZ(player->localVelocity, {});
+            samplePlayer(s);
+        }
+        s.stabilized = active = s.hasPlayer;
+    }
+};
 
 const char* execute(ScenePrefix* scene, const StateSnapshot& state, const Mutation& command) {
     if (scene != &at<ScenePrefix>(rva::scene) || state.loading) return "scene is transitioning";
@@ -522,8 +585,17 @@ i32 hookSceneTick(ScenePrefix* scene) {
     }
     sampleScene(s);
     static Arrival arrival; // owned exclusively by the simulation thread
+    static PlayerPin pin;
     const char* failure = nullptr;
-    if (claimed) {
+    if (claimed && command.action == Action::Stabilize) {
+        if (command.pinPlayer && arrival.expires && s.timestamp <= arrival.expires) {
+            failure = "arrival pending";
+        } else {
+            pin.update(scene, s, &command);
+            if (command.pinPlayer && !s.stabilized) failure = "cannot pin player outside stable gameplay";
+        }
+    } else if (claimed) {
+        pin = {}; // release before any warp, fast travel or direct teleport
         failure = execute(scene, s, command);
         if (!failure) {
             arrival = {};
@@ -542,6 +614,8 @@ i32 hookSceneTick(ScenePrefix* scene) {
     } else if (arrival.ready(s)) {
         if (!teleport(arrival.command)) samplePlayer(s);
         arrival = {};
+    } else {
+        pin.update(scene, s, nullptr);
     }
     {
         std::lock_guard lock(g_stateLock);
@@ -573,11 +647,26 @@ string submit(const Mutation& command) {
     lock.unlock();
     if (command.action == Action::Teleport)
         return Reply().add("player_pos", result.position).add("player_rot_y", result.yaw).finish();
+    if (command.action == Action::Stabilize)
+        return Reply().add("stabilized", result.stabilized).add("enemy_ai_frozen", false)
+            .add("player_pos", result.position).add("player_rot_y", result.yaw).finish();
     return Reply().add("submitted", 1).finish();
 }
 
 Mutation parseMutation(const string& cmd, const Fields& args) {
     Mutation m;
+    if (cmd == "stabilize") {
+        m.action = Action::Stabilize;
+        const bool enabled = get<bool>(args, "enabled");
+        m.pinPlayer = get<bool>(args, "pin_player", true) && enabled;
+        // Validate the request, but no global enemy-only gate has been verified.
+        (void)get<bool>(args, "freeze_enemies", true);
+        m.hasPosition = args.count("pos");
+        if (m.hasPosition) m.position = get<Vec3>(args, "pos");
+        m.hasYaw = args.count("rot_y");
+        if (m.hasYaw) m.yaw = scalar(get<double>(args, "rot_y"));
+        return m;
+    }
     if (cmd == "teleport") {
         m.action = Action::Teleport;
         m.position = {scalar(get<double>(args, "x")), scalar(get<double>(args, "y")),
@@ -706,7 +795,7 @@ string telemetry(bool ping) {
         i32 cachedFade = s.fadeId;
         phaseStatus(s);
         if (s.fadeId != cachedFade) s.fading = false; // no engine lookup on this thread
-        s.gameplay = s.hasPlayer = false;
+        s.gameplay = s.hasPlayer = s.stabilized = false;
         s.titleState = s.titleStep = -1;
         s.position = s.velocity = {};
         s.yaw = 0;
@@ -720,6 +809,7 @@ string telemetry(bool ping) {
         .add("in_title", s.title).add("title_state", s.titleState).add("title_step", s.titleStep)
         .add("has_player", s.hasPlayer).add("player_pos", s.position)
         .add("player_rot_y", s.yaw).add("player_vel", s.velocity)
+        .add("stabilized", s.stabilized).add("enemy_ai_frozen", false)
         .add("camera_eye", cam.pose.eye).add("camera_target", cam.pose.target).add("camera_up", cam.pose.up)
         .add("camera_fov_deg", cam.pose.fov * 180 / pi)
         .add("camera_locked", script.locked).add("camera_motion", motionName(script))
@@ -733,7 +823,7 @@ string dispatch(string_view line) {
         auto args = Parser(line).parse();
         auto cmd = get<string>(args, "cmd");
         if (cmd == "ping" || cmd == "state") return telemetry(cmd == "ping");
-        if (cmd == "warp" || cmd == "fast_travel" || cmd == "teleport")
+        if (cmd == "warp" || cmd == "fast_travel" || cmd == "teleport" || cmd == "stabilize")
             return submit(parseMutation(cmd, args));
         return cameraCommand(cmd, args);
     } catch (const char* reason) {
@@ -781,6 +871,8 @@ const char* mismatch(u32 size) {
     CHECK_SITE(setFov);
     CHECK_SITE(controlledPlayer);
     CHECK_SITE(resetPose);
+    CHECK_SITE(resetBody);
+    CHECK_SITE(resetVelocity);
     CHECK_SITE(requestScene);
     CHECK_SITE(phaseStable);
     CHECK_SITE(fadeFinished);
@@ -811,7 +903,7 @@ u32 validateImage() {
         return 0;
     }
     for (auto offset : {rva::scene, rva::phaseState, rva::currentPhase, rva::requestedPhase,
-                        rva::phasePending, rva::phaseObject, rva::fastTravel, rva::stringPool,
+                        rva::phasePending, rva::phaseObject, rva::playerHandle, rva::fastTravel, rva::stringPool,
                         rva::settingsWidth, rva::settingsHeight, rva::settingsAA, rva::smaa, rva::device}) {
         if (!mapped(offset, sizeof(Phase))) return 0;
     }

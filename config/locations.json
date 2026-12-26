@@ -75,6 +75,7 @@
     },
     {
       "id": "desert_center",
+      "stabilize": true,
       "name": "Desert: Center",
       "zone": "Desert",
       "phase_group": 256,
@@ -93,6 +94,7 @@
     },
     {
       "id": "flooded_city",
+      "stabilize": true,
       "name": "Flooded City",
       "zone": "Flooded City",
       "phase_group": 512,
@@ -111,6 +113,8 @@
     },
     {
       "id": "forest_kingdom",
+      "stabilize": true,
+      "combat_free": false,
       "name": "Forest Kingdom",
       "zone": "Forest Kingdom",
       "phase_group": 512,
@@ -123,12 +127,13 @@
       "camera_up": [0.0, 1.0, 0.0],
       "camera_fov": 45.0,
       "motion_presets": ["still", "orbit360", "pan_lr", "run_forward"],
-      "bottleneck_notes": "Dense canopy overdraw, alpha-tested foliage, volumetric sun shafts, waterfall, and shadows.",
+      "bottleneck_notes": "Dense canopy overdraw, alpha-tested foliage, volumetric sun shafts, waterfall, and shadows. This restart can trigger an ambush. Reject samples with scripted combat even when the player is pinned.",
       "verified": true,
       "fallback_method": "phase_jump"
     },
     {
       "id": "pascals_village",
+      "stabilize": true,
       "name": "Pascal's Village",
       "zone": "Pascal's Village",
       "phase_group": 256,

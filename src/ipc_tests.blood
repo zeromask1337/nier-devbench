@@ -51,7 +51,7 @@ test "ipc merges complete frames only" {
     }
 }
 
-priv fn mock_profiler(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+priv fn mock_profiler(dir: str, detailed: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
     for kind in ["request", "capture"] {
         let path = std.path.join(dir, kind)
         let end = ipc_deadline(3.0)?
@@ -59,13 +59,29 @@ priv fn mock_profiler(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { DevE
         let line = std.sys.Fs.read_text(path) ?? fail io_err("Cannot read $path")
         profiler_unlink(path)?
         if kind == "request" {
-            if line != "profile test 24\n" { fail value_err("Unexpected $line") }
+            let expected = if detailed { "profile_draws test 7\n" } else { "profile test 24\n" }
+            if line != expected { fail value_err("Unexpected $line") }
             std.sys.write_text("$dir/test.done", "ok") catch { e => fail io_to_dev(e) }
+            if detailed { return }
         } else {
             let ppm = line.trim()
             if !ppm.starts_with("$dir/capture-") || !ppm.ends_with(".ppm") { fail value_err("Unexpected $line") }
             std.sys.write_text(ppm, "P6\n1 1\n255\nRGB") catch { e => fail io_to_dev(e) }
             std.sys.write_text("$ppm.done", "ok") catch { e => fail io_to_dev(e) }
+        }
+    }
+}
+
+test "ipc detailed profiling publishes profile_draws and waits for completion" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let layer = ProfilerControl.new(tmp.path())?
+        scope {
+            let worker = fork { mock_profiler(layer.prof_dir, true)? }
+            let profile = try layer.trigger_profile("test", 7, 3.0, true)
+            std.tasks.Task.join(move worker)?
+            assert profile? == tmp.join("test.done")?
         }
     }
 }
@@ -142,10 +158,55 @@ priv fn serve_companion(listener: std.os.Fd) -> Vec<std.json.Value>
                 stall = true
                 r#"{"ok":false,"error":"locked"}"#
             },
+            "stabilize" => match requests.len() {
+                1 => r#"{"ok":true,"stabilized":true,"enemy_ai_frozen":false}"#,
+                2 => r#"{"ok":true,"stabilized":false,"enemy_ai_frozen":false}"#,
+                3 => r#"{"ok":false,"error":"unknown command"}"#,
+                4 => r#"{"ok":false,"error":"scene is transitioning"}"#,
+                _ => return requests, // close without a reply
+            },
             _ => r#"{"ok":true}"#,
         }
         std.os.send_all(conn, response) catch { e => fail io_err("send ${e.code}") }
         std.os.send_all(conn, "\nignored") catch { e => fail io_err("send ${e.code}") }
+    }
+}
+
+test "ipc stabilize round trip, pose capture and legacy DLL fallback" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        scope {
+            let server = fork { serve_companion(listener)? }
+            let pose = Vec3 { x: 1.0, y: -2.0, z: 3.0 }
+            let result = try client.stabilize(true, true, false, .Some(pose), .Some(0.5))
+            let disabled = try client.try_stabilize(false, false)
+            let legacy = try client.try_stabilize(true)
+            let rejected = try client.try_stabilize(true)
+            let disconnected = try client.try_stabilize(true)
+            let seen = std.tasks.Task.join(move server)?
+            let reply = result?
+            assert reply.get("stabilized")?.as_bool() == .Some(true)
+            assert reply.get("enemy_ai_frozen")?.as_bool() == .Some(false)
+            assert disabled?
+            assert !legacy?
+            let .Err(busy) = rejected else { fail runtime_err("Expected rejection") }
+            assert busy == runtime_err("stabilize: scene is transitioning")
+            let .Err(closed) = disconnected else { fail runtime_err("Expected disconnect") }
+            assert closed.kind == "ConnectionError"
+            assert seen.len() == 5
+            assert seen[0].get("cmd")?.as_str() == .Some("stabilize")
+            assert seen[0].get("enabled")?.as_bool() == .Some(true)
+            assert seen[0].get("freeze_enemies")?.as_bool() == .Some(false)
+            assert location_vector(seen[0], "pos")? == .Some(pose)
+            assert seen[0].get("rot_y")?.as_f64() == .Some(0.5)
+            assert seen[1].get("enabled")?.as_bool() == .Some(false)
+            assert seen[1].get("pin_player")?.as_bool() == .Some(false)
+            assert seen[2].get("pin_player")?.as_bool() == .Some(true)
+            assert seen[2].get("freeze_enemies")?.as_bool() == .Some(true)
+            assert seen[2].get_view("pos").is_none() && seen[2].get_view("rot_y").is_none()
+        }
     }
 }
 

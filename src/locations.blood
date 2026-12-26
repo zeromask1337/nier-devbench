@@ -20,6 +20,9 @@ pub struct LocationSpec {
     bottleneck_notes: str
     verified: bool
     fallback_method: str
+    stabilize: bool = true
+    // A verified pose alone says nothing about scripted combat.
+    combat_free: Option<bool> = .None
 }
 
 priv fn location_field(row: std.json.Value, key: str) -> view std.json.Value from { row } fails { DevError } {
@@ -59,8 +62,20 @@ priv fn location_vector(row: std.json.Value, key: str) -> Option<Vec3> fails { D
 }
 
 pub fn LocationSpec.from_dict(row: std.json.Value) -> LocationSpec fails { DevError } {
-    // All sixteen fields below must be present, including nullable ones.
-    if !row.is_object() || row.len() != 16 { fail value_err("Missing or unexpected location field") }
+    // All sixteen original fields remain mandatory, including nullable ones.
+    if !row.is_object() { fail value_err("Expected location object") }
+    let expected = 16u64
+    let stabilize = true
+    let combat_free: Option<bool> = .None
+    if row.get_view("stabilize") is .Some(flag) {
+        stabilize = flag.as_bool() ?? fail value_err("Invalid stabilize flag")
+        expected += 1
+    }
+    if row.get_view("combat_free") is .Some(flag) {
+        combat_free = .Some(flag.as_bool() ?? fail value_err("Invalid combat_free flag"))
+        expected += 1
+    }
+    if row.len() != expected { fail value_err("Missing or unexpected location field") }
     let id = location_text(row, "id")?
     for i in 0..id.len() {
         let b = id.byte(i)
@@ -115,7 +130,7 @@ pub fn LocationSpec.from_dict(row: std.json.Value) -> LocationSpec fails { DevEr
     LocationSpec {
         id, name: location_text(row, "name")?, zone: location_text(row, "zone")?,
         phase_group, subphase, transporter_id, player_pos, player_rot_y, camera_eye,
-        camera_target, camera_up, camera_fov, motion_presets, verified,
+        camera_target, camera_up, camera_fov, motion_presets, verified, stabilize, combat_free,
         bottleneck_notes: location_text(row, "bottleneck_notes")?,
         fallback_method: location_text(row, "fallback_method")?,
     }

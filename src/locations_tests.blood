@@ -10,13 +10,27 @@ test "locations seed schema" {
         for id in ids {
             let .Some(spec) = catalog.get_view(id) else { fail value_err("Missing $id") }
             assert spec.verified && spec.player_pos.is_some()
+            assert spec.stabilize
         }
+        assert get_location("forest_kingdom")?.combat_free == .Some(false)
         assert get_location("city_ruins_center")?.transporter_id == .Str("ft_CC")
         assert (try get_location("absent")).is_err()
     }
 }
 
 priv const LOCATION_FIXTURE: str = r#"{"id":"a_2","name":"Name","zone":"Zone","phase_group":1,"subphase":"a","transporter_id":null,"player_pos":[1,2,3],"player_rot_y":0,"camera_eye":[1,1,1],"camera_target":[0,0,0],"camera_up":[0,1,0],"camera_fov":60,"motion_presets":["still"],"verified":true,"fallback_method":"jump","bottleneck_notes":"notes"}"#
+
+test "locations optional stabilization and combat evidence preserve strict schema" {
+    let legacy = LocationSpec.from_dict(std.json.Value.parse(LOCATION_FIXTURE)?)?
+    assert legacy.stabilize && legacy.combat_free.is_none()
+    let extended = LOCATION_FIXTURE.replace("}", ",\"stabilize\":false,\"combat_free\":true}")
+    let spec = LocationSpec.from_dict(std.json.Value.parse(extended)?)?
+    assert !spec.stabilize && spec.combat_free == .Some(true)
+    for bad in [extended.replace("false", "0"), extended.replace("combat_free\":true", "combat_free\":null"),
+                extended.replace("}", ",\"extra\":true}"), extended.replace("name", "extra")] {
+        assert (try LocationSpec.from_dict(std.json.Value.parse(bad)?)).is_err()
+    }
+}
 
 test "locations verification, types and vectors" {
     let spec = LocationSpec.from_dict(std.json.Value.parse(LOCATION_FIXTURE)?)?

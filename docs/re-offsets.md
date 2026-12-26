@@ -4,7 +4,7 @@ Static investigation of `NieRAutomata.exe` with SHA-256
 `09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`.
 No game launch, process attachment, patches, save access or live tests. The
 [companion header](../companion/src/offsets.hpp) carries the machine-readable
-layouts and 37 exact byte checks. Names there describe observed use.
+layouts and 38 exact byte checks. Names there describe observed use.
 
 **Confidence.** Addresses, bytes, reads, writes, call edges and asset spellings
 below were checked directly. Interpretations of control flow are identified as
@@ -305,6 +305,36 @@ This establishes a much broader reset than a raw position write. It supplies
 no verified floor probe, streaming barrier or guarantee against falling.
 Restrict relocation to validated walkable points in the loaded room. Retain
 the sampled position W. Verify the following ticks and abandon unstable samples.
+
+### Benchmark stabilization
+
+The simulation hook accepts `stabilize` with a required boolean `enabled`.
+`pin_player` defaults to true. Missing `pos` or `rot_y` captures the corresponding
+component on that tick. Supply only a verified pose in the loaded room. The
+pin belongs to the current player handle and phase. A transition, fade, player
+change, teleport, warp or fast travel releases it. The hook checks the
+`4F0FB5` comparison of action +670 with D3 and the branch at `4F0FCB` to
+`4F1697`, plus the velocity destination at `4F1246` and copy call at `4F1251`.
+It preserves the fourth lanes on small corrections and reserves the full
+pose reset for displacement greater than 0.35 world units.
+
+The stock EXE does not establish a safe global enemy or partner freeze.
+
+* `B11B4` loads handler `357CE0` for `EnemyGenerator.stopSpawn`
+  (`B11C3 → C28930`). Its entire body is `C6 81 D2 03 00 00 01 C3`,
+  writing one byte at **that generator's** +3D2 and returning.
+* EmBase vtable `C79D78`, slot +650, points to `58C560`. The branch at
+  `58C624` tests `[1029B84] & 4000` and can return zero via `590384`.
+  Other checks at `58C634..58C66A` include masks on `1029B00` and `1029B04`
+  and can write `40000000` at actor +5F28 via `59037A`. These branches do
+  not establish spawn suppression or isolation from animation and rendering.
+* `760CB7` can skip the entire ordinary simulation call at `760EDF`.
+  `763A0B..763A17` tests bit 9 of `1029BBC` and can skip camera processing.
+
+Consequently `freeze_enemies` is accepted but `enemy_ai_frozen` stays false.
+`stabilized` reports the controlled player pin only. The Forest Kingdom
+restart remains susceptible to the scripted ambush. Neither the castle
+restart nor a terminal's occupied position is verified replacement ground.
 
 ## Camera and the pre-matrix call
 
