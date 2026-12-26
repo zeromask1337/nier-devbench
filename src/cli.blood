@@ -658,9 +658,9 @@ priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: b
     }
 }
 
-priv fn run_window(ctx: WindowContext, gate: GpuGate, plan: BenchmarkPlan, spec: LocationSpec, mode: str,
+priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkPlan, spec: LocationSpec, mode: str,
                    mut summary: RunSummary)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
     let tag = "${ctx.prefix}_${spec.id}_$mode"
     let window = gate.run_window() { =>
         prepare_sample(ctx.client, spec, ctx.stabilize)?
@@ -741,7 +741,8 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
     } else {
         let device = session_device(session)?
         provide { LiveGpuProbe(move device) } {
-            let gate = GpuGate.new()?
+            let gate = GpuGate.new()?.reserve()?
+            defer gate.close()
             let needs_warmup = plan.warmup > 0.0
             for id in plan.locations {
                 let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
@@ -806,6 +807,7 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
 // session operations injectable so offline runs can verify cleanup and logs.
 @inline
 priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths,
+    preflight: () -> Result<(), DevError>,
     start: (mut SessionManager, str, StartOptions) -> Result<SessionInfo, DevError>,
     collect: (SessionInfo, Option<str>, mut RunSummary) -> Result<(), DevError>,
     stop: (mut SessionManager) -> Result<(), DevError>,
@@ -814,6 +816,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     for id in plan.locations {
         validate_benchmark_location(id, catalog)?
     }
+    if plan.command != "vvl" { preflight()? }
     std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
     let summary = RunSummary { command: plan.command.clone() }
     // Release Steam once across all sessions, keeping any primary failure.
@@ -957,6 +960,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 return benchmark_workload(plan)?
             }
             let (path, comparison) = run_benchmark(plan, catalog, paths,
+                { => try benchmark_preflight() },
                 { mut manager, build, opts => try manager.start(build, opts) },
                 { session, arm, mut summary => try live_windows(session, arm, plan, catalog, mut summary) },
                 { mut manager => try stop_benchmark(mut manager) },

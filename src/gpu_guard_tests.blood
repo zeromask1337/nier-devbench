@@ -46,13 +46,15 @@ test "gpu thresholds and offenders" {
 
 test "gpu proc compiler scan" {
     provide { std.sys.MemFs } {
-        for (pid, name) in [("123", "cc1plus"), ("20", "glslangValidato"), ("5", "other"), ("self", "gcc")] {
+        for (pid, name) in [("123", "cc1plus"), ("20", "glslangValidato"), ("5", "other"), ("self", "gcc"),
+                            ("51", "blood"), ("56", "ccache")] {
             std.sys.Fs.make_dir_all("/proc/$pid")?
             std.sys.write_text("/proc/$pid/comm", "$name\n")?
         }
         let found = active_compilers()?
-        assert found.len() == 2
+        assert found.len() == 4
         assert found[0] == "123 cc1plus" && found[1] == "20 glslangValidato"
+        assert found[2] == "51 blood" && found[3] == "56 ccache"
     }
 }
 
@@ -102,11 +104,15 @@ test "gpu transient pre gate and whole window retry" {
         let path = tmp.join("bench")?
         let gate = GpuGate.new(2, 0.0, 60.0, path)?
         let calls = 0i64
-        let result = gate.run_window() { =>
-            calls += 1
-            assert !can_bench(path, true)
-            calls
-        }?
+        let result = {
+            let held = gate.reserve()?
+            defer held.close()
+            held.run_window() { =>
+                calls += 1
+                assert !can_bench(path, true)
+                calls
+            }?
+        }
         assert result.ok && result.result == .Some(2) && calls == 2
         assert can_bench(path, true)
         assert result.attempts.len() == 2
@@ -125,13 +131,32 @@ test "gpu transient pre gate and whole window retry" {
     }
 }
 
+test "gpu timed session excludes builds between FPS and profile windows" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["clean", "clean", "clean", "clean"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("bench")?
+        let gate = GpuGate.new(0, 0.0, 60.0, path)?
+        let lock = gate.reserve()?
+        let first = try lock.run_window() { => 1u64 }
+        let build = can_bench(path, true)
+        let second = try lock.run_window() { => 2u64 }
+        lock.close()
+        assert first?.ok && second?.ok && !build && can_bench(path, true)
+    }
+}
+
 test "gpu compiler blocks callback" {
     provide { std.sys.Host, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["compiler"]) } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let gate = GpuGate.new(2, 0.0, 60.0, tmp.join("bench")?)?
         let called = false
-        let result = gate.run_window() { => called = true; 1i64 }?
+        let result = {
+            let held = gate.reserve()?
+            defer held.close()
+            held.run_window() { => called = true; 1i64 }?
+        }
         assert !called && !result.ok && result.result.is_none()
         assert result.attempts.len() == 1 && !result.attempts[0].pre.ok
         let evidence = std.json.Value.parse(result.evidence("city", true))?
@@ -174,10 +199,14 @@ test "gpu periodic monitoring rejects a mid-window compiler" {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let gate = GpuGate.new(2, 0.0, 0.005, tmp.join("bench")?)?
-        let result = gate.run_window() { =>
-            assert ProbeSignal.wait()
-            42i64
-        }?
+        let result = {
+            let held = gate.reserve()?
+            defer held.close()
+            held.run_window() { =>
+                assert ProbeSignal.wait()
+                42i64
+            }?
+        }
         assert !result.ok && result.attempts.len() == 1
         let attempt = result.attempts[0]
         assert attempt.samples.len() > 1
@@ -195,27 +224,37 @@ test "gpu measurement and monitoring failures release the lock" {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let gate = GpuGate.new(2, 0.0, 0.005, tmp.join("bench")?)?
-        let .Err(probe) = try gate.run_window() { =>
-            assert ProbeSignal.wait()
-            0i64
+        let .Err(probe) = {
+            let held = gate.reserve()?
+            defer held.close()
+            try held.run_window() { =>
+                assert ProbeSignal.wait()
+                0i64
+            }
         } else { fail runtime_err("Expected rejection") }
         assert probe.message == "Monitoring failed"
         assert can_bench(gate.lock, false)
-        let .Err(callback) = try gate.run_window() { => failed_measure()? } else { fail runtime_err("Expected failure") }
+        let .Err(callback) = {
+            let held = gate.reserve()?
+            defer held.close()
+            try held.run_window() { => failed_measure()? }
+        } else { fail runtime_err("Expected failure") }
         assert callback.message == "Measurement failed"
         assert can_bench(gate.lock, false)
     }
 }
 
-priv layer PmonProcess: std.sys.Process needs { std.sys.Process } {
+priv layer PmonProcess(move rows: Vec<str>): std.sys.Process needs { std.sys.Process } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let i = calls.fetch_add(1, .SeqCst)
         if cmd.program != "nvidia-smi" || std.text.join(cmd.args, " ") != "pmon -c 1" ||
-           cmd.timeout_ns != 8000000000 {
+           cmd.timeout_ns != 8000000000 || i >= rows.len() {
             fail std.sys.IoError { path: cmd.program.clone(), kind: .Invalid }
         }
         std.sys.Output {
             status: .Code { code: 0 },
-            stdout: "# gpu pid sm mem command\n0 123 99 10 game\n0 341 - 1 t3code-v2 --gpu\n",
+            stdout: "# gpu pid sm mem command\n${rows[i]}\n",
             stderr: "",
         }
     }
@@ -223,8 +262,59 @@ priv layer PmonProcess: std.sys.Process needs { std.sys.Process } {
 }
 
 test "gpu pmon runs one bounded sample offline" {
-    provide { std.sys.Process.Test, PmonProcess } {
+    provide { std.sys.Process.Test, PmonProcess(["0 123 99 10 game\n0 341 - 1 t3code-v2 --gpu"]) } {
         assert sample_pmon([123])? == gpu_desktop()
+    }
+}
+
+test "gpu preflight checks the lock and persistent compilers before spawning pmon" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("bench")?
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, PmonProcess([]) } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", path)
+            std.sys.Fs.make_dir_all("/proc/78")?
+            std.sys.write_text("/proc/78/comm", "cc1plus\n")?
+            let shared = BenchLock.open(true)?
+            let locked = try benchmark_preflight()
+            shared.close()
+            assert (locked.err() ?? runtime_err("")).message.contains("Failed to acquire lock")
+            assert std.sys.Clock.Test.reading() == 0
+            let busy = try benchmark_preflight()
+            assert (busy.err() ?? runtime_err("")).message.contains("78 cc1plus")
+            assert std.sys.Clock.Test.reading() == 1000000000
+            assert can_bench(path, false)
+        }
+    }
+}
+
+test "gpu preflight confirms a non-desktop GPU user and ignores brief activity" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("bench")?
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", path)
+            std.sys.Fs.make_dir_all("/proc")?
+            provide { PmonProcess(["0 341 56 1 Hyprland\n0 25 0 0 game"]) } {
+                benchmark_preflight()?
+                assert std.sys.Clock.Test.reading() == 0
+            }
+            provide { PmonProcess(["0 20 12 0 ardia", "0 30 1 1 other"]) } {
+                benchmark_preflight()?
+                assert std.sys.Clock.Test.reading() == 1000000000
+            }
+            provide { PmonProcess(["0 20 12 0 ardia", "0 341 3 0 t3code-v2 --gpu\n0 20 0 3 ardia"]) } {
+                let blocked = try benchmark_preflight()
+                assert (blocked.err() ?? runtime_err("")).message.contains("20 ardia")
+                assert std.sys.Clock.Test.reading() == 2000000000
+            }
+            provide { PmonProcess(["invalid"]) } {
+                assert (try benchmark_preflight()).is_err()
+                assert can_bench(path, false)
+            }
+        }
     }
 }
 
@@ -307,7 +397,11 @@ test "gpu exhausted transient pre gate retries the window before measuring" {
         let gate = GpuGate.new(1, 0.5, 60.0, tmp.join("bench")?)?
         provide { std.sys.Clock.Test } {
             let calls = 0u64
-            let window = gate.run_window() { => calls += 1; calls }?
+            let window = {
+                let held = gate.reserve()?
+                defer held.close()
+                held.run_window() { => calls += 1; calls }?
+            }
             assert window.ok && calls == 1 && window.attempts.len() == 2
             assert !window.attempts[0].pre.ok && window.attempts[0].pre.history.len() == 2
             assert window.attempts[0].retryable == .Some(true) && window.attempts[0].post.is_none()
@@ -327,7 +421,11 @@ test "gpu post failures use capped whole window delays and stop on exhaustion" {
         gate.lock = tmp.join("bench")?
         provide { std.sys.Clock.Test } {
             let times = Vec.new<u64>()
-            let window = gate.run_window() { => times.push(std.sys.Clock.Test.reading()); 1i64 }?
+            let window = {
+                let held = gate.reserve()?
+                defer held.close()
+                held.run_window() { => times.push(std.sys.Clock.Test.reading()); 1i64 }?
+            }
             assert !window.ok && window.result.is_none() && window.attempts.len() == 6
             assert times == [0u64, 10000000000, 22500000000, 37500000000, 52500000000, 67500000000]
         }
@@ -341,14 +439,22 @@ test "gpu transient boundary uses custom window delay and non-desktop post stops
         let gate = GpuGate.new(2, 0.0, 60.0, tmp.join("bench")?, .Some(3.0))?
         provide { std.sys.Clock.Test, PeriodicGpu("desktop") } {
             let calls = 0u64
-            let window = gate.run_window() { => calls += 1; calls }?
+            let window = {
+                let held = gate.reserve()?
+                defer held.close()
+                held.run_window() { => calls += 1; calls }?
+            }
             assert window.ok && window.result == .Some(2) && window.attempts.len() == 2
             assert window.attempts[0].retryable == .Some(true)
             assert !window.attempts[0].samples[0].ok
             assert std.sys.Clock.Test.reading() == 3000000000
         }
         provide { std.sys.Clock.Test, ScriptedGpu(["clean", "competitor"]) } {
-            let window = gate.run_window() { => 1u64 }?
+            let window = {
+                let held = gate.reserve()?
+                defer held.close()
+                held.run_window() { => 1u64 }?
+            }
             assert !window.ok && window.attempts.len() == 1
             assert window.attempts[0].retryable == .Some(false)
             assert std.sys.Clock.Test.reading() == 0

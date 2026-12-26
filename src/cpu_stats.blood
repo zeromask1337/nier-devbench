@@ -41,8 +41,8 @@ pub fn parse_proc_stat_ticks(stat_line: str) -> Option<(str, u64)> {
     }
     let fields = stat_line[close + 1..stat_line.len()].split_whitespace()
     if fields.len() < 13 { return .None }
-    let user = std.num.parse_u64(fields[11]) catch { _ => return .None }
-    let system = std.num.parse_u64(fields[12]) catch { _ => return .None }
+    let user = std.num.parse_u64(fields[11]) ?? return .None
+    let system = std.num.parse_u64(fields[12]) ?? return .None
     if user > std.u64.MAX - system { return .None }
     .Some((stat_line[open + 1..close].clone(), user + system))
 }

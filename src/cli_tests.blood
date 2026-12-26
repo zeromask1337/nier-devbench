@@ -163,7 +163,8 @@ test "cli abba order comparison cleanup counters and interruption" {
         let releases = 0u64
         let stats = Measurement { fps: 40.0, seconds: 30.0, frames: 1200, p99_ms: 30.0,
             start_mono_ns: 0, end_mono_ns: 30000000000, first_frame: 5, last_frame: 1205 }
-        let (path, comparison) = run_benchmark(plan, catalog, paths,
+        let checks = 0u64
+        let (path, comparison) = run_benchmark(plan, catalog, paths, { => checks += 1; .Ok(()) },
             { mut _manager, build, opts =>
                 assert opts.profile && !opts.capture && !opts.vvl && opts.keep_steam
                 .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: root.clone() })
@@ -175,7 +176,7 @@ test "cli abba order comparison cleanup counters and interruption" {
             },
             { mut _manager => stops += 1; .Ok(()) },
             { keep => assert !keep; releases += 1; .Ok(()) })?
-        assert stops == 4 && releases == 1 && path == tmp.join("summary.json")?
+        assert checks == 1 && stops == 4 && releases == 1 && path == tmp.join("summary.json")?
         let summary = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
         let report = comparison ?? fail runtime_err("Missing ABBA comparison")
         assert report.matched_count == 1 && report.label_a == "stock" && report.label_b == "live-v31"
@@ -196,7 +197,7 @@ test "cli abba order comparison cleanup counters and interruption" {
         assert rows.at(0)?.get_view("activation_rates").is_none()
         assert rows.at(0)?.get_view("bracketed_counters").is_none()
         assert rows.at(1)?.get("bracketed_counters")?.at(0)?.as_str() == .Some("r26ExtHits")
-        let .Err(e) = try run_benchmark(plan, catalog, paths,
+        let .Err(e) = try run_benchmark(plan, catalog, paths, { => .Ok(()) },
             { mut _manager, _build, _opts => .Ok(SessionInfo { id: "mock" }) },
             { _session, _arm, mut _summary => .Err(runtime_err("interrupted")) },
             { mut _manager => stops += 1; .Err(runtime_err("stop failed")) },
@@ -216,7 +217,7 @@ test "cli abba keeps Steam and saves unmatched samples without a comparison" {
             let releases = 0u64
             let stats = Measurement { fps: 60.0, seconds: 1.0, frames: 60, p99_ms: 20.0,
                 start_mono_ns: 0, end_mono_ns: 1000000000, first_frame: 1, last_frame: 61 }
-            let (path, report) = run_benchmark(plan, catalog, paths,
+            let (path, report) = run_benchmark(plan, catalog, paths, { => .Ok(()) },
                 { mut _manager, build, opts =>
                     assert opts.keep_steam
                     .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: "/logs" })
@@ -236,6 +237,30 @@ test "cli abba keeps Steam and saves unmatched samples without a comparison" {
     }
 }
 
+test "cli blocked preflight leaves Steam and output untouched, VVL skips the timing guard" {
+    provide { std.sys.MemFs } {
+        let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
+        let starts = 0u64
+        let releases = 0u64
+        for command in ["sweep", "abba", "discover", "vvl"] {
+            plan.command = command.clone()
+            let result = try run_benchmark(plan, Map.new<str, LocationSpec>(), RunnerPaths {},
+                { => .Err(runtime_err("busy")) },
+                { mut _manager, _build, _opts => starts += 1; .Err(runtime_err("launch")) },
+                { _session, _arm, mut _summary => .Ok(()) },
+                { mut _manager => .Ok(()) },
+                { _keep => releases += 1; .Ok(()) })
+            let error = result.err() ?? fail runtime_err("Expected failure")
+            if command == "vvl" {
+                assert error.message == "launch" && starts == 1 && releases == 1
+            } else {
+                assert error.message == "busy" && starts == 0 && releases == 0
+                assert !std.sys.Fs.exists("/run")?
+            }
+        }
+    }
+}
+
 test "cli releases Steam on failed launch and reports cleanup failures after success" {
     provide { std.sys.MemFs } {
         let paths = RunnerPaths {}
@@ -244,7 +269,7 @@ test "cli releases Steam on failed launch and reports cleanup failures after suc
         let releases = 0u64
         let stops = 0u64
         for launch_error in [true, false] {
-            let .Err(e) = try run_benchmark(plan, catalog, paths,
+            let .Err(e) = try run_benchmark(plan, catalog, paths, { => .Ok(()) },
                 { mut _manager, _build, _opts =>
                     if launch_error { .Err(runtime_err("launch failed")) }
                     else { .Ok(SessionInfo { id: "mock", build: "stock", log_dir: "/logs" }) }

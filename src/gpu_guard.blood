@@ -86,8 +86,8 @@ pub fn sample_pmon(ignore_pids: Vec<i64> = [], index: i64 = 0) -> Vec<PmonEntry>
     parse_pmon(output.stdout, ignore_pids, index)?
 }
 
-pub const COMPILERS: [str; 18] = [
-    "cc1plus", "cc1", "clang++", "clang", "rustc", "ld.lld", "ninja", "glslangValidato",
+pub const COMPILERS: [str; 20] = [
+    "blood", "ccache", "cc1plus", "cc1", "clang++", "clang", "rustc", "ld.lld", "ninja", "glslangValidato",
     "glslangValidator", "x86_64-w64-ming", "lto1", "ld.gold", "g++", "gcc", "ld", "ld.bfd", "glslang", "glslc",
 ]
 
@@ -130,6 +130,38 @@ pub fn BenchLock.close(move lock: BenchLock) needs { HostBridge } {
     let _ = HostBridge.close_fd(fd)
 }
 
+priv fn desktop_competitor(command: str) -> bool {
+    let parts = command.split_whitespace()
+    if parts.is_empty() { return false }
+    match to_lower_ascii(parts[0]) {
+        "hyprland" | "t3code-v2" | "quickshell" | "xwayland" => true,
+        _ => false,
+    }
+}
+
+// Check availability once before starting Steam, Proton and the first warp.
+// The GPU can still be idle here. Clocks, desktop spikes and activity that
+// starts later remain subject to all the normal per-window checks.
+priv fn benchmark_preflight() needs { std.sys.Env, HostBridge, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { DevError } {
+    let lock = BenchLock.open()?
+    lock.close()
+    if !active_compilers()?.is_empty() {
+        std.sys.Clock.sleep(.{ ns: 1000000000 })
+        let busy = active_compilers()?
+        if !busy.is_empty() { fail runtime_err("Finish active builds before benchmarking ($busy)") }
+    }
+    let first = sample_pmon()?.filter { entry => !desktop_competitor(entry.command) }
+    if first.is_empty() { return }
+    // Confirm the same process is still busy in a second utilization sample.
+    std.sys.Clock.sleep(.{ ns: 1000000000 })
+    for entry in sample_pmon()? {
+        if !desktop_competitor(entry.command) && first.find_index({ p => p.pid == entry.pid }).is_some() {
+            fail runtime_err("GPU still busy with ${entry.pid} ${entry.command} (${entry.sm}% SM, ${entry.mem}% memory activity)")
+        }
+    }
+}
+
 @derive(std.Json)
 pub struct GateSampleReport {
     ok: bool
@@ -149,15 +181,8 @@ pub fn validate_sample(sample: NvmlSample, competitors: Vec<PmonEntry> = [], com
     if sample.throttle_mask != 0 { reasons.push("throttle_mask") }
     if !competitors.is_empty() { reasons.push("competitors") }
     if !compilers.is_empty() { reasons.push("compilers") }
-    let retryable = !reasons.is_empty() && compilers.is_empty()
-    for entry in competitors {
-        let parts = entry.command.split_whitespace()
-        if parts.is_empty() { retryable = false; break }
-        match to_lower_ascii(parts[0]) {
-            "hyprland" | "t3code-v2" | "quickshell" | "xwayland" => (),
-            _ => { retryable = false; break },
-        }
-    }
+    let retryable = !reasons.is_empty() && compilers.is_empty() &&
+        competitors.find_index { entry => !desktop_competitor(entry.command) }.is_none()
     GateSampleReport {
         ok: reasons.is_empty(), reasons, sample, competitors: competitors.clone(),
         compilers: compilers.clone(), retryable,
@@ -355,17 +380,30 @@ priv fn gpu_monitor(stop: std.sync.WaitFlag, ns: u64, full: bool) -> Vec<GateSam
     samples
 }
 
-@inline
-pub fn GpuGate.run_window<T>(g: GpuGate, measure: () -> T from { measure } fails E)
-    -> GateWindow<T> needs { HostBridge, std.sys.Env, std.sys.Clock, GpuProbe, std.tasks.Tasks }
-    fails { DevError, E } {
+// A reservation spans any number of guarded windows. Its owner closes it
+// after the final window or on failure, including failures between locations.
+pub linear struct TimingReservation { priv lock: BenchLock, priv gate: GpuGate }
+
+pub fn GpuGate.reserve(g: GpuGate) -> TimingReservation
+    needs { std.sys.Env, HostBridge } fails { DevError } {
     g.check_timing()?
+    TimingReservation { lock: BenchLock.open(false, g.lock)?, gate: g.clone() }
+}
+
+pub fn TimingReservation.close(move lease: TimingReservation) needs { HostBridge } {
+    let TimingReservation { lock, .. } = move lease
+    lock.close()
+}
+
+@inline
+pub fn TimingReservation.run_window<T>(lease: TimingReservation, measure: () -> T from { measure } fails E)
+    -> GateWindow<T> needs { std.sys.Clock, GpuProbe, std.tasks.Tasks }
+    fails { DevError, E } {
+    let g = lease.gate
     let attempts = Vec.new<GateAttempt>()
     let attempt = 0i64
     loop {
         g.window_pause(attempt)
-        let lock = BenchLock.open(false, g.lock)?
-        defer lock.close()
         let pre = g.pre_window()?
         if !pre.ok {
             let retry = pre.retryable
