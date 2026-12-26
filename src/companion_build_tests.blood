@@ -30,6 +30,7 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         }
         let build = std.sys.command(std.path.join(root, "companion/build.sh"))
         build.cwd = root.clone()
+        build.args = ["--check"]
         build.timeout_ns = 120_000_000_000
         let out = std.sys.Process.run_status(build)?
         let combined = "${out.stdout}\n${out.stderr}"
@@ -42,6 +43,7 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         assert headers.contains("Machine: IMAGE_FILE_MACHINE_AMD64")
         assert headers.contains("IMAGE_FILE_DLL ")
         assert headers.contains("IMAGE_DLL_CHARACTERISTICS_NX_COMPAT")
+        assert headers.contains("IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE")
         let parts = headers.split("Section {")
         assert parts.len() > 1
         for i in 1..parts.len() {
@@ -108,6 +110,7 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
             assert !lib.starts_with("libstdc++")
             assert !lib.starts_with("libgcc")
             assert !lib.starts_with("libwinpthread")
+            assert !lib.contains("blood")
         }
     }
 }

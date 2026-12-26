@@ -1,0 +1,11 @@
+Package {
+    name: "companion"
+    version: "0.1.0"
+    entry: "companion.main"
+    ffi: Ffi {
+        symbols: [
+            "ndb_*", "sin", "cos", "hypot", "remainderf",
+        ]
+        linux: Link { libs: ["m"] }
+    }
+}

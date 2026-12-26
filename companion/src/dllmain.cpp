@@ -6,20 +6,15 @@
 #include <xinput.h>
 
 #include "offsets.hpp"
+#include "control.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <iterator>
-#include <limits>
-#include <map>
 #include <mutex>
 #include <string>
-#include <string_view>
-#include <type_traits>
-#include <variant>
 #include <vector>
 
 namespace {
@@ -87,213 +82,8 @@ DWORD WINAPI XInputGetAudioDeviceIds(DWORD index, LPWSTR render, UINT* nr, LPWST
 namespace {
 using namespace ndb::offsets;
 using std::string;
-using std::string_view;
 using Counter = std::int64_t;
-constexpr double pi = 3.14159265358979323846;
-
-// The wire schema is flat. Only numeric triples are valid arrays. Reject
-// duplicate keys, partial tokens and embedded NULs before dispatching anything.
-struct Vec3 { float x, y, z; };
-using Value = std::variant<string, double, bool, Vec3>;
-using Fields = std::map<string, Value>;
-
-float scalar(double x) {
-    if (!std::isfinite(x) || std::abs(x) > std::numeric_limits<float>::max())
-        throw "number out of range";
-    return static_cast<float>(x);
-}
-
-class Parser {
-    string_view rest;
-
-    void space() {
-        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t' || rest.front() == '\r'))
-            rest.remove_prefix(1);
-    }
-    bool take(char c) {
-        space();
-        if (rest.empty() || rest.front() != c) return false;
-        rest.remove_prefix(1);
-        return true;
-    }
-    void require(char c) {
-        if (!take(c)) throw "invalid JSON";
-    }
-    char next() {
-        if (rest.empty()) throw "truncated string";
-        char c = rest.front();
-        rest.remove_prefix(1);
-        return c;
-    }
-    string quoted() {
-        require('"');
-        string result;
-        for (;;) {
-            char c = next();
-            if (c == '"') return result;
-            if (c == '\\') {
-                c = next();
-                if (c == 'u') {
-                    unsigned n = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        char d = next();
-                        if (d >= '0' && d <= '9') n = n * 16 + d - '0';
-                        else if (d >= 'a' && d <= 'f') n = n * 16 + d - 'a' + 10;
-                        else if (d >= 'A' && d <= 'F') n = n * 16 + d - 'A' + 10;
-                        else throw "bad unicode escape";
-                    }
-                    if (n > 126) throw "expected ASCII";
-                    c = static_cast<char>(n);
-                } else if (c != '"' && c != '\\' && c != '/') throw "unsupported escape";
-            }
-            if (c < 32 || static_cast<unsigned char>(c) > 126) throw "expected printable ASCII";
-            result += c;
-        }
-    }
-    double number() {
-        space();
-        const char* begin = rest.data();
-        const char* end = begin + rest.size();
-        auto p = begin;
-        if (p != end && *p == '-') ++p;
-        auto digits = [&] {
-            auto start = p;
-            while (p != end && *p >= '0' && *p <= '9') ++p;
-            if (p == start) throw "expected digits";
-        };
-        if (p != end && *p == '0') ++p;
-        else digits();
-        if (p != end && *p == '.') { ++p; digits(); }
-        if (p != end && (*p == 'e' || *p == 'E')) {
-            ++p;
-            if (p != end && (*p == '+' || *p == '-')) ++p;
-            digits();
-        }
-        double x;
-        auto r = std::from_chars(begin, p, x);
-        if (r.ec != std::errc{} || r.ptr != p || !std::isfinite(x)) throw "invalid number";
-        rest.remove_prefix(p - begin);
-        return x;
-    }
-    Value value() {
-        space();
-        if (rest.empty()) throw "missing value";
-        if (rest.front() == '"') return quoted();
-        if (rest.substr(0, 4) == "true") { rest.remove_prefix(4); return true; }
-        if (rest.substr(0, 5) == "false") { rest.remove_prefix(5); return false; }
-        if (take('[')) {
-            float x = scalar(number()); require(',');
-            float y = scalar(number()); require(',');
-            float z = scalar(number()); require(']');
-            return Vec3{x, y, z};
-        }
-        return number();
-    }
-public:
-    explicit Parser(string_view line) : rest(line) {}
-    Fields parse() {
-        Fields obj;
-        require('{');
-        do {
-            auto key = quoted();
-            require(':');
-            if (!obj.emplace(key, value()).second) throw "duplicate field";
-        } while (take(','));
-        require('}');
-        space();
-        if (!rest.empty()) throw "trailing JSON";
-        return obj;
-    }
-};
-
-template<class T> T get(const Fields& args, const char* key) {
-    auto entry = args.find(key);
-    if (entry == args.end()) throw "missing argument";
-    auto p = std::get_if<T>(&entry->second);
-    if (!p) throw "wrong argument type";
-    return *p;
-}
-template<class T> T get(const Fields& args, const char* key, T fallback) {
-    return args.count(key) ? get<T>(args, key) : fallback;
-}
-
-string json(string_view s) {
-    string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') out += '\\';
-        out += c >= 32 && c <= 126 ? char(c) : '?';
-    }
-    return out + '"';
-}
-string json(const char* s) { return json(string_view(s)); }
-string json(bool flag) { return flag ? "true" : "false"; }
-template<class T> string json(T x) {
-    if constexpr (std::is_floating_point_v<T>) {
-        if (!std::isfinite(x)) return "0";
-    }
-    char buf[64];
-    auto r = std::to_chars(buf, buf + sizeof(buf), x);
-    return string(buf, r.ptr);
-}
-string json(Vec3 v) { return "[" + json(v.x) + "," + json(v.y) + "," + json(v.z) + "]"; }
-struct Reply {
-    string data = "{\"ok\":true";
-    template<class T> Reply& add(const char* name, T value) {
-        data += "," + json(name) + ":" + json(value);
-        return *this;
-    }
-    string finish() const { return data + "}\n"; }
-};
-string error(const char* message) { return "{\"ok\":false,\"error\":" + json(message) + "}\n"; }
-
-struct Pose {
-    Vec3 eye{}, target{}, up{0, 1, 0};
-    float fov = float(50 * pi / 180);
-};
-enum class Motion { Still, Orbit, Pan, Run };
-constexpr const char* modes[] = {"still", "orbit360", "pan_lr", "run_forward"};
-struct Script {
-    Pose baseline;
-    Motion mode = Motion::Still;
-    bool locked = false, once = false;
-    Counter start_qpc = 0;
-    double duration = 8, radius = 4, speed = 1, amplitude = .6;
-};
-
-bool valid(const Pose& p) {
-    const auto& u = p.up;
-    double x = double(p.target.x) - p.eye.x, y = double(p.target.y) - p.eye.y;
-    double z = double(p.target.z) - p.eye.z;
-    double length = std::hypot(x, y, z);
-    double cross = std::hypot(y*u.z - z*u.y, z*u.x - x*u.z, x*u.y - y*u.x);
-    return p.fov > 0 && p.fov < pi && std::isfinite(length) && length > 1e-5 &&
-           std::isfinite(cross) && cross > 1e-6 * length;
-}
-
-Pose evaluate(const Script& script, double seconds) {
-    Pose p = script.baseline;
-    if (script.mode == Motion::Still) return p;
-    const double phase = 2 * pi * (seconds / script.duration) * script.speed;
-    const double x = double(p.target.x) - p.eye.x, z = double(p.target.z) - p.eye.z;
-    const double distance = std::hypot(x, z);
-    if (script.mode == Motion::Pan) {
-        const double angle = std::sin(phase) * script.amplitude;
-        p.target.x = float(p.eye.x + x * std::cos(angle) + z * std::sin(angle));
-        p.target.z = float(p.eye.z + z * std::cos(angle) - x * std::sin(angle));
-    } else if (distance > 1e-6) {
-        if (script.mode == Motion::Orbit) {
-            const double scale = script.radius > 0 ? script.radius / distance : 1;
-            p.eye.x = float(p.target.x - scale * (x * std::cos(phase) + z * std::sin(phase)));
-            p.eye.z = float(p.target.z - scale * (z * std::cos(phase) - x * std::sin(phase)));
-        } else {
-            const double scale = std::sin(phase) * script.amplitude * 6 / distance;
-            const float dx = float(x * scale), dz = float(z * scale);
-            p.eye.x += dx; p.eye.z += dz;
-            p.target.x += dx; p.target.z += dz;
-        }
-    }
-    return p;
-}
+using namespace ndb::control;
 
 u8* g_base;
 Counter g_frequency;
@@ -310,13 +100,6 @@ template<class Fn, size_t N> Fn engine(const Site<N>& site) {
 Vec3 xyz(const Vec4& v) { return {v.x, v.y, v.z}; }
 void writeXYZ(Vec4& dest, Vec3 v) { dest.x = v.x; dest.y = v.y; dest.z = v.z; }
 
-struct CameraState {
-    Pose pose;
-    float pitch = 0, yaw = 0, roll = 0, distance = 0;
-    Counter commits = 0;
-    DWORD tid = 0;
-    bool available = false;
-};
 std::mutex g_cameraLock;
 CameraState g_camera;
 Script g_script;
@@ -332,8 +115,8 @@ void hookCameraCommit(CameraPrefix* cam, u32 a, u32 b) {
             g_script.once = false;
         }
         if (script.locked || script.once) {
-            auto pose = evaluate(script, double(now() - script.start_qpc) / g_frequency);
-            if (valid(pose)) {
+            Pose pose;
+            if (ndb_camera(&script.path, double(now() - script.start_qpc) / g_frequency, &pose)) {
                 writeXYZ(cam->eye, pose.eye);
                 writeXYZ(cam->target, pose.target);
                 writeXYZ(cam->up, pose.up);
@@ -355,21 +138,6 @@ void hookCameraCommit(CameraPrefix* cam, u32 a, u32 b) {
         g_camera.available = true;
     }
 }
-
-struct StateSnapshot {
-    Counter ticks = 0, timestamp = 0;
-    double fps = 0;
-    DWORD tid = 0;
-    Phase phase{};
-    u32 phaseState = 0, sceneState = 0, pending = 0;
-    i32 fadeId = -1;
-    bool loading = true, fading = false, gameplay = false, title = false, hasPlayer = false;
-    bool stabilized = false;
-    i32 titleState = -1, titleStep = -1;
-    Vec3 position{}, velocity{};
-    float yaw = 0;
-    u32 width = 0, height = 0, activeWidth = 0, activeHeight = 0, aa = 0, activeAA = 0, smaa = 0;
-};
 
 // This subset can also be sampled while the scheduler skips normal ticks.
 // Never follow a game pointer or run an engine predicate on the socket thread.
@@ -487,21 +255,16 @@ struct PlayerPin {
             active = false;
             return "player or phase changed";
         }
-        const float dx = position.x - s.position.x, dy = position.y - s.position.y;
-        const float dz = position.z - s.position.z;
-        const float distance2 = dx*dx + dy*dy + dz*dz;
-        const float delta = std::remainder(yaw - s.yaw, float(2 * pi));
-        const Vec3 v = s.velocity;
-        const float speed2 = v.x*v.x + v.y*v.y + v.z*v.z;
-        if (!std::isfinite(distance2) || !std::isfinite(delta) || !std::isfinite(speed2)) {
+        const int adjustment = ndb_pin(&position, &s.position, &s.velocity, yaw, s.yaw);
+        if (adjustment < 0) {
             active = false;
             return "non-finite player pose";
         }
         // Only a substantial displacement warrants resetting position history.
-        if (distance2 > .35f * .35f) {
+        if (adjustment == 2) {
             resetPose(player, position, yaw);
             samplePlayer(s);
-        } else if (distance2 > .05f * .05f || std::abs(delta) > .02f || speed2 > .01f * .01f) {
+        } else if (adjustment == 1) {
             writeXYZ(player->position, position);
             player->rotation.y = yaw;
             writeXYZ(player->localVelocity, {});
@@ -543,18 +306,15 @@ StateSnapshot g_result;
 struct Arrival {
     Mutation command;
     Phase origin{};
-    Counter expires = 0;
-    bool transitioned = false;
-    unsigned stable = 0;
+    ArrivalGate gate;
 
     bool ready(const StateSnapshot& s) {
-        if (!expires || s.timestamp > expires) { expires = 0; return false; }
-        if (s.loading || s.phase.group != origin.group ||
-            std::strncmp(s.phase.name, origin.name, sizeof(origin.name))) transitioned = true;
-        bool destination = command.action == Action::Travel ? transitioned :
-            s.phase.group == command.group && !std::strncmp(s.phase.name, command.name, 32);
-        if (!destination || !s.gameplay) { stable = 0; return false; }
-        return ++stable >= 3;
+        if (!gate.expires) return false;
+        const bool changed = s.loading || s.phase.group != origin.group ||
+            std::strncmp(s.phase.name, origin.name, sizeof(origin.name));
+        const bool destination = s.phase.group == command.group &&
+            !std::strncmp(s.phase.name, command.name, sizeof(command.name));
+        return ndb_arrive(&gate, s.timestamp, changed, command.action == Action::Travel, destination, s.gameplay);
     }
 };
 
@@ -588,7 +348,7 @@ i32 hookSceneTick(ScenePrefix* scene) {
     static PlayerPin pin;
     const char* failure = nullptr;
     if (claimed && command.action == Action::Stabilize) {
-        if (command.pinPlayer && arrival.expires && s.timestamp <= arrival.expires) {
+        if (command.pinPlayer && arrival.gate.expires && s.timestamp <= arrival.gate.expires) {
             failure = "arrival pending";
         } else {
             const char* reason = pin.update(scene, s, &command);
@@ -600,7 +360,7 @@ i32 hookSceneTick(ScenePrefix* scene) {
         if (!failure) {
             arrival = {};
             if (command.action != Action::Teleport && command.hasPosition) {
-                arrival = {command, s.phase, s.timestamp + 30 * g_frequency};
+                arrival = {command, s.phase, {s.timestamp + 30 * g_frequency}};
             }
             StateSnapshot updated;
             sampleScene(updated);
@@ -609,7 +369,7 @@ i32 hookSceneTick(ScenePrefix* scene) {
             updated.tid = s.tid;
             updated.fps = s.fps;
             s = updated;
-            arrival.transitioned = s.loading;
+            arrival.gate.transitioned = s.loading;
         }
     } else if (arrival.ready(s)) {
         if (!teleport(arrival.command)) samplePlayer(s);
@@ -631,7 +391,7 @@ i32 hookSceneTick(ScenePrefix* scene) {
     return result;
 }
 
-string submit(const Mutation& command) {
+StateSnapshot submit(const Mutation& command) {
     std::unique_lock lock(g_stateLock);
     if (g_slot == Slot::Running) throw "previous command still running";
     g_command = command;
@@ -643,154 +403,69 @@ string submit(const Mutation& command) {
     }
     g_slot = Slot::Idle;
     if (g_failure) throw g_failure;
-    auto result = g_result;
-    lock.unlock();
-    if (command.action == Action::Teleport)
-        return Reply().add("player_pos", result.position).add("player_rot_y", result.yaw).finish();
-    if (command.action == Action::Stabilize)
-        return Reply().add("stabilized", result.stabilized).add("enemy_ai_frozen", false)
-            .add("player_pos", result.position).add("player_rot_y", result.yaw).finish();
-    return Reply().add("submitted", 1).finish();
+    return g_result;
 }
 
-Mutation parseMutation(const string& cmd, const Fields& args) {
+Mutation mutation(const Request& req, const char* text, size_t size) {
     Mutation m;
-    if (cmd == "stabilize") {
-        m.action = Action::Stabilize;
-        const bool enabled = get<bool>(args, "enabled");
-        m.pinPlayer = get<bool>(args, "pin_player", true) && enabled;
-        // Validate the request, but no global enemy-only gate has been verified.
-        (void)get<bool>(args, "freeze_enemies", true);
-        m.hasPosition = args.count("pos");
-        if (m.hasPosition) m.position = get<Vec3>(args, "pos");
-        m.hasYaw = args.count("rot_y");
-        if (m.hasYaw) m.yaw = scalar(get<double>(args, "rot_y"));
-        return m;
-    }
-    if (cmd == "teleport") {
-        m.action = Action::Teleport;
-        m.position = {scalar(get<double>(args, "x")), scalar(get<double>(args, "y")),
-                      scalar(get<double>(args, "z"))};
-        m.hasYaw = args.count("rot_y");
-        if (m.hasYaw) m.yaw = scalar(get<double>(args, "rot_y"));
-        return m;
-    }
-    m.hasPosition = args.count("player_pos");
-    if (m.hasPosition) m.position = get<Vec3>(args, "player_pos");
-    if (cmd == "fast_travel" || args.count("transporter_key") || args.count("transporter_id")) {
-        // Only the first 22 indices of travelHashes are transporter keys.
-        static constexpr const char* keys[] = {
-            "ft_BK", "ft_RC", "ft_CC", "ft_CRb", "ft_CS", "ft_DC", "ft_DI", "ft_DO",
-            "ft_DD", "ft_AP", "ft_AP_C", "ft_AP_T2", "ft_AP_T", "ft_PV", "ft_FC",
-            "ft_FC2", "ft_FC3", "ft_RME", "ft_RMI2", "ft_RMI", "ft_SC", "ft_AS"
-        };
-        m.action = Action::Travel;
-        if (args.count("transporter_id")) {
-            const Value& id = args.at("transporter_id");
-            if (auto n = std::get_if<double>(&id)) {
-                if (*n < 1 || *n > std::size(keys) || *n != std::trunc(*n)) throw "invalid transporter index";
-                m.key = keys[size_t(*n) - 1];
-            } else {
-                auto name = get<string>(args, "transporter_id");
-                for (auto key : keys) if (name == key) m.key = key;
-                if (!m.key) throw "unknown transporter id";
-            }
-        }
-        if (args.count("transporter_key")) {
-            auto name = get<string>(args, "transporter_key");
-            if (m.key && name != m.key) throw "conflicting transporter arguments";
-            for (auto key : keys) if (name == key) m.key = key;
-        }
-        if (!m.key) throw "unknown transporter key";
-    } else {
-        auto group = get<double>(args, "phase_group");
-        auto name = get<string>(args, "subphase");
-        if (group < 1 || group > INT32_MAX || group != std::trunc(group)) throw "invalid phase_group";
-        if (name.empty() || name.size() >= sizeof(m.name)) throw "invalid subphase length";
-        m.group = i32(group);
-        std::memcpy(m.name, name.data(), name.size());
+    m.position = req.position;
+    m.yaw = req.yaw;
+    m.hasPosition = req.hasPosition;
+    m.hasYaw = req.hasYaw;
+    m.pinPlayer = req.pinPlayer;
+    switch (req.command) {
+        case Command::Stabilize: m.action = Action::Stabilize; break;
+        case Command::Teleport: m.action = Action::Teleport; break;
+        case Command::Travel:
+            if (!req.transporter || req.transporter > std::size(keys)) throw "invalid transporter index";
+            m.action = Action::Travel;
+            m.key = keys[req.transporter - 1];
+            break;
+        case Command::Scene:
+            if (req.name.start >= req.name.end || req.name.end > size ||
+                req.name.end - req.name.start >= sizeof(m.name)) throw "invalid subphase length";
+            m.group = req.group;
+            std::memcpy(m.name, text + req.name.start, req.name.end - req.name.start);
+            break;
+        default: throw "unknown command";
     }
     return m;
 }
 
-const char* motionName(const Script& script) {
-    return script.locked ? modes[int(script.mode)] : "off";
-}
-
-string cameraCommand(const string& cmd, const Fields& args) {
-    CameraState cam;
-    Script script;
+void cameraCommand(const Request& req, Response& reply) {
+    auto& cam = reply.cam;
+    auto& script = reply.script;
     {
         std::lock_guard lock(g_cameraLock);
         cam = g_camera;
         script = g_script;
     }
-    if (cmd == "camera_get") {
+    if (req.command == Command::CameraGet) {
         if (!cam.available) throw "no live camera commit";
-        return Reply().add("eye", cam.pose.eye).add("target", cam.pose.target).add("up", cam.pose.up)
-            .add("fov_deg", cam.pose.fov * 180 / pi).add("fov_rad", cam.pose.fov)
-            .add("fov", cam.pose.fov).add("pitch", cam.pitch).add("yaw", cam.yaw)
-            .add("roll", cam.roll).add("distance", cam.distance)
-            .add("locked", script.locked).add("motion", motionName(script)).finish();
+        return;
     }
-    if (cmd == "camera_unlock") {
-        script = {};
-    } else if (cmd == "camera_set") {
-        script = {};
-        Pose& p = script.baseline;
-        p.eye = get<Vec3>(args, "eye");
-        p.target = get<Vec3>(args, "target");
-        p.up = get<Vec3>(args, "up", {0, 1, 0});
-        double fov = get<double>(args, "fov", cam.pose.fov);
-        p.fov = scalar(fov > 3.2 ? fov * pi / 180 : fov);
-        if (!valid(p)) throw "invalid camera pose or FOV";
-        script.locked = get<bool>(args, "lock", true);
-        script.once = !script.locked;
-    } else if (cmd == "camera_motion") {
-        auto name = get<string>(args, "mode");
-        auto mode = std::find(std::begin(modes), std::end(modes), name);
-        if (mode == std::end(modes)) throw "unknown motion";
-        if (!script.locked && !cam.available) throw "no camera baseline";
-        Script next;
-        next.baseline = script.locked ?
-            evaluate(script, double(now() - script.start_qpc) / g_frequency) : cam.pose;
-        next.mode = Motion(mode - modes);
-        next.duration = scalar(get<double>(args, "duration_s", 8));
-        next.radius = scalar(get<double>(args, "radius", 4));
-        next.speed = scalar(get<double>(args, "speed", 1));
-        next.amplitude = scalar(get<double>(args, "amplitude", .6));
-        auto& p = next.baseline;
-        if (next.duration <= 0 || !valid(p)) throw "invalid camera motion";
-        if (next.mode != Motion::Still && std::hypot(p.target.x - p.eye.x, p.target.z - p.eye.z) <= 1e-6)
-            throw "motion requires horizontal look direction";
-        next.locked = true;
-        script = next;
-    } else throw "unknown command";
+    double elapsed = script.locked ? double(now() - script.start_qpc) / g_frequency : 0;
+    if (auto reason = ndb_change_camera(&req, &cam.pose, cam.available, elapsed, &script)) throw reason;
     script.start_qpc = now();
     {
         std::lock_guard lock(g_cameraLock);
         g_script = script;
     }
-    return Reply().add("locked", script.locked).add("motion", motionName(script)).finish();
 }
 
-string telemetry(bool ping) {
-    StateSnapshot s;
-    CameraState cam;
-    Script script;
+void telemetry(Response& reply) {
+    auto& s = reply.state;
     {
         std::lock_guard lock(g_stateLock);
         s = g_state;
     }
     {
         std::lock_guard lock(g_cameraLock);
-        cam = g_camera;
-        script = g_script;
+        reply.cam = g_camera;
+        reply.script = g_script;
     }
-    Reply reply;
-    reply.add("pid", GetCurrentProcessId()).add("hooks_installed", true)
-        .add("tick_count", s.ticks).add("camera_commits", cam.commits);
-    if (ping) return reply.finish();
+    reply.pid = GetCurrentProcessId();
+    if (reply.command == Command::Ping) return;
     if (at<volatile u32>(rva::sceneState) != 1 || !s.ticks) {
         i32 cachedFade = s.fadeId;
         phaseStatus(s);
@@ -800,36 +475,39 @@ string telemetry(bool ping) {
         s.position = s.velocity = {};
         s.yaw = 0;
     }
-    string_view phase(s.phase.name, strnlen(s.phase.name, sizeof(s.phase.name)));
-    return reply.add("frame", s.ticks).add("fps", s.fps)
-        .add("phase_group", s.phase.group).add("subphase", phase)
-        .add("phase_state", s.phaseState).add("scene_state", s.sceneState)
-        .add("phase_pending", s.pending).add("scene_fade_id", s.fadeId)
-        .add("is_loading", s.loading).add("is_fading", s.fading).add("in_gameplay", s.gameplay)
-        .add("in_title", s.title).add("title_state", s.titleState).add("title_step", s.titleStep)
-        .add("has_player", s.hasPlayer).add("player_pos", s.position)
-        .add("player_rot_y", s.yaw).add("player_vel", s.velocity)
-        .add("stabilized", s.stabilized).add("enemy_ai_frozen", false)
-        .add("camera_eye", cam.pose.eye).add("camera_target", cam.pose.target).add("camera_up", cam.pose.up)
-        .add("camera_fov_deg", cam.pose.fov * 180 / pi)
-        .add("camera_locked", script.locked).add("camera_motion", motionName(script))
-        .add("width", s.width).add("height", s.height).add("active_width", s.activeWidth)
-        .add("active_height", s.activeHeight).add("aa_setting", s.aa).add("aa_active", s.activeAA)
-        .add("smaa", s.smaa).add("sim_tid", s.tid).add("cam_tid", cam.tid).finish();
 }
 
-string dispatch(string_view line) {
+// One command per newline-delimited connection. All input spans are consumed
+// before formatting into the same buffer. Errors contain static text only.
+size_t format(Message& buffer, const Response& reply, const char* reason = nullptr) {
+    return ndb_reply(&reply, reinterpret_cast<const u8*>(reason),
+                     reason ? std::strlen(reason) : 0, &buffer);
+}
+
+size_t dispatch(Message& buffer, size_t size) {
+    // serveClient is serialized on the sole socket thread.
+    static Field fields[fieldCapacity];
+    Response reply{};
     try {
-        auto args = Parser(line).parse();
-        auto cmd = get<string>(args, "cmd");
-        if (cmd == "ping" || cmd == "state") return telemetry(cmd == "ping");
-        if (cmd == "warp" || cmd == "fast_travel" || cmd == "teleport" || cmd == "stabilize")
-            return submit(parseMutation(cmd, args));
-        return cameraCommand(cmd, args);
+        Request req{};
+        if (auto reason = ndb_decode(buffer.data, size, fields, fieldCapacity, &req))
+            return format(buffer, reply, reason);
+        reply.command = req.command;
+        switch (req.command) {
+            case Command::Ping: case Command::State:
+                telemetry(reply);
+                break;
+            case Command::Scene: case Command::Travel: case Command::Teleport: case Command::Stabilize:
+                reply.state = submit(mutation(req, reinterpret_cast<char*>(buffer.data), size));
+                break;
+            default:
+                cameraCommand(req, reply);
+        }
+        return format(buffer, reply);
     } catch (const char* reason) {
-        return error(reason);
+        return format(buffer, reply, reason);
     } catch (...) {
-        return error("internal companion error");
+        return format(buffer, reply, "internal companion error");
     }
 }
 
@@ -1049,24 +727,24 @@ void serveClient(SOCKET client) {
     DWORD timeout = 1000;
     if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout)) ||
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout))) return;
-    char buffer[8192];
-    size_t used = 0;
+    Message message{};
+    auto buffer = reinterpret_cast<char*>(message.data);
+    size_t used = 0, response = 0;
     auto deadline = GetTickCount64() + timeout;
-    string response;
-    while (used < sizeof(buffer) && GetTickCount64() < deadline) {
-        int n = recv(client, buffer + used, int(sizeof(buffer) - used), 0);
+    while (used < lineCapacity && GetTickCount64() < deadline) {
+        int n = recv(client, buffer + used, int(lineCapacity - used), 0);
         if (n <= 0) return;
         auto end = static_cast<char*>(std::memchr(buffer + used, '\n', n));
         if (end) {
-            response = dispatch(string_view(buffer, end - buffer));
+            response = dispatch(message, end - buffer);
             break;
         }
         used += n;
     }
-    if (response.empty()) response = error("missing newline or oversized request");
+    if (!response) response = format(message, {}, "missing newline or oversized request");
     size_t sent = 0;
-    while (sent < response.size()) {
-        int n = send(client, response.data() + sent, int(response.size() - sent), 0);
+    while (sent < response) {
+        int n = send(client, buffer + sent, int(response - sent), 0);
         if (n <= 0) break;
         sent += n;
     }

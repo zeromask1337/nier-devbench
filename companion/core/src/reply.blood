@@ -1,0 +1,245 @@
+namespace companion
+
+@repr(C)
+@derive(Copy)
+pub struct Phase { group: i32 = 0, hash: u32 = 0, name: [u8; 32] = [0u8; 32] }
+
+@repr(C)
+pub struct StateSnapshot {
+    ticks: i64 = 0
+    timestamp: i64 = 0
+    fps: f64 = 0.0
+    tid: u32 = 0
+    phase: Phase = Phase{}
+    phase_state: u32 = 0
+    scene_state: u32 = 0
+    pending: u32 = 0
+    fade_id: i32 = -1
+    loading: u8 = 1
+    fading: u8 = 0
+    gameplay: u8 = 0
+    title: u8 = 0
+    has_player: u8 = 0
+    stabilized: u8 = 0
+    title_state: i32 = -1
+    title_step: i32 = -1
+    position: Vec3 = Vec3{}
+    velocity: Vec3 = Vec3{}
+    yaw: f32 = 0.0
+    width: u32 = 0
+    height: u32 = 0
+    active_width: u32 = 0
+    active_height: u32 = 0
+    aa: u32 = 0
+    active_aa: u32 = 0
+    smaa: u32 = 0
+}
+
+@repr(C)
+pub struct CameraState {
+    pose: Pose = Pose{}
+    pitch: f32 = 0.0
+    yaw: f32 = 0.0
+    roll: f32 = 0.0
+    distance: f32 = 0.0
+    commits: i64 = 0
+    tid: u32 = 0
+    available: u8 = 0
+}
+
+@repr(C)
+pub struct Response {
+    command: u32 = 0
+    pid: u32 = 0
+    state: StateSnapshot = StateSnapshot{}
+    cam: CameraState = CameraState{}
+    script: Script = Script{}
+}
+
+@repr(C)
+pub struct Message { used: u64 = 0, data: [u8; 8192] = [0u8; 8192] }
+
+extern service Numbers {
+    fn integer(value: i64, mut dst: [u8]) -> u64 = "ndb_i64"
+    fn single(value: f32, mut dst: [u8]) -> u64 = "ndb_f32"
+    fn double(value: f64, mut dst: [u8]) -> u64 = "ndb_f64"
+}
+
+// Reuse the socket buffer once all input spans have been consumed. An
+// overflow marks the entire reply invalid. Never send truncated JSON.
+priv fn Message.byte(mut w: Message, c: u8) {
+    if w.used >= w.data.len() { w.used = std.u64.MAX; return }
+    w.data[w.used] = c
+    w.used += 1
+}
+
+priv fn Message.text(mut w: Message, s: [u8]) {
+    for c in s { w.byte(c) }
+}
+
+priv fn Message.quoted(mut w: Message, s: [u8]) {
+    w.byte('"')
+    for c in s {
+        if c == 0 { break }
+        if c == '"' || c == '\\' { w.byte('\\') }
+        w.byte(if c >= 32 && c <= 126 { c } else { '?' })
+    }
+    w.byte('"')
+}
+
+priv fn Message.advance(mut w: Message, n: u64) {
+    if n == 0 || w.used > w.data.len() || n > w.data.len() - w.used { w.used = std.u64.MAX; return }
+    w.used += n
+}
+
+priv fn Message.key(mut w: Message, key: [u8]) {
+    w.text(b",\"")
+    w.text(key)
+    w.text(b"\":")
+}
+
+priv fn Message.integer(mut w: Message, key: [u8], n: i64) needs { Numbers } {
+    w.key(key)
+    let i = w.used
+    if i < w.data.len() {
+        let written = Numbers.integer(n, mut w.data[i..])
+        w.advance(written)
+    }
+}
+
+priv fn Message.double(mut w: Message, key: [u8], n: f64) needs { Numbers } {
+    w.key(key)
+    let i = w.used
+    if i < w.data.len() {
+        let written = Numbers.double(if std.f64.is_finite(n) { n } else { 0.0 }, mut w.data[i..])
+        w.advance(written)
+    }
+}
+
+priv fn Message.scalar(mut w: Message, n: f32) needs { Numbers } {
+    let i = w.used
+    if i < w.data.len() {
+        let written = Numbers.single(if std.f32.is_finite(n) { n } else { 0.0 }, mut w.data[i..])
+        w.advance(written)
+    }
+}
+
+priv fn Message.single(mut w: Message, key: [u8], n: f32) needs { Numbers } {
+    w.key(key)
+    w.scalar(n)
+}
+
+priv fn Message.point(mut w: Message, key: [u8], p: Vec3) needs { Numbers } {
+    w.key(key)
+    w.byte('[')
+    w.scalar(p.x)
+    w.byte(',')
+    w.scalar(p.y)
+    w.byte(',')
+    w.scalar(p.z)
+    w.byte(']')
+}
+
+priv fn Message.flag(mut w: Message, key: [u8], on: bool) {
+    w.key(key)
+    if on { w.text(b"true") } else { w.text(b"false") }
+}
+
+priv fn Message.motion(mut w: Message, key: [u8], script: Script) {
+    w.key(key)
+    if script.locked == 0 { w.quoted(b"off") }
+    else if script.path.mode == ORBIT { w.quoted(b"orbit360") }
+    else if script.path.mode == PAN { w.quoted(b"pan_lr") }
+    else if script.path.mode == RUN { w.quoted(b"run_forward") }
+    else { w.quoted(b"still") }
+}
+
+priv fn degrees(fov: f32) -> f64 { (fov * 180.0f32).to_f64() / std.f64.PI }
+
+priv fn Message.telemetry(mut w: Message, r: Response) needs { Numbers } {
+    w.integer(b"pid", r.pid.to_i64())
+    w.flag(b"hooks_installed", true)
+    w.integer(b"tick_count", r.state.ticks)
+    w.integer(b"camera_commits", r.cam.commits)
+    if r.command == PING { return }
+    w.integer(b"frame", r.state.ticks)
+    w.double(b"fps", r.state.fps)
+    w.integer(b"phase_group", r.state.phase.group.to_i64())
+    w.key(b"subphase")
+    w.quoted(r.state.phase.name)
+    w.integer(b"phase_state", r.state.phase_state.to_i64())
+    w.integer(b"scene_state", r.state.scene_state.to_i64())
+    w.integer(b"phase_pending", r.state.pending.to_i64())
+    w.integer(b"scene_fade_id", r.state.fade_id.to_i64())
+    w.flag(b"is_loading", r.state.loading != 0)
+    w.flag(b"is_fading", r.state.fading != 0)
+    w.flag(b"in_gameplay", r.state.gameplay != 0)
+    w.flag(b"in_title", r.state.title != 0)
+    w.integer(b"title_state", r.state.title_state.to_i64())
+    w.integer(b"title_step", r.state.title_step.to_i64())
+    w.flag(b"has_player", r.state.has_player != 0)
+    w.point(b"player_pos", r.state.position)
+    w.single(b"player_rot_y", r.state.yaw)
+    w.point(b"player_vel", r.state.velocity)
+    w.flag(b"stabilized", r.state.stabilized != 0)
+    w.flag(b"enemy_ai_frozen", false)
+    w.point(b"camera_eye", r.cam.pose.eye)
+    w.point(b"camera_target", r.cam.pose.target)
+    w.point(b"camera_up", r.cam.pose.up)
+    w.double(b"camera_fov_deg", degrees(r.cam.pose.fov))
+    w.flag(b"camera_locked", r.script.locked != 0)
+    w.motion(b"camera_motion", r.script)
+    w.integer(b"width", r.state.width.to_i64())
+    w.integer(b"height", r.state.height.to_i64())
+    w.integer(b"active_width", r.state.active_width.to_i64())
+    w.integer(b"active_height", r.state.active_height.to_i64())
+    w.integer(b"aa_setting", r.state.aa.to_i64())
+    w.integer(b"aa_active", r.state.active_aa.to_i64())
+    w.integer(b"smaa", r.state.smaa.to_i64())
+    w.integer(b"sim_tid", r.state.tid.to_i64())
+    w.integer(b"cam_tid", r.cam.tid.to_i64())
+}
+
+priv fn Message.camera(mut w: Message, r: Response) needs { Numbers } {
+    if r.command == CAMERA_GET {
+        w.point(b"eye", r.cam.pose.eye)
+        w.point(b"target", r.cam.pose.target)
+        w.point(b"up", r.cam.pose.up)
+        w.double(b"fov_deg", degrees(r.cam.pose.fov))
+        w.single(b"fov_rad", r.cam.pose.fov)
+        w.single(b"fov", r.cam.pose.fov)
+        w.single(b"pitch", r.cam.pitch)
+        w.single(b"yaw", r.cam.yaw)
+        w.single(b"roll", r.cam.roll)
+        w.single(b"distance", r.cam.distance)
+    }
+    w.flag(b"locked", r.script.locked != 0)
+    w.motion(b"motion", r.script)
+}
+
+@c_fn("ndb_reply", signal_safe: true)
+pub fn reply(r: Response, err: [u8], mut w: Message) -> u64 needs { Numbers } {
+    w.used = 0
+    if !err.is_empty() {
+        w.text(b"{\"ok\":false,\"error\":")
+        w.quoted(err)
+    } else {
+        w.text(b"{\"ok\":true")
+        if r.command == PING || r.command == STATE {
+            w.telemetry(r)
+        } else if r.command == SCENE || r.command == TRAVEL {
+            w.integer(b"submitted", 1)
+        } else if r.command == STABILIZE || r.command == TELEPORT {
+            if r.command == STABILIZE {
+                w.flag(b"stabilized", r.state.stabilized != 0)
+                w.flag(b"enemy_ai_frozen", false)
+            }
+            w.point(b"player_pos", r.state.position)
+            w.single(b"player_rot_y", r.state.yaw)
+        } else {
+            w.camera(r)
+        }
+    }
+    w.text(b"}\n")
+    if w.used > w.data.len() { 0 } else { w.used }
+}

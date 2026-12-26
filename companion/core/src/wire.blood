@@ -1,0 +1,350 @@
+namespace companion
+
+// The caller owns an 8192-byte line and scratch records. Decode escapes in the
+// consumed part of the line, so even an unknown field never requires a heap
+// allocation. Retain all key spans until dispatch to reject duplicates.
+@repr(C) @derive(Copy)
+pub struct Span { start: u32 = 0, end: u32 = 0 }
+
+priv const TEXT: u32 = 1
+priv const NUMBER: u32 = 2
+priv const BOOLEAN: u32 = 3
+priv const VECTOR: u32 = 4
+
+@repr(C) @derive(Copy)
+pub struct Field {
+    key: Span = Span{}
+    text: Span = Span{}
+    number: f64 = 0.0
+    point: Vec3 = Vec3{}
+    kind: u32 = 0
+}
+
+@repr(C)
+pub struct Request {
+    command: u32 = 0
+    group: i32 = 0
+    name: Span = Span{}
+    transporter: u32 = 0
+    pin_player: u32 = 0
+    has_position: u32 = 0
+    has_yaw: u32 = 0
+    position: Vec3 = Vec3{}
+    yaw: f32 = 0.0
+    lock: u32 = 0
+    has_fov: u32 = 0
+    path: Path = Path{}
+}
+
+extern service Wire {
+    // Reuse the C++ standard library's locale-independent decimal conversion
+    // and the adapter's table of static engine key strings.
+    fn decimal(token: [u8]) -> f64 = "ndb_decimal"
+    fn travel_id(name: [u8]) -> u32 = "ndb_travel_id"
+}
+
+@derive(Copy)
+priv struct BadRequest { message: std.ffi.CStr }
+priv fn bad(message: std.ffi.CStr) -> BadRequest { BadRequest { message } }
+
+priv fn space(data: [u8], mut i: u64) {
+    while i < data.len() && (data[i] == 32 || data[i] == 9 || data[i] == 13) { i += 1 }
+}
+
+priv fn take(data: [u8], mut i: u64, byte: u8) -> bool {
+    space(data, mut i)
+    if i >= data.len() || data[i] != byte { return false }
+    i += 1
+    true
+}
+
+priv fn require(data: [u8], mut i: u64, byte: u8) fails { BadRequest } {
+    if !take(data, mut i, byte) { fail bad(c"invalid JSON") }
+}
+
+priv fn next(data: [u8], mut i: u64) -> u8 fails { BadRequest } {
+    if i >= data.len() { fail bad(c"truncated string") }
+    let byte = data[i]
+    i += 1
+    byte
+}
+
+priv fn quoted(mut data: [u8], mut i: u64) -> Span fails { BadRequest } {
+    require(data, mut i, 34)?
+    let start = i
+    let dest = i
+    loop {
+        let c = next(data, mut i)?
+        if c == 34 { return Span { start: start.to_u32(), end: dest.to_u32() } }
+        if c == 92 {
+            c = next(data, mut i)?
+            if c == 117 {
+                let n = 0u32
+                for _ in 0..4 {
+                    let d = next(data, mut i)?.to_u32()
+                    n *= 16
+                    if 48 <= d && d <= 57 { n += d - 48 }
+                    else if 97 <= d && d <= 102 { n += d - 87 }
+                    else if 65 <= d && d <= 70 { n += d - 55 }
+                    else { fail bad(c"bad unicode escape") }
+                }
+                if n > 126 { fail bad(c"expected ASCII") }
+                c = n.to_u8()
+            } else if c != 34 && c != 92 && c != 47 { fail bad(c"unsupported escape") }
+        }
+        if c < 32 || c > 126 { fail bad(c"expected printable ASCII") }
+        if dest >= data.len() { fail bad(c"truncated string") }
+        data[dest] = c
+        dest += 1
+    }
+}
+
+priv fn digits(data: [u8], mut i: u64) fails { BadRequest } {
+    let start = i
+    while i < data.len() && data[i] >= 48 && data[i] <= 57 { i += 1 }
+    if i == start { fail bad(c"expected digits") }
+}
+
+priv fn number(data: [u8], mut i: u64) -> f64 needs { Wire } fails { BadRequest } {
+    space(data, mut i)
+    let start = i
+    if i < data.len() && data[i] == 45 { i += 1 }
+    if i < data.len() && data[i] == 48 { i += 1 } else { digits(data, mut i)? }
+    if i < data.len() && data[i] == 46 {
+        i += 1
+        digits(data, mut i)?
+    }
+    if i < data.len() && (data[i] == 101 || data[i] == 69) {
+        i += 1
+        if i < data.len() && (data[i] == 43 || data[i] == 45) { i += 1 }
+        digits(data, mut i)?
+    }
+    if start >= i || i > data.len() { fail bad(c"invalid number") }
+    let n = Wire.decimal(data[start..i])
+    if !std.f64.is_finite(n) { fail bad(c"invalid number") }
+    n
+}
+
+priv fn scalar(n: f64) -> f32 fails { BadRequest } {
+    if !std.f64.is_finite(n) || std.f64.abs(n) > std.f32.MAX.to_f64() { fail bad(c"number out of range") }
+    n.to_f32()
+}
+
+priv fn field(mut data: [u8], mut i: u64) -> Field needs { Wire } fails { BadRequest } {
+    let key = quoted(mut data, mut i)?
+    require(data, mut i, 58)?
+    space(data, mut i)
+    if i >= data.len() { fail bad(c"missing value") }
+    if data[i] == 34 { return Field { key, kind: TEXT, text: quoted(mut data, mut i)? } }
+    if i + 4 <= data.len() && data[i..i+4] == b"true" {
+        i += 4
+        return Field { key, kind: BOOLEAN, number: 1.0 }
+    }
+    if i + 5 <= data.len() && data[i..i+5] == b"false" {
+        i += 5
+        return Field { key, kind: BOOLEAN }
+    }
+    if take(data, mut i, 91) {
+        let x = scalar(number(data, mut i)?)?
+        require(data, mut i, 44)?
+        let y = scalar(number(data, mut i)?)?
+        require(data, mut i, 44)?
+        let z = scalar(number(data, mut i)?)?
+        require(data, mut i, 93)?
+        return Field { key, kind: VECTOR, point: Vec3 { x, y, z } }
+    }
+    Field { key, kind: NUMBER, number: number(data, mut i)? }
+}
+
+priv fn matches(data: [u8], span: Span, value: [u8]) -> bool {
+    let a = span.start.to_u64()
+    let b = span.end.to_u64()
+    a <= b && b <= data.len() && data[a..b] == value
+}
+
+priv fn parse(mut data: [u8], mut fields: [Field]) -> u64 needs { Wire } fails { BadRequest } {
+    let i = 0u64
+    let n = 0u64
+    require(data, mut i, 123)?
+    loop {
+        let item = field(mut data, mut i)?
+        let key = item.key
+        let a = key.start.to_u64()
+        let b = key.end.to_u64()
+        if a > b || b > data.len() { fail bad(c"invalid JSON") }
+        for j in 0..n {
+            let prev = fields[j].key
+            if matches(data, prev, data[a..b]) {
+                fail bad(c"duplicate field")
+            }
+        }
+        if n >= fields.len() { fail bad(c"missing newline or oversized request") }
+        fields[n] = item
+        n += 1
+        if !take(data, mut i, 44) { break }
+    }
+    require(data, mut i, 125)?
+    space(data, mut i)
+    if i != data.len() { fail bad(c"trailing JSON") }
+    n
+}
+
+priv fn lookup(data: [u8], fields: [Field], name: [u8]) -> Field {
+    for f in fields {
+        if matches(data, f.key, name) { return f }
+    }
+    Field{}
+}
+
+priv fn check(f: Field, kind: u32) -> Field fails { BadRequest } {
+    if f.kind == 0 { fail bad(c"missing argument") }
+    if f.kind != kind { fail bad(c"wrong argument type") }
+    f
+}
+
+priv fn flag(f: Field, fallback: u32) -> u32 fails { BadRequest } {
+    if f.kind == 0 { return fallback }
+    if check(f, BOOLEAN)?.number != 0.0 { 1 } else { 0 }
+}
+
+priv fn decimal(f: Field, fallback: f64) -> f64 fails { BadRequest } {
+    scalar(if f.kind == 0 { fallback } else { check(f, NUMBER)?.number })?.to_f64()
+}
+
+priv fn travel_key(data: [u8], f: Field) -> u32 needs { Wire } fails { BadRequest } {
+    let name = check(f, TEXT)?.text
+    let a = name.start.to_u64()
+    let b = name.end.to_u64()
+    if a > b || b > data.len() { fail bad(c"invalid JSON") }
+    Wire.travel_id(data[a..b])
+}
+
+priv fn travel(data: [u8], id: Field, key: Field) -> u32 needs { Wire } fails { BadRequest } {
+    let index = 0u32
+    if id.kind == NUMBER {
+        if id.number < 1.0 || id.number > 22.0 || id.number != std.f64.trunc(id.number) {
+            fail bad(c"invalid transporter index")
+        }
+        index = id.number.to_u32()
+    } else if id.kind != 0 {
+        index = travel_key(data, id)?
+        if index == 0 { fail bad(c"unknown transporter id") }
+    }
+    if key.kind != 0 {
+        let n = travel_key(data, key)?
+        if index != 0 && n != index { fail bad(c"conflicting transporter arguments") }
+        index = n
+    }
+    if index == 0 { fail bad(c"unknown transporter key") }
+    index
+}
+
+// These IDs are the wire-to-adapter ABI, independent of engine enumeration.
+priv const PING: u32 = 0
+priv const STATE: u32 = 1
+priv const SCENE: u32 = 2
+priv const TRAVEL: u32 = 3
+priv const TELEPORT: u32 = 4
+priv const STABILIZE: u32 = 5
+priv const CAMERA_GET: u32 = 6
+priv const CAMERA_UNLOCK: u32 = 7
+priv const CAMERA_SET: u32 = 8
+priv const CAMERA_MOTION: u32 = 9
+
+priv fn command(data: [u8], fields: [Field]) -> Request needs { Wire } fails { BadRequest } {
+    let cmd = check(lookup(data, fields, b"cmd"), TEXT)?.text
+    if matches(data, cmd, b"ping") { return Request { command: PING } }
+    if matches(data, cmd, b"state") { return Request { command: STATE } }
+    if matches(data, cmd, b"camera_get") { return Request { command: CAMERA_GET } }
+    if matches(data, cmd, b"camera_unlock") { return Request { command: CAMERA_UNLOCK } }
+    if matches(data, cmd, b"camera_set") {
+        let req = Request { command: CAMERA_SET }
+        req.path.baseline.eye = check(lookup(data, fields, b"eye"), VECTOR)?.point
+        req.path.baseline.target = check(lookup(data, fields, b"target"), VECTOR)?.point
+        let up = lookup(data, fields, b"up")
+        if up.kind != 0 { req.path.baseline.up = check(up, VECTOR)?.point }
+        let fov = lookup(data, fields, b"fov")
+        if fov.kind != 0 {
+            let angle = check(fov, NUMBER)?.number
+            req.has_fov = 1
+            req.path.baseline.fov = scalar(if angle > 3.2 { angle * std.f64.PI / 180.0 } else { angle })?
+            if !valid(req.path.baseline) { fail bad(c"invalid camera pose or FOV") }
+        }
+        req.lock = flag(lookup(data, fields, b"lock"), 1)?
+        return req
+    }
+    if matches(data, cmd, b"camera_motion") {
+        let req = Request { command: CAMERA_MOTION, lock: 1 }
+        let name = check(lookup(data, fields, b"mode"), TEXT)?.text
+        req.path.mode = if matches(data, name, b"still") { STILL }
+            else if matches(data, name, b"orbit360") { ORBIT }
+            else if matches(data, name, b"pan_lr") { PAN }
+            else if matches(data, name, b"run_forward") { RUN }
+            else { fail bad(c"unknown motion") }
+        req.path.duration = decimal(lookup(data, fields, b"duration_s"), 8.0)?
+        req.path.radius = decimal(lookup(data, fields, b"radius"), 4.0)?
+        req.path.speed = decimal(lookup(data, fields, b"speed"), 1.0)?
+        req.path.amplitude = decimal(lookup(data, fields, b"amplitude"), 0.6)?
+        return req
+    }
+    let stabilize = matches(data, cmd, b"stabilize")
+    if stabilize || matches(data, cmd, b"teleport") {
+        let req = Request { command: if stabilize { STABILIZE } else { TELEPORT } }
+        if stabilize {
+            let enabled = check(lookup(data, fields, b"enabled"), BOOLEAN)?.number != 0.0
+            let pin_player = flag(lookup(data, fields, b"pin_player"), 1)?
+            if enabled { req.pin_player = pin_player }
+            // Validate the request, but no global enemy-only gate has been verified.
+            let _ = flag(lookup(data, fields, b"freeze_enemies"), 1)?
+            let pos = lookup(data, fields, b"pos")
+            if pos.kind != 0 {
+                req.position = check(pos, VECTOR)?.point
+                req.has_position = 1
+            }
+        } else {
+            req.position = Vec3 {
+                x: scalar(check(lookup(data, fields, b"x"), NUMBER)?.number)?,
+                y: scalar(check(lookup(data, fields, b"y"), NUMBER)?.number)?,
+                z: scalar(check(lookup(data, fields, b"z"), NUMBER)?.number)?,
+            }
+        }
+        let yaw = lookup(data, fields, b"rot_y")
+        if yaw.kind != 0 {
+            req.yaw = scalar(check(yaw, NUMBER)?.number)?
+            req.has_yaw = 1
+        }
+        return req
+    }
+    let fast = matches(data, cmd, b"fast_travel")
+    if !fast && !matches(data, cmd, b"warp") { fail bad(c"unknown command") }
+    let req = Request { command: SCENE }
+    let pos = lookup(data, fields, b"player_pos")
+    if pos.kind != 0 {
+        req.position = check(pos, VECTOR)?.point
+        req.has_position = 1
+    }
+    let id = lookup(data, fields, b"transporter_id")
+    let key = lookup(data, fields, b"transporter_key")
+    if fast || id.kind != 0 || key.kind != 0 {
+        req.command = TRAVEL
+        req.transporter = travel(data, id, key)?
+    } else {
+        let group = check(lookup(data, fields, b"phase_group"), NUMBER)?.number
+        let name = check(lookup(data, fields, b"subphase"), TEXT)?.text
+        if group < 1.0 || group > std.i32.MAX.to_f64() || group != std.f64.trunc(group) {
+            fail bad(c"invalid phase_group")
+        }
+        if name.start >= name.end || name.end - name.start >= 32 { fail bad(c"invalid subphase length") }
+        req.group = group.to_i32()
+        req.name = name
+    }
+    req
+}
+
+@c_fn("ndb_decode", signal_safe: true)
+pub fn decode(mut data: [u8], mut fields: [Field], mut dst: Request) -> Option<std.ffi.CStr> needs { Wire } {
+    if data.len() >= 8192 { return .Some(c"missing newline or oversized request") }
+    let n = parse(mut data, mut fields) catch { e => return .Some(e.message) }
+    dst = command(data, fields[0..n]) catch { e => return .Some(e.message) }
+    .None
+}

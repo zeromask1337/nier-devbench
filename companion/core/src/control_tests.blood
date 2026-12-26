@@ -1,0 +1,64 @@
+namespace companion
+
+test "camera paths preserve the reference pose and elapsed phase" {
+    provide { Math } {
+        let baseline = Pose { eye: Vec3 { z: -4.0 }, fov: 1.0 }
+        let p = Pose{}
+        let path = Path { baseline, mode: ORBIT }
+        assert camera(path, 2.0, mut p) == 1
+        assert p.eye.x == -4.0 && std.f32.abs(p.eye.z) < 1e-6
+        assert path.baseline.eye.z == -4.0
+        path.mode = PAN
+        path.amplitude = std.f64.HALF_PI
+        assert camera(path, 2.0, mut p) == 1
+        assert p.target.x == 4.0 && p.target.z == -4.0
+        path.mode = RUN
+        path.amplitude = 0.5
+        assert camera(path, 2.0, mut p) == 1
+        assert p.eye.z == -1.0 && p.target.z == 3.0
+        path.mode = STILL
+        assert camera(path, 2.0, mut p) == 1
+        assert p.eye.z == -4.0 && p.target.z == 0.0
+        path.baseline.up = Vec3 { z: 1.0 }
+        assert camera(path, 0.0, mut p) == 0
+    }
+}
+
+test "a rejected camera transition retains the previous locked path" {
+    provide { Math } {
+        let old = Script { locked: 1, start: 5 }
+        old.path.baseline = Pose { eye: Vec3 { z: -2.0 }, fov: 1.0 }
+        let req = Request { command: CAMERA_MOTION, lock: 1 }
+        req.path.duration = 0.0
+        assert change_camera(req, Pose{}, 0, 0.0, mut old).is_some()
+        assert old.start == 5 && old.locked == 1 && old.path.duration == 8.0
+        req.path.duration = 1.0
+        assert change_camera(req, Pose{}, 0, 0.0, mut old).is_none()
+        assert old.path.duration == 1.0 && old.path.baseline.eye.z == -2.0
+    }
+}
+
+test "stabilization ignores tiny drift and catches non-finite state" {
+    provide { Math } {
+        let origin = Vec3{}
+        assert pin(Vec3 { x: 0.05 }, origin, origin, std.f32.TAU, 0.0) == 0
+        assert pin(Vec3 { x: 0.35 }, origin, origin, 0.0, 0.0) == 1
+        assert pin(Vec3 { x: 0.36 }, origin, origin, 0.0, 0.0) == 2
+        assert pin(origin, origin, Vec3 { z: 0.011 }, 0.0, 0.0) == 1
+        assert pin(origin, origin, origin, 0.021, 0.0) == 1
+        assert pin(origin, origin, origin, std.f32.NAN, 0.0) == -1
+        assert pin(origin, origin, Vec3 { y: std.f32.INFINITY }, 0.0, 0.0) == -1
+    }
+}
+
+test "arrival waits for the destination and three consecutive gameplay ticks" {
+    let a = Arrival { expires: 10 }
+    assert arrive(mut a, 1, 0, 0, 0, 1) == 0 && a.stable == 0
+    assert arrive(mut a, 2, 1, 0, 1, 1) == 0 && a.stable == 1
+    assert arrive(mut a, 3, 0, 0, 1, 1) == 0
+    assert arrive(mut a, 4, 0, 0, 1, 0) == 0 && a.stable == 0
+    assert arrive(mut a, 8, 0, 0, 1, 1) == 0
+    assert arrive(mut a, 9, 0, 0, 1, 1) == 0
+    assert arrive(mut a, 10, 0, 0, 1, 1) == 1
+    assert arrive(mut a, 11, 0, 0, 1, 1) == 0 && a.expires == 0
+}
