@@ -1,0 +1,148 @@
+namespace telemetry
+
+priv fn put_op(mut event: BurstEvent, op: str) {
+    for i in 0..op.len() { event.op[i] = op.byte(i) }
+}
+
+test "burst CSV preserves column order, wrapped device ticks and raw unavailable timestamps" {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let e = BurstEvent { event: 3, frame: 2, parent: 1, start_tick: 253, end_tick: 5, bits: 8,
+                         available: 1, w: 1, h: 2, format: 3, samples: 4, resolve: 5, colors: 6,
+                         depth_format: 7, depth_samples: 8, load: 9, store: 10, draws: 11, indexed: 12,
+                         vertices: 13, indices: 14, x: 15, y: 16, z: 17, barriers: 18, color_w: 19, color_h: 20, clears: 21 }
+    put_op(mut e, "draw")
+    append_event(mut buf, e, 2.5)?
+    assert buf.to_str()? == "3,2,draw,1,253,5,8,1,0.02,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21\n"
+    buf.clear()
+    e.bits = 64
+    e.start_tick = std.u64.MAX
+    append_event(mut buf, e, 1.0)?
+    assert buf.to_str()?.starts_with("3,2,draw,1,18446744073709551615,5,64,1,0.006,")
+    buf.clear()
+    e.available = 0
+    append_event(mut buf, e, 1.0)?
+    assert buf.to_str()?.starts_with("3,2,draw,1,18446744073709551615,5,64,0,0,")
+    e.bits = 0
+    assert (try append_event(mut buf, e, 1.0)).is_err()
+    e.bits = 65
+    assert (try append_event(mut buf, e, 1.0)).is_err()
+}
+
+test "burst shader CSV and audit retain offenders only once and exclude detailed child draws" {
+    let audit = MsaaAudit {}
+    let u = BurstUse { event: 5, frame: 4, pipeline: 1, samples: 8, shading: 1, minimum: 0.125,
+                       draws: 3, indexed: 2, vertices: 10, indices: 64, dispatches: 0, first_draw: 9 }
+    u.vs = BurstStage { bytes: 42, fnv: b"0123456789abcdef", sha: ['b'; 64] }
+    u.fs = BurstStage { bytes: 123, sha: ['a'; 64] }
+    let buf = std.bytes.Bytes.with_capacity(512)
+    append_use(mut buf, u)?
+    let a = std.text.from_utf8_slice(u.fs.sha)?
+    let b = std.text.from_utf8_slice(u.vs.sha)?
+    assert buf.to_str()? == "5,4,1,$b,$a,,42,123,0,0123456789abcdef,,,,,,8,1,0.125,0,3,2,10,64,0,9\n"
+    audit_record(mut audit, u)?
+    u.fs = BurstStage {}
+    u.samples = 1
+    u.depth_samples = 8
+    u.shading = 0
+    u.sample = 1
+    audit_record(mut audit, u)?
+    audit_record(mut audit, u)?
+    u.parent = 1
+    audit_record(mut audit, u)?
+    audit_record(mut audit, BurstUse { draws: 4, color_samples: 8 })?
+    audit_record(mut audit, BurstUse { draws: 4, samples: 4 })?
+    assert audit_json(audit) == "{\"draws_8x\":13,\"sample_shading_draws\":9,\"unknown_draws\":4,\"offenders\":[\"$a\",\"$b\"]}\n"
+}
+
+test "burst publication can stream many batches with split events and uses" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let info = BurstInfo { pid: 342, first_frame: 8, frames: 2, requested_frames: 3,
+                               queries: 1024, missing: 4, skipped: 3, result: -1, profile_draws: 1 }
+        let pass = 0u64
+        let rows = Vec.filled<BurstEvent>(64, BurstEvent {})
+        let uses = Vec.filled<BurstUse>(64, BurstUse { event: 1, samples: 8, draws: 1 })
+        publish_burst(dir.path(), "zone", info) { mut out =>
+            let n = if pass < 8 { 64u64 } else { 0u64 }
+            let m = if pass < 9 { 64u64 } else { 0u64 }
+            for i in 0..n {
+                let id = (pass * 64 + i) * 2 + 1
+                rows[i] = BurstEvent { event: id.to_u32(), bits: 64, end_tick: id, available: 1 }
+                put_op(mut rows[i], "dispatch_indirect")
+            }
+            pass += 1
+            append_batch(mut out, rows[..n], uses[..m], info.period_ns)?
+        }?
+        let events = std.sys.Fs.read_text(dir.join("zone.events.csv")?)?
+        let shaders = std.sys.Fs.read_text(dir.join("zone.shaders.csv")?)?
+        assert events.starts_with(EVENT_FIELDS) && shaders.starts_with(SHADER_FIELDS)
+        assert events.lines().len() == 513 && shaders.lines().len() == 577
+        assert events.contains("\n1023,0,dispatch_indirect,0,0,1023,64,1,1.023,")
+        assert std.sys.Fs.read_text(dir.join("zone.audit.json")?)? == "{\"draws_8x\":576,\"sample_shading_draws\":0,\"unknown_draws\":576,\"offenders\":[]}\n"
+        assert std.sys.Fs.read_text(dir.join("zone.meta.json")?)? == "{\"tag\":\"zone\",\"pid\":342,\"first_frame\":8,\"frames\":2,\"requested_frames\":3,\"period_ns\":1,\"queries\":1024,\"missing\":4,\"skipped\":3,\"result\":-1,\"profile_draws\":true}\n"
+        assert std.sys.Fs.read_text(dir.join("zone.done")?)? == "ok\n"
+        assert std.sys.Fs.list(dir.path())?.len() == 5
+    }
+}
+
+test "failed or partial burst publications never signal completion or leak staging files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let done = dir.join("zone.done")?
+        let info = BurstInfo {}
+        std.sys.Fs.write_atomic(done, "old")?
+        let failed = try publish_burst(dir.path(), "zone", info) { mut _buf => fail burst_error() }
+        assert failed.is_err()
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+        let incomplete = try publish_burst(dir.path(), "zone", BurstInfo { queries: 2 }) { mut _buf => false }
+        assert incomplete.is_err()
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+        std.sys.Fs.make_dir_all(dir.join("zone.events.csv")?)?
+        let blocked = try publish_burst(dir.path(), "zone", info) { mut _buf => false }
+        assert blocked.is_err()
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert !std.sys.Fs.exists(done)?
+    }
+}
+
+test "normal burst rows allocate no per-draw heap storage after warmup" {
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let e = BurstEvent { event: 3, bits: 64, available: 1, start_tick: 10, end_tick: 1244 }
+    let use_row = BurstUse { event: 3, samples: 8, minimum: 0.125, draws: 1, shading: 1,
+                             fs: BurstStage { sha: ['f'; 64], fnv: b"0123456789abcdef" } }
+    let audit = MsaaAudit {}
+    put_op(mut e, "draw")
+    append_event(mut buf, e, 1.0)?
+    append_use(mut buf, use_row)?
+    audit_record(mut audit, use_row)?
+    let before = std.perf.heap_allocs()
+    for _ in 0..64u64 {
+        buf.clear()
+        append_event(mut buf, e, 1.0)?
+        append_use(mut buf, use_row)?
+        audit_record(mut audit, use_row)?
+    }
+    assert std.perf.heap_allocs() == before
+    assert audit.draws == 65 && buf.len() > 0
+}
+
+test "empty burst publishes complete headers and a late metadata error clears its marker" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let info = BurstInfo {}
+        publish_burst(path, "empty", info) { mut _out => false }?
+        assert std.sys.Fs.read_text("$path/empty.done")? == "ok\n"
+        assert std.sys.Fs.read_text("$path/empty.events.csv")? == EVENT_FIELDS
+        assert std.sys.Fs.read_text("$path/empty.shaders.csv")? == SHADER_FIELDS
+        std.sys.Fs.remove("$path/empty.meta.json")?
+        std.sys.Fs.make_dir_all("$path/empty.meta.json")?
+        let failed = try publish_burst(path, "empty", info) { mut _out => false }
+        assert failed.is_err()
+        assert !std.sys.Fs.exists("$path/empty.done")?
+        assert std.sys.Fs.list(path)?.len() == 4
+    }
+}

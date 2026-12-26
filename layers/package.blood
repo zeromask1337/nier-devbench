@@ -1,0 +1,8 @@
+Package {
+    name: "telemetry"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["db_next_burst", "db_publish_burst", "db_save_capture", "db_identify",
+                  "db_encode_frames", "db_take_request"]
+    }
+}

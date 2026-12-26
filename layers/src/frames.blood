@@ -1,0 +1,92 @@
+namespace telemetry
+
+// The loader fills a small fixed batch. Ownership stays with the device and
+// no driver objects, C++ strings or open files cross the boundary.
+@repr(C) @derive(Copy)
+pub struct FrameSample {
+    pub time_ns: u64
+    pub delta_ns: u64
+    pub present_ns: u64
+    pub frame: u32
+    pub result: i32
+    pub indexed: u32
+    pub draws: u32
+    pub dispatches: u32
+    pub passes: u32
+    pub pipelines: u32
+    pub width: u32
+    pub height: u32
+}
+
+@inline
+priv fn decimal(mut out: [u8], mut at: u64, x: u64, minimum: u64 = 1) {
+    let n = x
+    let start = at
+    loop {
+        out[at] = 48 + (n % 10).to_u8()
+        at += 1
+        n /= 10
+        if n == 0 && at - start >= minimum { break }
+    }
+    let left = start
+    let right = at - 1
+    while left < right {
+        let c = out[left]
+        out[left] = out[right]
+        out[right] = c
+        left += 1
+        right -= 1
+    }
+}
+
+@inline
+priv fn field(mut out: [u8], mut at: u64, x: u64) {
+    decimal(mut out, mut at, x)
+    out[at] = ','
+    at += 1
+}
+
+@inline
+priv fn milliseconds(mut out: [u8], mut at: u64, ns: u64) {
+    decimal(mut out, mut at, ns / 1000000)
+    out[at] = '.'
+    at += 1
+    decimal(mut out, mut at, ns % 1000000, 6)
+    out[at] = ','
+    at += 1
+}
+
+priv fn encode_frames(rows: [FrameSample], mut out: [u8]) -> u64 {
+    // At most eight 10-digit u32s, one signed result, three u64s,
+    // two decimal points, eleven commas and a newline per row.
+    if rows.len() > out.len() / 176 { return 0 }
+    let at = 0u64
+    for r in rows {
+        field(mut out, mut at, r.frame.to_u64())
+        field(mut out, mut at, r.time_ns)
+        milliseconds(mut out, mut at, r.delta_ns)
+        milliseconds(mut out, mut at, r.present_ns)
+        if r.result < 0 {
+            out[at] = '-'
+            at += 1
+            field(mut out, mut at, (-r.result.to_i64()).to_u64())
+        } else {
+            field(mut out, mut at, r.result.to_u64())
+        }
+        field(mut out, mut at, r.indexed.to_u64())
+        field(mut out, mut at, r.draws.to_u64())
+        field(mut out, mut at, r.dispatches.to_u64())
+        field(mut out, mut at, r.passes.to_u64())
+        field(mut out, mut at, r.pipelines.to_u64())
+        field(mut out, mut at, r.width.to_u64())
+        decimal(mut out, mut at, r.height.to_u64())
+        out[at] = '\n'
+        at += 1
+    }
+    at
+}
+
+@export("db_encode_frames")
+pub fn db_encode_frames(rows: [FrameSample], mut out: [u8]) -> u64 {
+    encode_frames(rows, mut out)
+}

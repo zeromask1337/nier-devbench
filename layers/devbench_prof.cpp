@@ -2,8 +2,9 @@
 // buffer retains its query pool until reset, so a late submit is always legal.
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
-#include <openssl/sha.h>
+#include "telemetry.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -14,9 +15,8 @@
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
-#include <set>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,30 +66,43 @@ template <class T> T init(VkStructureType type) {
     result.sType = type;
     return result;
 }
-bool publish(const string& path, const string& contents) {
-    auto tmp = path + ".tmp." + std::to_string(getpid());
-    std::ofstream out(tmp, std::ios::binary);
-    out << contents;
-    out.close();
-    if (out && !rename(tmp.c_str(), path.c_str()))
-        return true;
-    unlink(tmp.c_str());
-    return false;
-}
-string consume(const string& path) {
+// Only the present thread reads requests. Avoid allocating strings or
+// crossing into Blood at all when there is no request file.
+string takeRequest(const string& path, bool capture, telemetry_ProfilePlan& plan) {
     if (access(path.c_str(), F_OK))
         return {};
-    string tmp = path + "." + std::to_string(getpid());
-    if (rename(path.c_str(), tmp.c_str()))
-        return {};
-    std::ifstream in(tmp);
-    string line;
-    std::getline(in, line);
-    unlink(tmp.c_str());
-    if (!line.empty() && line.back() == '\r')
-        line.pop_back();
-    return line;
+    uint8_t name[4096];
+    auto len = db_take_request(reinterpret_cast<const uint8_t*>(path.data()), path.size(), capture,
+                               name, sizeof(name), &plan);
+    return string(reinterpret_cast<const char*>(name), len);
 }
+
+struct FrameLog {
+    std::ofstream file;
+    std::array<telemetry_FrameSample, 8> rows;
+    size_t count{};
+
+    bool flush() {
+        if (count) {
+            uint8_t csv[176 * 8];
+            auto n = db_encode_frames(rows.data(), count, csv, sizeof(csv));
+            count = 0;
+            if (!n || n > sizeof(csv))
+                file.setstate(std::ios::failbit);
+            else
+                file.write(reinterpret_cast<const char*>(csv), n);
+            file.flush();
+        }
+        return file.good();
+    }
+    void append(const telemetry_FrameSample& row) {
+        rows[count++] = row;
+        // The CLI reads frame zero immediately, then tails at eight-frame intervals.
+        if (count == rows.size() || !(row.frame % 8))
+            flush();
+    }
+    ~FrameLog() { flush(); }
+};
 
 #define DUAL(X, n) X(n) X(n##KHR)
 // clang-format off
@@ -127,40 +140,17 @@ Shader identify(const VkShaderModuleCreateInfo* info) {
         return s;
     auto w = info->pCode;
     s.bytes = info->codeSize;
-    size_t n = s.bytes / 4;
-    unsigned char sum[32];
-    SHA256(reinterpret_cast<const unsigned char*>(w), s.bytes, sum);
-    std::ostringstream hex;
-    hex << std::hex << std::setfill('0');
-    for (auto byte : sum)
-        hex << std::setw(2) << unsigned(byte);
-    s.sha = hex.str();
-    u64 fnv = 14695981039346656037ull;
-    for (size_t i = 0; i < n; ++i)
-        fnv = (fnv ^ w[i]) * 1099511628211ull;
-    hex.str("");
-    hex << std::setw(16) << fnv;
-    s.fnv = hex.str();
-    if (n < 5 || w[0] != 0x07230203)
+    uint8_t hashes[80];
+    auto flags = db_identify(reinterpret_cast<const uint8_t*>(w), s.bytes, hashes, sizeof(hashes));
+    if (!flags)
+        return {};
+    s.sha.assign(reinterpret_cast<const char*>(hashes), 64);
+    s.fnv.assign(reinterpret_cast<const char*>(hashes + 64), 16);
+    s.sample = flags & 2;
+    if (!(flags & 4))
         return s;
-    for (size_t i = 5; i < n;) {
-        auto a = w + i;
-        u32 len = *a >> 16, op = *a & 65535;
-        if (!len || len > n - i)
-            return s;
-        // Vulkan spec sample-shading triggers in SPIR-V: Op[Member]Decorate Sample,
-        // BuiltIn SampleId/SamplePosition, or GLSL.std.450 InterpolateAtSample (77).
-        // OpCapability SampleRateShading alone does not trigger sample-rate shading.
-        if (op == 71 || op == 72) {
-            unsigned j = op == 71 ? 2 : 3;
-            if (len > j && (a[j] == 17 || (a[j] == 11 && len > j + 1 && (a[j + 1] == 18 || a[j + 1] == 19))))
-                s.sample = true;
-        }
-        if (op == 12 && len >= 5 && a[4] == 77)
-            s.sample = true;
-        i += len;
-    }
 #ifdef NVR_MATCHERS
+    size_t n = s.bytes / 4;
     // Run NVR's structural tests on private copies, never on a live pipeline.
     try {
         if (probes::namesProbe(w, n)) {
@@ -191,15 +181,22 @@ struct Pipeline {
     u64 id{};
 };
 struct Use {
-    Pipeline pipeline;
+    // A Vulkan pipeline may be destroyed between recording and publication.
+    // Keep a single immutable snapshot per pipeline, even for detailed bursts.
+    std::shared_ptr<const Pipeline> pipeline;
     u32 draws{}, indexed{}, dispatches{}, firstDraw{};
     u64 vertices{}, indices{};
 };
+using UseMap = std::pmr::map<u64, Use>;
 struct Event {
+    explicit Event(std::pmr::memory_resource* arena) : uses(arena) {}
     const char* op{};
     u32 frame{}, slot{}, bits{}, parent{}, w{}, h{}, colors{}, resolve{}, load{}, store{}, x{}, y{}, z{};
     Image color, depth;
-    std::map<u64, Use> uses;
+    UseMap uses;
+    // A detailed draw always has exactly one pipeline. The parent pass
+    // owns its stable map node until the entire burst has been published.
+    const Use* drawUse{};
     u32 draws{}, indexed{}, barriers{}, clears{};
     u64 vertices{}, indices{};
 };
@@ -212,12 +209,30 @@ struct Pool {
             destroy(device, handle, nullptr);
     }
 };
+// Stable event addresses are referenced by live command buffers. Allocate
+// events and use-map nodes together, releasing all pages after each burst.
+class EventStorage {
+    struct Pages {
+        std::pmr::monotonic_buffer_resource arena{64 * 1024};
+        std::pmr::deque<Event> rows{&arena};
+    };
+    std::unique_ptr<Pages> pages;
+public:
+    size_t size() const { return pages ? pages->rows.size() : 0; }
+    Event& emplace_back() {
+        if (!pages)
+            pages = std::make_unique<Pages>();
+        return pages->rows.emplace_back(&pages->arena);
+    }
+    const Event& operator[](size_t i) const { return pages->rows[i]; }
+};
+
 struct Burst {
     std::shared_ptr<Pool> pool;
     string tag;
     u32 first{}, count{}, capacity{}, skipped{}, drain{};
     bool detailed{}, preReset{};
-    std::deque<Event> events;
+    EventStorage events;
 };
 struct Command {
     VkCommandPool owner{};
@@ -254,7 +269,7 @@ struct Device {
     HOOKS(DECLARE)
     INTERNAL(DECLARE)
 #undef DECLARE
-        string dir;
+    string dir, requestPath, capturePath;
     double period{};
     bool capture{}, hostReset{};
     std::vector<VkQueueFamilyProperties> families;
@@ -265,14 +280,15 @@ struct Device {
     Map<VkImage, Image> images;
     Map<VkImageView, Image> views;
     Map<VkShaderModule, Shader> modules;
-    Map<VkPipeline, Pipeline> programs;
+    Map<VkPipeline, std::shared_ptr<const Pipeline>> programs;
     Map<VkCommandPool, u32> owners;
     Map<VkCommandBuffer, Command> commands;
     std::atomic<u32> indexed{}, draws{}, dispatches{}, passes{}, pipelines{};
     std::atomic<bool> recording{};
     u64 previous{}, serial{};
     u32 frame{};
-    std::ofstream frames, swaplog;
+    FrameLog frames;
+    std::ofstream swaplog;
     Burst burst;
     Shader stage(const VkPipelineShaderStageCreateInfo& s) {
         if (!s.module)
@@ -310,7 +326,7 @@ struct Device {
         auto it = programs.find(p);
         if (it == programs.end())
             return e.uses[0];
-        auto [entry, fresh] = e.uses.try_emplace(it->second.id);
+        auto [entry, fresh] = e.uses.try_emplace(it->second->id);
         if (fresh)
             entry->second.pipeline = it->second;
         return entry->second;
@@ -409,7 +425,7 @@ VkResult CreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, u32 count,
                     auto it = v.programs.find(libs->pLibraries[j]);
                     if (it == v.programs.end())
                         continue;
-                    auto& b = it->second;
+                    const auto& b = *it->second;
                     if (b.vs.bytes)
                         result.vs = b.vs;
                     if (b.fs.bytes)
@@ -433,7 +449,7 @@ VkResult CreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, u32 count,
                 result.minimum = m->minSampleShading;
             }
             result.id = ++v.serial;
-            v.programs[out[i]] = std::move(result);
+            v.programs[out[i]] = std::make_shared<const Pipeline>(std::move(result));
             ++v.pipelines;
         }
     return r;
@@ -448,7 +464,7 @@ VkResult CreateComputePipelines(VkDevice d, VkPipelineCache cache, u32 count, co
             Pipeline b;
             b.id = ++v.serial;
             b.cs = v.stage(p[i].stage);
-            v.programs[out[i]] = std::move(b);
+            v.programs[out[i]] = std::make_shared<const Pipeline>(std::move(b));
             ++v.pipelines;
         }
     return r;
@@ -632,28 +648,28 @@ template <class F> void draw(Device& v, VkCommandBuffer c, bool indexed, u64 cou
         call();
         return;
     }
-    auto add = [&](Event& e) {
-        auto& u = v.use(e, b.graphics);
-        if (!u.draws)
-            u.firstDraw = e.draws;
-        ++u.draws;
-        ++e.draws;
+    auto& pass = *b.scope;
+    auto& use = v.use(pass, b.graphics);
+    if (!use.draws)
+        use.firstDraw = pass.draws;
+    auto add = [&](auto& stats) {
+        ++stats.draws;
         if (indexed) {
-            ++u.indexed;
-            ++e.indexed;
-            u.indices += count;
-            e.indices += count;
+            ++stats.indexed;
+            stats.indices += count;
         } else {
-            u.vertices += count;
-            e.vertices += count;
+            stats.vertices += count;
         }
     };
-    add(*b.scope);
+    add(use);
+    add(pass);
     Event* child = nullptr;
     if (v.burst.detailed && b.oneShot && !b.multi && v.burst.preReset) {
-        child = v.start(c, b, "draw", b.scope);
-        if (child)
+        child = v.start(c, b, "draw", &pass);
+        if (child) {
+            child->drawUse = &use;
             add(*child);
+        }
     }
     call();
     v.end(c, child);
@@ -966,6 +982,8 @@ bool capture(Device& v, VkQueue q, u32 family, const Swap& s, VkPresentInfoKHR& 
         return false;
     u32 w = s.extent.width, h = s.extent.height;
     u64 pixels = u64(w) * h;
+    if (!pixels || pixels > SIZE_MAX / 4)
+        return false;
     OneShot task(v);
     if (!task.begin(family) || !task.staging(pixels * 4))
         return false;
@@ -996,29 +1014,92 @@ bool capture(Device& v, VkQueue q, u32 family, const Swap& s, VkPresentInfoKHR& 
     VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, task.memory, 0, VK_WHOLE_SIZE};
     if (v.InvalidateMappedMemoryRanges(v.handle, 1, &range))
         return false;
-    string ppm = "P6\n" + std::to_string(w) + " " + std::to_string(h) + (ten ? "\n1023\n" : "\n255\n");
-    ppm.reserve(ppm.size() + pixels * (ten ? 6 : 3));
-    for (u64 i = 0; i < pixels; ++i) {
-        auto p = static_cast<const u32*>(task.data)[i];
-        if (ten) {
-            // P6 above 255 stores big-endian samples. Preserve every RGB bit.
-            for (unsigned shift : {0, 10, 20}) {
-                u32 channel = (p >> shift) & 1023;
-                ppm += char(channel >> 8);
-                ppm += char(channel);
-            }
-        } else {
-            ppm += char(p >> (bgra ? 16 : 0));
-            ppm += char(p >> 8);
-            ppm += char(p >> (bgra ? 0 : 16));
-        }
-    }
-    return publish(path, ppm) && publish(path + ".done", "ok\n");
+    return db_save_capture(reinterpret_cast<const uint8_t*>(path.data()), path.size(),
+                           static_cast<const u32*>(task.data), pixels, w, h, ten ? 2 : bgra ? 1 : 0) != 0;
 }
 
 struct Tick {
     u64 value, available;
 };
+struct BurstCursor {
+    const Burst& burst;
+    const Tick* ticks;
+    size_t index{};
+    bool inEvent{};
+    UseMap::const_iterator use{};
+};
+
+bool packStage(telemetry_BurstStage& dst, const Shader& s) {
+    if (s.sha.size() > sizeof(dst.sha) || s.fnv.size() > sizeof(dst.fnv) ||
+        s.matcher.size() > sizeof(dst.matcher))
+        return false;
+    dst.bytes = s.bytes;
+    memcpy(dst.sha, s.sha.data(), s.sha.size());
+    memcpy(dst.fnv, s.fnv.data(), s.fnv.size());
+    memcpy(dst.matcher, s.matcher.data(), s.matcher.size());
+    return true;
+}
+
+bool packUse(telemetry_BurstUse& row, const Event& e, const Use& use) {
+    const auto* p = use.pipeline.get();
+    row = {e.slot + 1, e.frame, p ? p->id : 0, {}, {}, {}, 0, 0, 0, 0,
+           e.drawUse ? e.draws : use.draws, e.drawUse ? e.indexed : use.indexed,
+           e.drawUse ? e.vertices : use.vertices, e.drawUse ? e.indices : use.indices,
+           e.drawUse ? 0 : use.dispatches, e.drawUse ? 0 : use.firstDraw,
+           e.parent, e.color.samples, e.depth.samples};
+    if (!p)
+        return true;
+    row.samples = p->samples;
+    row.shading = p->shading;
+    row.minimum = p->minimum;
+    row.sample = p->fs.sample;
+    return packStage(row.vs, p->vs) && packStage(row.fs, p->fs) && packStage(row.cs, p->cs);
+}
+
+// Blood pulls the next chunk synchronously while flush holds the device lock.
+// One event can contain more pipelines than fit in a single batch.
+extern "C" int32_t db_next_burst(uint64_t context, telemetry_BurstBatch* batch) {
+    auto& cursor = *reinterpret_cast<BurstCursor*>(context);
+    const auto& events = cursor.burst.events;
+    batch->event_count = batch->use_count = 0;
+    while (cursor.index < events.size()) {
+        const auto& e = events[cursor.index];
+        if (!cursor.inEvent) {
+            if (batch->event_count == std::size(batch->events))
+                break;
+            auto& row = batch->events[batch->event_count++];
+            const auto& a = cursor.ticks[e.slot];
+            const auto& b = cursor.ticks[e.slot + 1];
+            row = {e.slot + 1, e.frame, {}, e.parent, a.value, b.value, e.bits, a.available && b.available,
+                   e.w, e.h, e.color.fmt, e.color.samples, e.resolve, e.colors, e.depth.fmt, e.depth.samples,
+                   e.load, e.store, e.draws, e.indexed, e.vertices, e.indices, e.x, e.y, e.z, e.barriers,
+                   e.color.w, e.color.h, e.clears};
+            auto len = strlen(e.op);
+            if (len > sizeof(row.op))
+                return 0;
+            memcpy(row.op, e.op, len);
+            cursor.use = e.uses.begin();
+            cursor.inEvent = true;
+        }
+        if (e.drawUse) {
+            if (batch->use_count == std::size(batch->uses))
+                return 1;
+            if (!packUse(batch->uses[batch->use_count++], e, *e.drawUse))
+                return 0;
+        } else {
+            while (cursor.use != e.uses.end()) {
+                if (batch->use_count == std::size(batch->uses))
+                    return 1;
+                if (!packUse(batch->uses[batch->use_count++], e, (cursor.use++)->second))
+                    return 0;
+            }
+        }
+        cursor.inEvent = false;
+        ++cursor.index;
+    }
+    return 1;
+}
+
 bool flush(Device& v, bool force = false) {
     auto& t = v.burst;
     std::vector<Tick> ticks(t.events.size() * 2);
@@ -1031,71 +1112,14 @@ bool flush(Device& v, bool force = false) {
     if (!force && missing && t.drain < 64)
         return false;
 
-    auto path = v.dir + t.tag + ".";
-    std::ofstream events(path + "events.csv"), shaders(path + "shaders.csv");
-    events << "event,frame,op,parent,start_tick,end_tick,bits,available,gpu_us,w,h,format,samples,resolve,colors,"
-              "depth_format,depth_samples,load,store,draws,indexed,vertices,indices,x,y,z,barriers,color_w,color_"
-              "h,clears\n";
-    shaders << "event,frame,pipeline,vs_sha,fs_sha,cs_sha,vs_bytes,fs_bytes,cs_bytes,vs_fnv,fs_fnv,cs_fnv,vs_"
-               "match,fs_match,cs_match,raster_samples,sample_shading,min_sample_shading,has_sample_rate_spirv,"
-               "draws,indexed,vertices,indices,dispatches,first_draw\n";
-    u64 total = 0, bad = 0, unknown = 0;
-    std::set<string> offenders;
-    for (auto& e : t.events) {
-        auto a = ticks[e.slot], b = ticks[e.slot + 1];
-        bool ok = a.available && b.available;
-        u64 delta = (b.value - a.value) & (UINT64_MAX >> (64 - e.bits));
-        events << e.slot + 1 << ',' << e.frame << ',' << e.op << ',' << e.parent << ',' << a.value << ','
-               << b.value << ',' << e.bits << ',' << ok << ',' << std::setprecision(12)
-               << (ok ? delta * v.period / 1000 : 0) << ',' << e.w << ',' << e.h << ',' << e.color.fmt << ','
-               << e.color.samples << ',' << e.resolve << ',' << e.colors << ',' << e.depth.fmt << ','
-               << e.depth.samples << ',' << e.load << ',' << e.store << ',' << e.draws << ',' << e.indexed << ','
-               << e.vertices << ',' << e.indices << ',' << e.x << ',' << e.y << ',' << e.z << ',' << e.barriers
-               << ',' << e.color.w << ',' << e.color.h << ',' << e.clears << '\n';
-        for (auto& [id, use] : e.uses) {
-            auto& p = use.pipeline;
-            shaders << e.slot + 1 << ',' << e.frame << ',' << id << ',' << p.vs.sha << ',' << p.fs.sha << ','
-                    << p.cs.sha << ',' << p.vs.bytes << ',' << p.fs.bytes << ',' << p.cs.bytes << ',' << p.vs.fnv
-                    << ',' << p.fs.fnv << ',' << p.cs.fnv << ',' << p.vs.matcher << ',' << p.fs.matcher << ','
-                    << p.cs.matcher << ',' << p.samples << ',' << p.shading << ',' << p.minimum << ','
-                    << p.fs.sample << ',' << use.draws << ',' << use.indexed << ',' << use.vertices << ','
-                    << use.indices << ',' << use.dispatches << ',' << use.firstDraw << '\n';
-            if (!e.parent && use.draws && (e.color.samples == 8 || e.depth.samples == 8 || p.samples == 8)) {
-                total += use.draws;
-                if (!id)
-                    unknown += use.draws;
-                if (p.shading || p.fs.sample) {
-                    bad += use.draws;
-                    if (!p.fs.sha.empty())
-                        offenders.insert(p.fs.sha);
-                    else if (!p.vs.sha.empty())
-                        offenders.insert(p.vs.sha);
-                }
-            }
-        }
-    }
-    shaders.close();
-    events.close();
-    std::ostringstream audit, meta;
-    audit << "{\"draws_8x\":" << total << ",\"sample_shading_draws\":" << bad << ",\"unknown_draws\":" << unknown
-          << ",\"offenders\":[";
-    bool first = true;
-    for (auto& s : offenders) {
-        if (!first)
-            audit << ',';
-        audit << '"' << s << '"';
-        first = false;
-    }
-    audit << "]}\n";
-    meta << std::setprecision(12) << "{\"tag\":\"" << t.tag << "\",\"pid\":" << getpid()
-         << ",\"first_frame\":" << t.first << ",\"frames\":" << std::min(t.count, v.frame - t.first)
-         << ",\"requested_frames\":" << t.count << ",\"period_ns\":" << v.period << ",\"queries\":" << ticks.size()
-         << ",\"missing\":" << missing << ",\"skipped\":" << t.skipped << ",\"result\":" << result
-         << ",\"profile_draws\":" << (t.detailed && t.preReset ? "true" : "false") << "}\n";
-    v.frames.flush();
-    if (!(events && shaders && publish(path + "audit.json", audit.str()) &&
-          publish(path + "meta.json", meta.str()) && publish(path + "done", "ok\n")))
-        fprintf(stderr, "DevBench could not publish %s\n", path.c_str());
+    BurstCursor cursor{t, ticks.data()};
+    telemetry_BurstInfo info{u32(getpid()), t.first, std::min(t.count, v.frame - t.first), t.count,
+                             v.period, u32(ticks.size()), missing, t.skipped, result, t.detailed && t.preReset};
+    auto batch = std::make_unique<telemetry_BurstBatch>();
+    if (!v.frames.flush() ||
+        !db_publish_burst(reinterpret_cast<uint64_t>(&cursor), reinterpret_cast<const uint8_t*>(v.dir.data()),
+                          v.dir.size(), reinterpret_cast<const uint8_t*>(t.tag.data()), t.tag.size(), &info, batch.get()))
+        fprintf(stderr, "DevBench could not publish %s%s\n", v.dir.c_str(), t.tag.c_str());
     for (auto& [_, b] : v.commands)
         if (b.pool == t.pool)
             b.scope = nullptr;
@@ -1111,19 +1135,16 @@ void control(Device& v, VkQueue q, u32 family, std::unique_lock<std::mutex>& loc
         if (v.recording || ++t.drain < 16 || !flush(v))
             return;
     }
-    std::istringstream input(consume(v.dir + "request"));
-    string mode, tag, extra;
-    int count;
-    if (!(input >> mode >> tag >> count) || input >> extra || (mode != "profile" && mode != "profile_draws") ||
-        count < 1 || tag.size() > 180 || tag[0] == '.' ||
-        tag.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != string::npos)
+    telemetry_ProfilePlan plan{};
+    auto tag = takeRequest(v.requestPath, false, plan);
+    if (tag.empty())
         return;
     unlink((v.dir + tag + ".done").c_str());
     auto pool = std::make_shared<Pool>();
     pool->device = v.handle;
     pool->destroy = v.DestroyQueryPool;
-    t.detailed = mode == "profile_draws";
-    t.capacity = std::clamp<u64>(u64(count) * (t.detailed ? 12000 : 1024), 65536, 1048576);
+    t.detailed = plan.detailed;
+    t.capacity = plan.queries;
     VkQueryPoolCreateInfo ci{
         VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, t.capacity, 0};
     VkQueryPool handle{};
@@ -1135,7 +1156,7 @@ void control(Device& v, VkQueue q, u32 family, std::unique_lock<std::mutex>& loc
     t.pool = pool;
     t.tag = tag;
     t.first = v.frame;
-    t.count = count;
+    t.count = plan.frames;
     if (v.hostReset) {
         v.ResetQueryPool(v.handle, handle, 0, t.capacity);
         t.preReset = true;
@@ -1156,6 +1177,8 @@ VkResult QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* p) {
     auto& v = lookup(q);
     Lock present(v.present);
     auto info = *p;
+    telemetry_ProfilePlan unused{};
+    auto path = v.capture ? takeRequest(v.capturePath, true, unused) : string{};
     Swap s;
     u32 family = ~0u;
     {
@@ -1165,28 +1188,22 @@ VkResult QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* p) {
         if (p->swapchainCount && v.swaps.contains(p->pSwapchains[0])) {
             auto& current = v.swaps.at(p->pSwapchains[0]);
             s.extent = current.extent;
-            if (v.capture)
+            if (!path.empty())
                 s = current;
         }
     }
-    if (v.capture) {
-        auto path = consume(v.dir + "capture");
-        if (!path.empty()) {
-            unlink((path + ".done").c_str());
-            if (!capture(v, q, family, s, info, path))
-                fprintf(stderr, "DevBench readback failed for %s\n", path.c_str());
-        }
+    if (!path.empty()) {
+        unlink((path + ".done").c_str());
+        if (!capture(v, q, family, s, info, path))
+            fprintf(stderr, "DevBench readback failed for %s\n", path.c_str());
     }
     auto time = now();
     auto r = v.QueuePresentKHR(q, &info);
     auto end = now();
     std::unique_lock lock(v.guard);
-    v.frames << v.frame << ',' << time << ',' << (v.previous ? (time - v.previous) / 1e6 : 0.) << ','
-             << (end - time) / 1e6 << ',' << r << ',' << v.indexed.exchange(0) << ',' << v.draws.exchange(0) << ','
-             << v.dispatches.exchange(0) << ',' << v.passes.exchange(0) << ',' << v.pipelines.exchange(0) << ','
-             << s.extent.width << ',' << s.extent.height << '\n';
-    if (!(v.frame % 8))
-        v.frames.flush();
+    v.frames.append({time, v.previous ? time - v.previous : 0, end - time, v.frame, r,
+                     v.indexed.exchange(0), v.draws.exchange(0), v.dispatches.exchange(0),
+                     v.passes.exchange(0), v.pipelines.exchange(0), s.extent.width, s.extent.height});
     v.previous = time;
     ++v.frame;
     control(v, q, family, lock);
@@ -1263,6 +1280,8 @@ VkResult CreateDevice(VkPhysicalDevice gpu, const VkDeviceCreateInfo* p, const V
 #undef INSTANCE
         v.period = props.limits.timestampPeriod;
         v.capture = enabled("DEVBENCH_CAPTURE_ENABLE");
+        v.requestPath = v.dir + "request";
+        v.capturePath = v.dir + "capture";
         auto core = find<VkPhysicalDeviceVulkan12Features>(p->pNext,
                                                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
         auto ext = find<VkPhysicalDeviceHostQueryResetFeatures>(
@@ -1276,7 +1295,7 @@ VkResult CreateDevice(VkPhysicalDevice gpu, const VkDeviceCreateInfo* p, const V
                 file << header << std::endl;
             file << std::fixed << std::setprecision(6);
         };
-        log(v.frames, "frames",
+        log(v.frames.file, "frames",
             "frame,mono_ns,dt_ms,present_ms,result,indexed,draws,dispatches,passes,pipelines,swap_w,swap_h");
         log(v.swaplog, "swapchain", "mono_ns,width,height,format,present_mode,images,usage");
     }

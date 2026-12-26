@@ -112,10 +112,13 @@ int main(){
     ci.layout=layout;ci.stageCount=2;ci.pStages=stages;ci.pVertexInputState=&vi;ci.pInputAssemblyState=&ia;
     ci.pViewportState=&vp;ci.pRasterizationState=&raster;ci.pMultisampleState=&ms;ci.pColorBlendState=&cb;
     VkPipeline graphics;OK(vkCreateGraphicsPipelines(d,nullptr,1,&ci,nullptr,&graphics));
-    std::ofstream("capture")<<"image.ppm\n";
+    // Keep the staging link until completion, just like ProfilerControl.
+    std::ofstream("capture.tmp")<<"image.ppm\n";
+    assert(link("capture.tmp","capture")==0);
     for(unsigned burst=0;burst<21;++burst){
         auto tag="zone"+std::to_string(burst);
-        std::ofstream("request")<<(burst%2?"profile_draws ":"profile ")<<tag<<" 2\n";
+        std::ofstream("request.tmp")<<(burst%2?"profile_draws ":"profile ")<<tag<<" 2\n";
+        assert(link("request.tmp","request")==0);
         for(unsigned j=0;j<22 && access((tag+".done").c_str(),F_OK);++j){
             uint32_t index;OK(vkAcquireNextImageKHR(d,swap,UINT64_MAX,acquired,nullptr,&index));
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -149,7 +152,11 @@ int main(){
             VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,nullptr,1,&ready,1,&swap,&index};
             OK(vkQueuePresentKHR(q,&present));OK(vkQueueWaitIdle(q));
         }
+        assert(access((tag+".done").c_str(),F_OK)==0 && access("request",F_OK)!=0);
+        assert(unlink("request.tmp")==0);
     }
+    assert(access("image.ppm.done",F_OK)==0 && access("capture",F_OK)!=0);
+    assert(unlink("capture.tmp")==0);
     vkDestroyCommandPool(d,pool,nullptr);
     vkDestroyPipeline(d,graphics,nullptr);vkDestroyImageView(d,view,nullptr);
     vkDestroyImage(d,image,nullptr);vkFreeMemory(d,memory,nullptr);
@@ -208,8 +215,11 @@ test "vulkan layer persistent 21-burst session capture and SyncVal (opt-in DEVBE
         run.timeout_ns = 60_000_000_000
         let out = std.sys.Process.run_status(run)?
         let logs = "${out.stdout}\n${out.stderr}"
-        assert out.status == .Code { code: 0 }
-        assert !logs.contains("VUID-") && !logs.contains("SYNC-HAZARD") && !logs.contains("Validation Error") && !logs.contains("ERROR")
+        if out.status != (.Code { code: 0 }) || logs.contains("VUID-") || logs.contains("SYNC-HAZARD") ||
+           logs.contains("Validation Error") || logs.contains("ERROR") {
+            std.sys.Stdio.eprintln("Vulkan layer workload failed with ${std.text.show(out.status)}\n$logs")
+            assert false
+        }
         assert std.sys.Fs.exists(dir.join("image.ppm.done")?)?
         let ppm = std.sys.Fs.read(dir.join("image.ppm")?)?
         let expected_ppm = std.bytes.Bytes.with_capacity(13 + 4096 * 3)
@@ -221,7 +231,9 @@ test "vulkan layer persistent 21-burst session capture and SyncVal (opt-in DEVBE
         for i in 0..21u64 {
             let done = dir.join("zone$i.done")?
             assert std.sys.Fs.exists(done)?
-            let result = analyze_profile(load_profile(done, .None)?)?
+            let profile = load_profile(done, .None)?
+            assert profile.frames.len() == 2
+            let result = analyze_profile(profile)?
             assert result.valid
             assert result.meta.get("queries")?.as_u64() == .Some(16 + (i % 2) * 4)
             assert result.barriers_per_frame == 2.0

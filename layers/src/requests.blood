@@ -1,0 +1,57 @@
+namespace telemetry
+
+@repr(C) @derive(Copy)
+pub struct ProfilePlan {
+    pub frames: u32 = 0
+    pub queries: u32 = 0
+    pub detailed: u32 = 0
+}
+
+priv fn request_tag(line: str, mut plan: ProfilePlan) -> Option<str> {
+    let parts = line.split_whitespace()
+    if parts.len() != 3 { return .None }
+    let detailed = parts[0] == "profile_draws"
+    if !detailed && parts[0] != "profile" { return .None }
+    let tag = parts[1]
+    if tag.is_empty() || tag.len() > 180 || tag.starts_with(".") { return .None }
+    for i in 0..tag.len() {
+        let c = tag.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+             c == '-' || c == '_' || c == '.') { return .None }
+    }
+    let count = std.num.parse_u64(parts[2]) ?? return .None
+    if count < 1 || count > 2147483647 { return .None }
+    let requested = count * (if detailed { 12000 } else { 1024 })
+    plan.frames = count.to_u32()
+    plan.queries = std.num.max(65536u64, std.num.min(1048576u64, requested)).to_u32()
+    plan.detailed = if detailed { 1 } else { 0 }
+    .Some(tag.clone())
+}
+
+// The CLI posts a hard link. Claim it with rename before reading and remove
+// only the file we claimed, including on malformed or oversized input.
+priv fn claim(path: str) -> Option<str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp = "$path.$pid.$nonce"
+    std.sys.Fs.rename(path, tmp) catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = try std.sys.Fs.remove(tmp) }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(tmp, 4096) catch { std.sys.IoError { .. } => return .None }
+    let line = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .None }
+    let len = line.len()
+    if len > 0 && line.byte(len - 1) == '\n' { len -= 1 }
+    if len > 0 && line.byte(len - 1) == '\r' { len -= 1 }
+    if len == 0 || line[0..len].contains("\n") || line.contains("\0") { return .None }
+    .Some(line[0..len].clone())
+}
+
+@export("db_take_request")
+pub fn db_take_request(file: [u8], capture: u32, mut name: [u8], mut plan: ProfilePlan) -> u64 {
+    let path = std.text.from_utf8_slice(file) catch { std.Malformed { .. } => return 0 }
+    provide { std.sys.Host } {
+        let line = claim(path) ?? return 0
+        let text = if capture == 0 { request_tag(line, mut plan) ?? return 0 } else { move line }
+        if text.len() > name.len() { return 0 }
+        for i in 0..text.len() { name[i] = text.byte(i) }
+        return text.len()
+    }
+}

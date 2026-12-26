@@ -1,0 +1,103 @@
+namespace telemetry
+
+priv fn module_words(instructions: [u32]) -> Vec<u8> {
+    let code = std.bytes.Bytes.new()
+    for word in [0x07230203u32, 0x10000, 0, 9, 0] { code.push_u32_le(word) }
+    for word in instructions { code.push_u32_le(word) }
+    code.into_vec()
+}
+
+test "shader IDs match little endian SHA and the catalog word fingerprint" {
+    let code = module_words([0x20011, 35])
+    let output = [0u8; 80]
+    assert identify(code, mut output) == 5
+    let ids = std.text.from_utf8_slice(output)?
+    assert ids == "62993025d6cc12717bea80575056ca508abb1cb91ab124042528ad4e42d3cf33289018395fa23fef"
+    assert identify([], mut output) == 0
+    assert identify([1, 2, 3], mut output) == 0
+}
+
+test "shader sample decorations and malformed instructions" {
+    assert scan_module(module_words([0x30047, 2, 17])).sample
+    assert scan_module(module_words([0x50048, 1, 2, 11, 19])).sample
+    assert scan_module(module_words([0x40047, 2, 11, 18])).sample
+    assert scan_module(module_words([0x5000c, 1, 2, 3, 77])).sample
+    assert !scan_module(module_words([0x20011, 35])).sample
+    assert !scan_module(module_words([0x30047, 1, 11])).sample
+    assert !scan_module(module_words([0x30047, 1])).complete
+    assert !scan_module(module_words([0])).complete
+}
+
+test "frame batch preserves nanoseconds, signed Vulkan status and bounded writes" {
+    let row = FrameSample {
+        time_ns: 12345678901234, delta_ns: 12340001, present_ns: 4, frame: 22,
+        result: -1000001004, indexed: 3, draws: 4, dispatches: 5, passes: 6,
+        pipelines: 7, width: 2560, height: 1440,
+    }
+    let bytes = [0u8; 352]
+    let n = encode_frames([row, row], mut bytes)
+    let line = "22,12345678901234,12.340001,0.000004,-1000001004,3,4,5,6,7,2560,1440\n"
+    assert std.text.from_utf8_slice(bytes[0..n])? == "$line$line"
+    let small = [42u8; 16]
+    assert encode_frames([row], mut small) == 0 && small[0] == 42
+}
+
+test "profile requests keep the normal and detailed query budgets" {
+    let plan = ProfilePlan {}
+    assert request_tag("profile foo-1_2.x 24", mut plan) == .Some("foo-1_2.x")
+    assert plan.frames == 24 && plan.queries == 65536 && plan.detailed == 0
+    assert request_tag("profile_draws scene 24", mut plan) == .Some("scene")
+    assert plan.queries == 288000 && plan.detailed == 1
+    assert request_tag("profile scene 2147483647", mut plan).is_some()
+    assert plan.queries == 1048576 && plan.detailed == 0
+    for bad in ["profile .hidden 1", "profile a/b 1", "profile foo 0", "profile foo -2", "profile foo 1 extra",
+                "capture foo 2", "profile draws 2147483648", "profile foo 1.0", "profile"] {
+        assert request_tag(bad, mut plan).is_none()
+    }
+}
+
+test "request is consumed once and ambiguous multiline commands are discarded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("request")?
+        std.sys.write_text(path, "profile abc 12\r\n")?
+        assert claim(path) == .Some("profile abc 12")
+        assert claim(path).is_none()
+        std.sys.write_text(path, "profile abc 12\nprofile def 2\n")?
+        assert claim(path).is_none()
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "capture byte order, 10-bit precision and incomplete inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("image.ppm")?
+        assert !save_capture(path, [1], 2, 1, 0)
+        assert !save_capture(path, [1], 1, 1, 3)
+        assert !std.sys.Fs.exists("$path.done")?
+        assert save_capture(path, [0xff332211], 1, 1, 0)
+        assert std.sys.Fs.read(path)? == b"P6\n1 1\n255\n\x11\x22\x33"
+        assert std.sys.Fs.read_text("$path.done")? == "ok\n"
+        assert save_capture(path, [0xff332211], 1, 1, 1)
+        assert std.sys.Fs.read(path)? == b"P6\n1 1\n255\n\x33\x22\x11"
+        assert save_capture(path, [0xc01803ff], 1, 1, 2)
+        assert std.sys.Fs.read(path)? == b"P6\n1 1\n1023\n\x03\xff\x02\x00\x00\x01"
+    }
+}
+
+test "partial final readback chunk writes exactly the remaining pixels" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("chunk.ppm")?
+        let pixels = Vec.filled<u32>(PIXELS_PER_CHUNK + 1, 0)
+        pixels[PIXELS_PER_CHUNK] = 0xffaa1100
+        assert save_capture(path, pixels, pixels.len().to_u32(), 1, 1)
+        let data = std.sys.Fs.read(path)?
+        assert data.len() == "P6\n16385 1\n255\n".len() + pixels.len() * 3
+        assert data[data.len() - 3] == 170 && data[data.len() - 2] == 17 && data[data.len() - 1] == 0
+    }
+}

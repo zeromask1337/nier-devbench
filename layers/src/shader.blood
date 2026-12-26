@@ -1,0 +1,79 @@
+namespace telemetry
+
+// The coverage catalog fingerprints little-endian SPIR-V words, not bytes.
+priv fn word_hash(code: [u8]) -> u64 {
+    let value = 14695981039346656037u64
+    for i in 0..code.len() / 4 {
+        let word = std.bytes.load_u32_le(code, i * 4)
+        value = (value ^ word.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    value
+}
+
+@derive(Copy)
+priv struct ShaderScan {
+    complete: bool = false
+    sample: bool = false
+}
+
+priv fn scan_module(code: [u8]) -> ShaderScan {
+    let scan = ShaderScan {}
+    if code.len() < 20 || std.bytes.load_u32_le(code, 0) != 0x07230203 { return scan }
+    let at = 20u64
+    while at < code.len() {
+        if code.len() - at < 4 { return scan }
+        let inst = std.bytes.load_u32_le(code, at)
+        let size = (inst >> 16).to_u64() * 4
+        if size == 0 || size > code.len() - at { return scan }
+        let op = inst & 65535
+        // OpDecorate / OpMemberDecorate. A SampleRateShading capability
+        // alone does not mean a shader runs at sample frequency.
+        if op == 71 || op == 72 {
+            let k = if op == 71 { 8u64 } else { 12u64 }
+            if size > k {
+                let decoration = std.bytes.load_u32_le(code, at + k)
+                if decoration == 17 { scan.sample = true }
+                if decoration == 11 && size > k + 4 {
+                    let builtin = std.bytes.load_u32_le(code, at + k + 4)
+                    if builtin == 18 || builtin == 19 { scan.sample = true }
+                }
+            }
+        }
+        // OpExtInst InterpolateAtSample, as in the original profiler.
+        if op == 12 && size >= 20 && std.bytes.load_u32_le(code, at + 16) == 77 {
+            scan.sample = true
+        }
+        at += size
+    }
+    scan.complete = true
+    scan
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { n + 48 } else { n + 87 }
+}
+
+priv fn identify(code: [u8], mut hashes: [u8]) -> u32 {
+    if code.len() == 0 || code.len() % 4 != 0 || hashes.len() != 80 { return 0 }
+    let digest = std.crypto.sha256(code)
+    for i in 0..32u64 {
+        hashes[2 * i] = hex_digit(digest[i] >> 4)
+        hashes[2 * i + 1] = hex_digit(digest[i] & 15)
+    }
+    let fnv = word_hash(code)
+    for i in 0..16u64 {
+        hashes[79 - i] = hex_digit((fnv & 15).to_u8())
+        fnv = fnv >> 4
+    }
+    let scan = scan_module(code)
+    // Zero is reserved for invalid input or an export trap.
+    let flags = 1u32
+    if scan.sample { flags |= 2 }
+    if scan.complete { flags |= 4 }
+    flags
+}
+
+@export("db_identify")
+pub fn db_identify(code: [u8], mut hashes: [u8]) -> u32 {
+    identify(code, mut hashes)
+}
