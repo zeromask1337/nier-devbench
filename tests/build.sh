@@ -34,6 +34,7 @@ inode=$(stat -c '%i' bin/devbench)
 BLOOD_JOBS=1 flock -s "$NVR_BENCH_LOCK" ./build.sh >/dev/null
 [[ $(<calls) == build ]]
 DEVBENCH_FORCE_REBUILD=1 flock -s "$NVR_BENCH_LOCK" ./build.sh >/dev/null
+./build.sh >/dev/null
 [[ $(wc -l < calls) == 2 && $(stat -c '%i' bin/devbench) == "$inode" ]]
 
 # A different executable cannot be published while a benchmark is active.

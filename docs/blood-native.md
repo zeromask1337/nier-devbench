@@ -223,8 +223,13 @@ cache record in place.
 
 Run `DEVBENCH_FORCE_REBUILD=1 ./build.sh` to force all three compiler
 steps, or set it on an individual component build. This leaves Blood's
-own caches intact. The scripts rebuild on missing inputs, unsupported
-library paths or incomplete tool checks. The CLI shortcut uses the Blood
+own caches intact. Forced CLI and layer builds skip creating cache keys.
+The next ordinary build checks the new bytes against the previous keys.
+It may compile again if inputs changed or no previous keys exist. Use an
+ordinary first build to populate the caches.
+
+The scripts rebuild on missing inputs, unsupported library paths or
+incomplete tool checks. The CLI shortcut uses the Blood
 0.0.23 package store layout and GNU find with `-files0-from`. Review the
 dependency checks when changing compiler or linker configurations.
 
@@ -236,13 +241,20 @@ the combined memory of concurrent workers.
 
 | Whole release build | CPU | Elapsed | Peak process RSS |
 | --- | ---: | ---: | ---: |
-| Previous build, `431c775` | 1,892.9 ms | 1,227.4 ms | 264.6 MiB |
-| Windows source checks, `dafab30` | 1,137.6 ms | 741.3 ms | 264.1 MiB |
-| Windows and CLI reuse | 201.2 ms | 170.5 ms | 55.2 MiB |
+| Previous build, `431c775` | 1,848.9 ms | 1,178.6 ms | 265.6 MiB |
+| Windows source checks, `dafab30` | 1,093.9 ms | 703.2 ms | 265.1 MiB |
+| Windows and CLI reuse | 195.5 ms | 164.7 ms | 55.2 MiB |
 
 Every build relinked both libraries. The CLI, Vulkan layer and Windows
 DLL matched the previous revision byte for byte. These savings apply
 to the release build with unchanged inputs.
+
+Forcing all three products in separate exports took 4.22 s before and
+4.04 s after in four alternating pairs. A second test alternated the
+build scripts in one directory for six pairs to control for per-checkout
+compiler state. The respective medians were 3.98 s and 4.00 s elapsed,
+with 4.86 s of CPU time for each. The two tests do not establish a
+consistent speedup for forced recompilation.
 
 ## What to check when changing the native interfaces
 

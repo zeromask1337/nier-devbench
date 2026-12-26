@@ -53,14 +53,17 @@ mkdir -p bin build
 exec 7>>build/cli.lock
 flock -x 7
 key=
-if sources=$(cli_sources | sha256sum) && toolchain=$(cli_toolchain | sha256sum); then
+# A forced compile needs no new CLI record. An old record remains usable
+# only if the next build verifies both its inputs and the executable bytes.
+if [[ ${DEVBENCH_FORCE_REBUILD:-} != 1 ]] &&
+   sources=$(cli_sources | sha256sum) && toolchain=$(cli_toolchain | sha256sum); then
     key="$sources $toolchain"
 fi
 if [[ ! -x bin/devbench ]] || ! cache_matches bin/devbench build/cli.key "$key"; then
     work=$(mktemp -d "$base/bin/.build.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     blood build --release -o "$work/devbench"
-    digest=$(sha256sum < "$work/devbench")
+    if [[ -n $key ]]; then digest=$(sha256sum < "$work/devbench"); fi
     # Renderer children verify their DevBench ancestor by inode. Preserve that
     # identity on repeat builds and coordinate a changed binary with test-nvr,
     # build-nvr and sessions using their existing benchmark lock.

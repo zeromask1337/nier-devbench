@@ -24,7 +24,9 @@ layer_sources() {
 # separately from the optimized lookup. An incomplete fingerprint disables
 # reuse. The symbol check and final system link always run.
 key=
-if sources=$(layer_sources | sha256sum) && toolchain=$(blood_toolchain ld llvm-ar llvm-objcopy llvm-link opt clang | sha256sum); then
+if [[ ${DEVBENCH_FORCE_REBUILD:-} != 1 ]] &&
+   sources=$(layer_sources | sha256sum) &&
+   toolchain=$(blood_toolchain ld llvm-ar llvm-objcopy llvm-link opt clang | sha256sum); then
     key="$sources $toolchain"
 fi
 archive=build/profiler.a
@@ -78,7 +80,11 @@ cc -shared -pthread -Wl,-z,defs,-z,relro,-z,now,-z,nodelete,-T,registry.ld \
     -Wl,--version-script=layer.map -Wl,--whole-archive "$archive" \
     -Wl,--no-whole-archive "$idle" -Wl,-Bstatic -latomic -Wl,-Bdynamic -o "$work/devbench_prof.so"
 # Only cache a successful build whose sources stayed unchanged during compilation.
-if [[ -n $key && ( $archive == "$work/"* || $idle == "$work/"* ) ]] &&
+if [[ ${DEVBENCH_FORCE_REBUILD:-} == 1 ]]; then
+    # Keep both fresh outputs available to ABI clients. The next normal
+    # build must match the old records, including the new files' digests.
+    mv -f -- "$archive" "$idle" build/
+elif [[ -n $key && ( $archive == "$work/"* || $idle == "$work/"* ) ]] &&
    current=$(layer_sources | sha256sum) && [[ $sources == "$current" ]]; then
     for file in "$archive" "$idle"; do
         [[ $file == "$work/"* ]] || continue

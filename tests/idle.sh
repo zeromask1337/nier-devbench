@@ -35,7 +35,18 @@ rm build/{idle,profiler}.key
 [[ $(<link-count) == 1 ]]
 [[ $(stat -c %i build/idle.o) != "$idle" && $(stat -c %i build/profiler.a) != "$archive" ]]
 sha256sum --check --quiet previous
+
+# The explicit force option rebuilds both files without regenerating
+# cache keys. A normal build may reuse the fresh bytes after verification.
+idle=$(stat -c %i build/idle.o)
 archive=$(stat -c %i build/profiler.a)
+DEVBENCH_FORCE_REBUILD=1 ./build.sh
+[[ $(stat -c %i build/idle.o) != "$idle" && $(stat -c %i build/profiler.a) != "$archive" ]]
+sha256sum --check --quiet previous
+idle=$(stat -c %i build/idle.o)
+archive=$(stat -c %i build/profiler.a)
+./build.sh
+[[ $(stat -c %i build/idle.o) == "$idle" && $(stat -c %i build/profiler.a) == "$archive" ]]
 
 # Cache hits still validate the idle object's imports.
 ln -s /bin/false "$tmp/broken/llvm-nm"
