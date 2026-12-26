@@ -116,7 +116,7 @@ test "ipc profiler publication, capture and timeout cleanup" {
     }
 }
 
-priv fn serve_companion(listener: std.os.Fd) -> Vec<std.json.Value>
+priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 = 0) -> Vec<std.json.Value>
     needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let requests = Vec.new<std.json.Value>()
     let states = 0i64
@@ -158,6 +158,8 @@ priv fn serve_companion(listener: std.os.Fd) -> Vec<std.json.Value>
                 stall = true
                 r#"{"ok":false,"error":"locked"}"#
             },
+            "stabilize" if requests.len() <= pending => r#"{"ok":false,"error":"arrival pending"}"#,
+            "stabilize" if pending > 0 => r#"{"ok":true,"stabilized":true}"#,
             "stabilize" => match requests.len() {
                 1 => r#"{"ok":true,"stabilized":true,"enemy_ai_frozen":false}"#,
                 2 => r#"{"ok":true,"stabilized":false,"enemy_ai_frozen":false}"#,
@@ -169,6 +171,44 @@ priv fn serve_companion(listener: std.os.Fd) -> Vec<std.json.Value>
         }
         std.os.send_all(conn, response) catch { e => fail io_err("send ${e.code}") }
         std.os.send_all(conn, "\nignored") catch { e => fail io_err("send ${e.code}") }
+        if requests.len() == stop_after { return requests }
+    }
+}
+
+test "ipc retries explicitly rejected player pins after arrival without changing the pose" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        scope {
+            let server = fork { serve_companion(listener, 2, 3)? }
+            let pose = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+            let result = try client.stabilize(true, true, false, .Some(pose), .Some(0.5))
+            let seen = std.tasks.Task.join(move server)?
+            assert result?.get("stabilized")?.as_bool() == .Some(true)
+            assert seen.len() == 3 && seen[0] == seen[1] && seen[1] == seen[2]
+            assert location_vector(seen[0], "pos")? == .Some(pose)
+        }
+    }
+}
+
+test "ipc arrival retries share the deadline and never retry releases or unpinned requests" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)?, timeout_s: 0.1 }
+        scope {
+            let server = fork { serve_companion(listener, 3, 3)? }
+            let disabled = try client.stabilize(false)
+            let unpinned = try client.stabilize(true, false)
+            let enabled = try client.stabilize(true)
+            let seen = std.tasks.Task.join(move server)?
+            assert seen.len() == 3 && seen[1].get("pin_player")?.as_bool() == .Some(false)
+            assert seen[2].get("enabled")?.as_bool() == .Some(true) && seen[2].get("pin_player")?.as_bool() == .Some(true)
+            assert disabled.err() == .Some(runtime_err("stabilize: arrival pending"))
+            assert unpinned.err() == .Some(runtime_err("stabilize: arrival pending"))
+            assert (enabled.err() ?? runtime_err("")).kind == "TimeoutError"
+        }
     }
 }
 

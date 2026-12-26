@@ -193,13 +193,29 @@ pub fn CompanionClient.teleport(c: CompanionClient, x: f64, y: f64, z: f64, rot_
 pub fn CompanionClient.stabilize(c: CompanionClient, enabled: bool, pin_player: bool = true,
     freeze_enemies: bool = true, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
     -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
-    let w = ipc_command("stabilize")
-    w.field_bool("enabled", enabled)
-    w.field_bool("pin_player", pin_player)
-    w.field_bool("freeze_enemies", freeze_enemies)
-    if pos is .Some(xyz) { ipc_vec(mut w, "pos", xyz)? }
-    if rot_y is .Some(rot) { w.field_f64("rot_y", ipc_number(rot)?) }
-    c.request("stabilize", move w, ipc_deadline(c.timeout_s)?)?
+    let end = ipc_deadline(c.timeout_s)?
+    let delay = 125000000u64
+    loop {
+        let w = ipc_command("stabilize")
+        w.field_bool("enabled", enabled)
+        w.field_bool("pin_player", pin_player)
+        w.field_bool("freeze_enemies", freeze_enemies)
+        if pos is .Some(xyz) { ipc_vec(mut w, "pos", xyz)? }
+        if rot_y is .Some(rot) { w.field_f64("rot_y", ipc_number(rot)?) }
+        match try c.request("stabilize", move w, end) {
+            .Ok(reply) => return reply,
+            .Err(e) => {
+                // The companion rejects this request *before* touching the pin.
+                // Leave simulation ticks free for arrival.ready(). A timeout or
+                // disconnect is ambiguous and must never replay a mutation.
+                if !enabled || !pin_player || e != runtime_err("stabilize: arrival pending") || delay > 1000000000 {
+                    fail e
+                }
+                ipc_pause(end, "player arrival", delay)?
+                delay *= 2
+            },
+        }
+    }
 }
 
 // Reports command support. Consult the reply or state for actual actor flags.
