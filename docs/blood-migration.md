@@ -1,8 +1,10 @@
-# DevBench Blood migration
+# DevBench Blood migration at a3263e3
+
+This page records the first migration and its original measurements. The [full Blood port](blood-native.md) supersedes this snapshot.
 
 The CLI and Linux host services run entirely in Blood. The Vulkan layer and Windows companion each compile a Blood core into the existing native binary. The local branch `compute-wins/blood-migration` starts at `d624b62481b589908565d59b4d66821b7949fe97`. It can be reviewed independently of the earlier compute proposals.
 
-The migration covers about **79% of production source lines**. The count includes 9,864 lines in the three Blood source directories and 2,653 lines in the C++ sources, headers and Windows export definition. It excludes tests, build scripts and generated files. The 95–100% target remains open.
+The migration covers about **79% of production source lines**. The count includes 9,864 lines in the three Blood source directories and 2,653 lines in the C++ sources, headers and Windows export definition. It excludes tests, build scripts and generated files. The later port replaces the remaining application code and treats the export definition as linker metadata.
 
 ## Where the compute went
 
