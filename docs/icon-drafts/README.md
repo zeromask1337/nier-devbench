@@ -1,5 +1,32 @@
 # NieR DevBench icon drafts
 
+## DevBench icon
+
+[<img src="../../assets/nier-devbench.png" width="160" alt="A small machine scratching its tilted head with a green benchmark chart on its chest">](../../assets/nier-devbench.png)
+
+The icon is based on the supplied photo of a machine scratching its head. The chest display borrows the four rising bars from the Benchmark Bars draft.
+
+- [512 × 512 launcher PNG](../../assets/nier-devbench.png) with transparent padding
+- [Multi-size ICO](../../assets/nier-devbench.ico) with 16, 24, 32, 48, 64, 128 and 256 pixel images
+- [1254 × 1254 source PNG](../../assets/nier-devbench-master.png)
+
+<details>
+<summary>Icon generation prompt</summary>
+
+The built-in image generation tool used the supplied photograph as its reference with transparency enabled.
+
+> Use case: style-transfer. Create ONE finished square, transparent Linux desktop app icon for NieR DevBench. Image 1 is the supplied photo of the actual character and the exact pose to illustrate. Isolate and redraw THAT little NieR machine as an irresistibly expressive, crisp, dimensional game-inventory icon. Remove the entire photographic background, floor, lettering and title. The robot alone makes the silhouette.
+>
+> What makes this little guy special is his puzzled head-scratching gesture. Keep the same three-quarter view and the very pronounced diagonal tilt of his oversized ivory spherical head toward the left of the picture. His articulated arm on the LEFT of the picture bends up around his head, with a chunky little pincer hand poised just over the top of his dome, scratching his head; leave clear negative space between forearm and face. His other arm hangs by his side. Keep his round riveted face angled up and left, two circular recessed eye lenses on the same strong diagonal as the photo, far eye higher on the left and foreshortened, nearer eye lower and on the right. Make those eyes distinct luminous yellow-green glass lights in dark graphite sockets, large enough to read as eyes. No mouth. Short round tin-can torso, jointed arms, squat feet, and that quiet quizzical personality. Keep all of him in frame. Make the proportions slightly more compact and chunky for a square icon with a very large head, broad stance, short lower body and sturdy limbs.
+>
+> One bespoke detail: set a single small horizontal rounded black instrument panel flush into the front of his cylindrical chest. On that display put just four bold solid mint-green illuminated vertical bars that step up steadily from left to right like a GPU benchmark bar chart. Stout, evenly spaced bars with a common baseline. No numbers. Don't put anything over his face.
+>
+> Premium hand-painted 3D application icon with a bold clean silhouette and subtle charcoal edge definition. Warm ivory enamel armour, a few restrained edge scuffs, dark gunmetal mechanical joints and recessed seams. Warm key light from above left and a subtle lavender rim on the right echoing the photo. Strong graphic value separation, beautiful tactile materials, simplified shapes readable at 32px. No fine noise, no plastic print lines. No additional accessories, no speech bubble, no question mark, no text of any kind, no logo, no pedestal, no floor or cast shadow, no outline sticker border, no backing tile. Single subject optically centred on a 1:1 square with real alpha transparency around it and through the gaps between limbs. Use about 91% of canvas height with even clear margin all around. Show every fingertip and both feet, no clipping.
+
+</details>
+
+## Initial drafts
+
 Five directions for a desktop icon. Each PNG is 1254 × 1254 pixels with a transparent background. Open an image to see the full draft.
 
 | 01 · Frame Lock | 02 · Machine Head | 03 · Lunar Dial | 04 · Render Passes | 05 · Split City |
