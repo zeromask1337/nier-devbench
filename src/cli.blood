@@ -81,6 +81,17 @@ priv enum AnalysisCommand {
         @cli.Command(positional: true, allow_non_letter_hyphens: true) start_mono_ns: i64
         @cli.Command(positional: true, allow_non_letter_hyphens: true) end_mono_ns: i64
     }
+    /// Find missed frame budgets and export bounded context to Perfetto
+    Timeline {
+        @cli.Command(positional: true) prof_dir: str
+        @cli.Command(help: "Select frames-PID.csv when several logs exist") pid: Option<u64>
+        @cli.Command(help: "Select a saved FPS window with --tag") summary: Option<str>
+        @cli.Command(help: "Window tag and optional completed GPU burst") tag: Option<str>
+        @cli.Command(default: "120") fps: f64
+        @cli.Command(default: "30", help: "Intervals before the peak (0-600)") before: u64
+        @cli.Command(default: "30", help: "Intervals after the peak (0-600)") after: u64
+        @cli.Command(help: "Write a new Chrome JSON trace for Perfetto") trace: Option<str>
+    }
 }
 
 @derive(cli.Command)
@@ -333,6 +344,8 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
             w.end_object()
             w.finish()
         },
+        .Timeline { prof_dir, pid, summary, tag, fps, before, after, trace } =>
+            analyze_timeline(prof_dir, pid, summary, tag, fps, before, after, trace)?,
         .Discover { src, profiles, prof_dir } => {
             let groups = Map.new<str, Vec<CoverageProfile>>()
             if prof_dir is .Some(dir) {
