@@ -2,18 +2,20 @@
 
 ## DevBench icon
 
-[<img src="../../assets/nier-devbench.png" width="160" alt="A small machine scratching its tilted head with a green benchmark chart on its chest">](../../assets/nier-devbench.png)
+[<img src="../../assets/nier-devbench.png" width="160" alt="A small machine scratching its tilted head and holding an open-ended wrench">](../../assets/nier-devbench.png)
 
-The icon is based on the supplied photo of a machine scratching its head. The chest display borrows the four rising bars from the Benchmark Bars draft.
+The machine keeps the head-scratching pose from the supplied photo and holds a steel wrench in its lowered hand.
 
 - [512 × 512 launcher PNG](../../assets/nier-devbench.png) with transparent padding
 - [Multi-size ICO](../../assets/nier-devbench.ico) with 16, 24, 32, 48, 64, 128 and 256 pixel images
 - [1254 × 1254 source PNG](../../assets/nier-devbench-master.png)
 
 <details>
-<summary>Icon generation prompt</summary>
+<summary>Icon generation and edit prompts</summary>
 
-The built-in image generation tool used the supplied photograph as its reference with transparency enabled.
+The built-in image generation tool used the supplied photograph for the first pass, then edited that transparent PNG to remove the display and add the wrench.
+
+### Original illustration
 
 > Use case: style-transfer. Create ONE finished square, transparent Linux desktop app icon for NieR DevBench. Image 1 is the supplied photo of the actual character and the exact pose to illustrate. Isolate and redraw THAT little NieR machine as an irresistibly expressive, crisp, dimensional game-inventory icon. Remove the entire photographic background, floor, lettering and title. The robot alone makes the silhouette.
 >
@@ -22,6 +24,16 @@ The built-in image generation tool used the supplied photograph as its reference
 > One bespoke detail: set a single small horizontal rounded black instrument panel flush into the front of his cylindrical chest. On that display put just four bold solid mint-green illuminated vertical bars that step up steadily from left to right like a GPU benchmark bar chart. Stout, evenly spaced bars with a common baseline. No numbers. Don't put anything over his face.
 >
 > Premium hand-painted 3D application icon with a bold clean silhouette and subtle charcoal edge definition. Warm ivory enamel armour, a few restrained edge scuffs, dark gunmetal mechanical joints and recessed seams. Warm key light from above left and a subtle lavender rim on the right echoing the photo. Strong graphic value separation, beautiful tactile materials, simplified shapes readable at 32px. No fine noise, no plastic print lines. No additional accessories, no speech bubble, no question mark, no text of any kind, no logo, no pedestal, no floor or cast shadow, no outline sticker border, no backing tile. Single subject optically centred on a 1:1 square with real alpha transparency around it and through the gaps between limbs. Use about 91% of canvas height with even clear margin all around. Show every fingertip and both feet, no clipping.
+
+### Wrench edit
+
+> Use case: precise-object-edit. Edit the supplied transparent NieR DevBench robot app icon. Retain the exact same robot design and rendering. Make just two changes.
+>
+> 1. Remove the entire black rectangular display and all four ascending green bars on his belly, including the bezel and glow. Seamlessly restore the original plain, uninterrupted curved warm ivory enamel between the two existing rows of rivets. Keep both rows of rivets and the horizontal seams. Leave the torso completely unmarked.
+>
+> 2. Put one clearly recognizable, chunky forged-steel open-ended wrench in the LOW, hanging hand on the RIGHT side of the picture. Keep his elbow low and his forearm relaxed beside his hip. Adjust just that lower wrist and pincer as needed for a convincing hold. Show the segmented fingers actually wrapped around the narrow metal handle, with the tool passing through the grip. The wrench extends out to the viewer's right at a slight upward angle, with a large, simple, open U-shaped spanner jaw fully visible in silhouette in the empty space to the right of his lower arm. Use a single solid wrench with a thick straight shaft, beveled edges, contrasting cool gunmetal steel and bright silvery highlights matching the lighting. Keep the tool easy to read at icon size, clear of the belly and feet. The hand above his head stays empty in the exact original scratching pose.
+>
+> Preserve his tilted round head, two glowing yellow-green lenses, raised arm on the left, both feet, proportions, angle of view, surface wear, warm light and lavender rim light. No other changes. Preserve the crisp polished 3D icon style. Center the complete silhouette including the wrench in a square 1:1 transparent PNG. Allow a small clear margin on all four sides so both feet, every finger and the whole wrench are fully in frame. Keep true alpha transparency around the silhouette and between the limbs. No text, no marks, no background, floor, shadow, sticker outline or other objects.
 
 </details>
 
