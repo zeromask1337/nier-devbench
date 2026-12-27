@@ -46,6 +46,21 @@ NVR c2CoarseMode=1 c2CoarseDispatch=1 c2CoarseReaders=21 c2CoarseDispatches=1200
 NVR probe writers 99 readers 20 variants 3 attenuation 4 fallbacks 1.
 "#
 
+test "counters preserve pending reports and frame cadence across reads" {
+    provide { std.sys.MemFs } {
+        let padding = "unrelated log row\n".repeat(8000)
+        let text = "NVR graph frame=1800\nNVR aoV3Fallbacks=3\n${padding}NVR depth frames=2400\r\n"
+        text.push("info: windQueryIssued=5\n${padding}info: windQueryIssued=7")
+        std.sys.write_text("/log", text)?
+        let report = collect_counters(.Some("/log"), .None, Map.new())?
+        assert report.snapshots.len() == 2
+        assert report.snapshots[0].frame == 1800 && report.snapshots[0].counters.get("windQueryIssued")? == 5
+        assert report.snapshots[1].frame == 2400 && report.snapshots[1].counters.get("windQueryIssued")? == 7
+        assert report.snapshots[1].counters.get("aoV3Fallbacks")? == 3
+        assert (try collect_counters(.Some("/missing"), .None, Map.new())).is_err()
+    }
+}
+
 test "counters parse renderer and positional reports" {
     let doc = parse_counters(REPORT_FIXTURE)
     let values = doc.totals

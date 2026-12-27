@@ -42,9 +42,7 @@ pub fn is_relative_to(path: str, root: str) -> bool {
 // Check every existing component, including dangling links. realpath alone
 // cannot check a path whose last components are still to be created.
 priv fn safe_absolute(path: str) -> bool needs { HostBridge } fails { DevError } {
-    if !path.starts_with("/") || path.split("/").contains("..") || std.path.normalize(path) != path {
-        return false
-    }
+    if !path.starts_with("/") || !std.path.is_normalized(path) { return false }
     let here = path.clone()
     while here != "/" {
         let st = host_stat(here)?

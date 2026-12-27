@@ -1,5 +1,23 @@
 namespace devbench
 
+test "report gallery chunks preserve base64 padding and reuse across images" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let doc = r#"{"mae_rgb":0,"comparison_strip":"a.png","crops":["b.png","c.png"]}"#
+        std.sys.write_text(dir.join("comparison.json")?, doc)?
+        let data = Vec.filled<u8>(GALLERY_CHUNK * 2 + 1, 237)
+        let expected = Vec.new<str>()
+        for name in ["a.png", "b.png", "c.png"] {
+            std.sys.Fs.write(dir.join(name)?, data)?
+            expected.push(std.enc.base64_str(data, .Standard))
+            let _ = data.pop()?
+        }
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        for text in expected { assert page.contains("data:image/png;base64,$text\"") }
+    }
+}
+
 test "report per location and missing metrics" {
     provide { std.sys.Host, HostBridge } {
         let dir = std.r#test.TempDir.new()?

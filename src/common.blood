@@ -49,6 +49,49 @@ pub fn json_to_dev(e: std.json.Bad) -> DevError {
     DevError { kind: "ValueError", message: std.text.show(e) }
 }
 
+// Keep Fs.write's durable replacement and transfer the formatted JSON buffer.
+priv fn write_json_line(path: str, move json: str) needs { std.sys.Fs } fails { DevError } {
+    json.push_byte('\n')
+    std.sys.Fs.write(path, std.text.into_bytes(move json).into_vec()) catch { e => fail io_to_dev(e) }
+}
+
+// Keep only the unfinished line across reads. Search just the appended bytes
+// for the last newline so a long line never rescans its entire prefix.
+@inline
+priv fn read_log_lines(path: str, visit: (view str) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = 131072u64
+    let data = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    loop {
+        let start = data.len()
+        data.reserve(chunk)
+        let n = std.sys.Fs.read_some_max(fd, mut data, chunk)?
+        if n != 0 {
+            let .Some(last) = std.bytes.rfind_byte(data.view_of()[start..], '\n') else { continue }
+            let stop = start + last + 1
+            tail.clear()
+            tail.push_bytes(data.view_of()[stop..])
+            data.truncate(stop)
+        }
+        // Decode complete lines together. Valid UTF-8 keeps the same backing
+        // allocation through both ownership transfers, including on refill.
+        let text = data.into_str_lossy()
+        let block: [u8] = text
+        let at = 0u64
+        while at < block.len() {
+            let from = at
+            let end = std.bytes.next_line(block, mut at)
+            visit(text[from..end])
+        }
+        if n == 0 { break }
+        data = std.text.into_bytes(move text)
+        data.clear()
+        data.push_bytes(tail)
+    }
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub struct Vec3 {
     pub x: f64
@@ -88,16 +131,7 @@ pub fn is_ascii_alnum(b: u8) -> bool {
 }
 
 pub fn to_lower_ascii(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() catch { std.Malformed { .. } => s.clone() }
+    s.ascii_lower_str()
 }
 
 pub fn is_hex64(s: str) -> bool {

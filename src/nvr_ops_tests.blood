@@ -71,6 +71,11 @@ test "nvr source guards and private state" {
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
         let paths = RunnerPaths { state_root: root.clone() }
+        assert safe_absolute("/")? && safe_absolute("$root/new/subdir")?
+        for path in ["", "relative", "../parent", "/../root", "$root/.", "$root/../escape",
+                     "$root//missing", "$root/dir/", "$root/a-very-long-directory-component/../file"] {
+            assert !safe_absolute(path)?
+        }
         host_symlink(root, "$root/builds")?
         assert (try state_dir(root, ["builds"])).is_err()
         assert (try state_dir(root, ["builds/subdir"])).is_err()

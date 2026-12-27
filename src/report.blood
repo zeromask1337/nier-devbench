@@ -746,8 +746,11 @@ img:active{width:auto;max-width:none;cursor:zoom-out}pre{white-space:pre-wrap;ov
 
 priv fn report_write(file: std.sys.AtomicFile, text: str) needs { std.sys.Fs } fails { DevError } {
     if text.is_empty() { return }
-    file.write_all(std.bytes.of_str(text)) catch { e => fail io_to_dev(e) }
+    file.write_all(text) catch { e => fail io_to_dev(e) }
 }
+
+// Three input bytes form one quartet. Only the last chunk may add padding.
+priv const GALLERY_CHUNK: u64 = 3 * 65536
 
 priv fn report_stream_gallery(file: std.sys.AtomicFile, gallery: ReportGallery) needs { std.sys.Fs } fails { DevError } {
     if gallery.groups.is_empty() {
@@ -763,9 +766,14 @@ priv fn report_stream_gallery(file: std.sys.AtomicFile, gallery: ReportGallery) 
                 .Image { path, caption } => {
                     let data = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_to_dev(e) }
                     report_write(file, "<figure><figcaption>$caption</figcaption><img loading=\"lazy\" alt=\"${group.title} $caption\" src=\"data:image/png;base64,")?
-                    b64.clear()
-                    std.enc.push_base64(mut b64, data, data.len(), .Standard)
-                    report_write(file, b64)?
+                    let at = 0u64
+                    while at < data.len() {
+                        let end = at + std.num.min(GALLERY_CHUNK, data.len() - at)
+                        b64.clear()
+                        std.enc.push_base64(mut b64, data.view_range(at, end), end - at, .Standard)
+                        report_write(file, b64)?
+                        at = end
+                    }
                     report_write(file, "\"></figure>")?
                 },
             }

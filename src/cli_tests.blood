@@ -1,5 +1,32 @@
 namespace devbench
 
+test "cli log streaming preserves split text, empty lines and a final partial row" {
+    provide { std.sys.MemFs } {
+        let prefix = "x".repeat(131071)
+        let data = std.bytes.Bytes.new()
+        data.push_str("${prefix}é\r\n\nValidation Error [VUID-1]\r\n")
+        data.push_byte(255)
+        data.push_str("VUID-2\r")
+        std.sys.Fs.write("/game.log", data.into_vec())?
+        let lines = Vec.new<str>()
+        read_log_lines("/game.log", { line => lines.push(line.to_owned()) })?
+        assert lines == ["${prefix}é", "", "Validation Error [VUID-1]", "�VUID-2"]
+        std.sys.write_text("/steam-524220.log", "VUID-3 VUID-4\nValidation Error\n")?
+        let summary = RunSummary { command: "vvl" }
+        session_logs(SessionInfo { id: "vvl", build: "stock", log_dir: "/" }, 0, mut summary)?
+        assert summary.vvl_errors == .Some(4)
+    }
+}
+
+test "cli JSON file output keeps the UTF-8 bytes and one trailing newline" {
+    provide { std.sys.MemFs } {
+        for json in ["{}", std.json.encode("森林".repeat(4096))] {
+            write_json_line("/summary.json", json.clone())?
+            assert std.sys.Fs.read_text("/summary.json")? == "$json\n"
+        }
+    }
+}
+
 test "cli parses commands and rejects invalid options" {
     for line in [
         "session start --build stock --vvl --capture --profile", "session stop", "session status",

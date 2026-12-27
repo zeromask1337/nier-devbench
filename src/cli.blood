@@ -791,10 +791,9 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
         let errors = 0u64
         for log in [proton, game] {
             if log is .Some(path) {
-                let bytes = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
-                for line in std.text.from_utf8_lossy(bytes).lines() {
-                    if line.contains("Validation Error") || line.contains("VUID-") { errors += 1 }
-                }
+                read_log_lines(path, { line =>
+                    if line.contains("V") && (line.contains("Validation Error") || line.contains("VUID-")) { errors += 1 }
+                }) catch { e => fail io_to_dev(e) }
             }
         }
         summary.vvl_errors = .Some(errors)
@@ -873,7 +872,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     }
     let path = std.path.join(plan.out, "summary.json")
     let json = std.json.format_pretty(std.json.encode(summary)) catch { e => fail json_to_dev(e) }
-    std.sys.write_text(path, "$json\n") catch { e => fail io_to_dev(e) }
+    write_json_line(path, move json)?
     (path, move summary.comparison)
 }
 

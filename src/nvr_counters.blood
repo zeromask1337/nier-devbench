@@ -61,15 +61,20 @@ priv fn upper_initial(b: u8) -> u8 {
 
 priv fn counter_name(group: str, key: view str) -> str {
     if key == "m_nierFrame" { return "frame" }
-    let parts = std.bytes.Bytes.with_capacity(key.len())
-    let upper = false
-    for i in 0..key.len() {
-        let b = key.byte(i)
-        if b == '_' || b == '.' || b == '-' { upper = true; continue }
-        parts.push_byte(if upper { upper_initial(b) } else { b })
-        upper = false
+    let name = if std.bytes.find_byte3(key, 0, key.len(), '_', '.', '-') == key.len() {
+        key.to_owned()
+    } else {
+        // read_pairs accepts only ASCII word characters and separators.
+        let parts = ""
+        let upper = false
+        for i in 0..key.len() {
+            let b = key.byte(i)
+            if b == '_' || b == '.' || b == '-' { upper = true; continue }
+            parts.push_byte((if upper { upper_initial(b) } else { b }) & 127)
+            upper = false
+        }
+        parts
     }
-    let name = parts.to_str() ?? key.to_owned()
     if group.is_empty() || name.starts_with(group) || name == "frame" || name == "motionDiscard" ||
         name == "projectedShadowDraws" || name == "contourFast" { return name }
     let full = group.clone()
@@ -285,43 +290,52 @@ priv fn CounterTimeline.record(mut log: CounterTimeline, frame: u64, values: Map
     }
 }
 
-// Reset the pending renderer report and inferred cadences at each log boundary.
-priv fn CounterTimeline.parse(mut log: CounterTimeline, source: str) {
-    let pending = Map.new<str, u64>()
-    let values = Map.new<str, u64>()
-    let last = 0u64
-    let wind = 0u64
-    let seed = 0u64
-    for line in source.lines_views() {
-        values.clear()
-        let report = parse_counter_line(line, mut values)
-        if values.is_empty() { continue }
-        let frame = values.shift_remove("frame")
-        overlay(mut log.totals, values)
-        if report && frame.is_none() {
-            overlay(mut pending, values)
-            if values.lookup("depthFrames") is .Some(end) {
-                log.record(end, pending, false)
-                pending.clear()
-            }
-            continue
+// A pending report and the inferred cadences belong to one log, even when
+// the report spans multiple reads. The timeline itself is shared across logs.
+priv struct CounterStream {
+    pending: Map<str, u64> = Map.new()
+    values: Map<str, u64> = Map.new()
+    last: u64 = 0
+    wind: u64 = 0
+    seed: u64 = 0
+}
+
+priv fn CounterStream.line(mut s: CounterStream, mut log: CounterTimeline, line: str) {
+    // All positional reports contain NVR or NieR. Other counters require '='.
+    if std.bytes.find_any2(line, 'N', '=').is_none() { return }
+    s.values.clear()
+    let report = parse_counter_line(line, mut s.values)
+    if s.values.is_empty() { return }
+    let frame = s.values.shift_remove("frame")
+    overlay(mut log.totals, s.values)
+    if report && frame.is_none() {
+        overlay(mut s.pending, s.values)
+        if s.values.lookup("depthFrames") is .Some(end) {
+            log.record(end, s.pending, false)
+            s.pending.clear()
         }
-        let implicit = frame.is_none()
-        if frame is .Some(f) { last = std.num.max(last, f) }
-        // These counters can count gameplay only. Never move behind the
-        // latest global frame observed in this stream.
-        else if values.lookup("shadowSliceFrames") is .Some(f) { frame = .Some(std.num.max(last, f)) }
-        else if values.lookup("c2CoarseDispatches") is .Some(f) { frame = .Some(std.num.max(last, f)) }
-        else if last > 0 && values.contains("keepLayoutHits") { frame = .Some(last) }
-        else if values.contains("windQueryIssued") {
-            wind = std.num.max(wind + 600, last / 600 * 600)
-            frame = .Some(wind)
-        } else if values.contains("seedOnceSkipped") {
-            seed = std.num.max(seed + 600, last / 600 * 600)
-            frame = .Some(seed)
-        }
-        if frame is .Some(f) { log.record(f, values, implicit) }
+        return
     }
+    let implicit = frame.is_none()
+    if frame is .Some(f) { s.last = std.num.max(s.last, f) }
+    // These counters can count gameplay only. Never move behind the
+    // latest global frame observed in this stream.
+    else if s.values.lookup("shadowSliceFrames") is .Some(f) { frame = .Some(std.num.max(s.last, f)) }
+    else if s.values.lookup("c2CoarseDispatches") is .Some(f) { frame = .Some(std.num.max(s.last, f)) }
+    else if s.last > 0 && s.values.contains("keepLayoutHits") { frame = .Some(s.last) }
+    else if s.values.contains("windQueryIssued") {
+        s.wind = std.num.max(s.wind + 600, s.last / 600 * 600)
+        frame = .Some(s.wind)
+    } else if s.values.contains("seedOnceSkipped") {
+        s.seed = std.num.max(s.seed + 600, s.last / 600 * 600)
+        frame = .Some(s.seed)
+    }
+    if frame is .Some(f) { log.record(f, s.values, implicit) }
+}
+
+priv fn CounterTimeline.read(mut log: CounterTimeline, path: str) needs { std.sys.Fs } fails { DevError } {
+    let stream = CounterStream {}
+    read_log_lines(path, { line => stream.line(mut log, line) }) catch { _ => fail io_err("Cannot read $path") }
 }
 
 priv fn CounterTimeline.finish(move log: CounterTimeline) -> CounterLog {
@@ -338,7 +352,8 @@ priv fn CounterTimeline.finish(move log: CounterTimeline) -> CounterLog {
 
 priv fn parse_counters(source: str) -> CounterLog {
     let log = CounterTimeline {}
-    log.parse(source)
+    let stream = CounterStream {}
+    for line in source.lines_views() { stream.line(mut log, line) }
     log.finish()
 }
 
@@ -469,14 +484,8 @@ priv fn counter_window(snapshots: [CounterSnapshot], start: u64, end: u64) -> Co
 pub fn collect_counters(dxvk_log: Option<str>, stderr_log: Option<str>, locations: Map<str, (u64, u64)>)
     -> CounterReport needs { std.sys.Fs } fails { DevError } {
     let log = CounterTimeline {}
-    if dxvk_log is .Some(path) {
-        let bytes = std.sys.Fs.read(path) catch { _ => fail io_err("Cannot read $path") }
-        log.parse(std.text.from_utf8_lossy(bytes))
-    }
-    if stderr_log is .Some(path) {
-        let bytes = std.sys.Fs.read(path) catch { _ => fail io_err("Cannot read $path") }
-        log.parse(std.text.from_utf8_lossy(bytes))
-    }
+    if dxvk_log is .Some(path) { log.read(path)? }
+    if stderr_log is .Some(path) { log.read(path)? }
     let doc = log.finish()
     let zones = Map.with_capacity<str, CounterLocation>(locations.len())
     for i in 0..locations.len() {
