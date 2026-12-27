@@ -160,6 +160,23 @@ test "compare pools by duration and averages matched scenarios independently" {
     }
 }
 
+test "strict comparisons honor recorded scene exclusions and incomplete observations" {
+    provide { std.sys.MemFs } {
+        let clean = r#"{"command":"sweep","results":[{"location":"park","fps":60,"scene":{"comparable":true}}]}"#
+        std.sys.write_text("/a", clean)?
+        std.sys.write_text("/b", clean)?
+        let _ = compare_runs("/a", .Some("/b"), true, .Strict)?
+        for flagged in [clean.replace("true", "false"),
+            clean.replace("{\"command\"", "{\"scene_quality\":{\"comparable\":false},\"command\""),
+            r#"{"scene_quality":{"comparable":true},"results":[{"location":"park","fps":60}]}"#] {
+            std.sys.write_text("/b", flagged)?
+            let report = std.json.decode<CompareReport>(compare_runs("/a", .Some("/b"), true)?)?
+            assert report.exploratory && report.issues.len() == 1
+            assert (try compare_runs("/a", .Some("/b"), false, .Strict)).is_err()
+        }
+    }
+}
+
 test "compare splits identical builds by ABBA sessions and attaches only their own guards" {
     let doc = std.json.Value.parse(r#"{"command":"abba","results":[
       {"session":"z","build":"same","location":"City","fps":100,"tag":"00_city"},

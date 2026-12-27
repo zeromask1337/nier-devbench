@@ -261,11 +261,36 @@ priv fn compare_gpu(doc: std.json.Value, arm: CompareArm, other: CompareArm, spl
 
 priv fn abba_b(index: u64) -> bool { index % 4 == 1 || index % 4 == 2 }
 
+// Old summaries lack a scene assessment. Once a run reports observations,
+// require them on every window and honor both row and run exclusions.
+priv fn comparison_scene_issue(doc: std.json.Value) -> Option<str> {
+    let verdict = doc.get_view("scene_quality")
+    if verdict is .Some(v) && (report_field(v, "comparable").as_bool() != .Some(true) ||
+        (report_field(v, "flagged_rows").as_u64() ?? 0) > 0) {
+        return .Some("Scene checks flagged this run. Inspect scene_quality and the affected windows.")
+    }
+    let .Some(rows) = doc.get_view("results") else { return .None }
+    let observed = 0u64
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let .Some(scene) = row.get_view("scene") else { continue }
+        observed += 1
+        if report_field(scene, "comparable").as_bool() != .Some(true) {
+            return .Some("Scene checks flagged result $i. Inspect its scene reasons.")
+        }
+    }
+    if (verdict.is_some() || observed > 0) && observed != rows.len() {
+        return .Some("Incomplete scene evidence across timing windows")
+    }
+    .None
+}
+
 // Resolve a row once for every consumer. Labels are display metadata and
 // never participate in assigning windows to arms.
 priv fn CompareInputs.collect(mut c: CompareInputs, doc: std.json.Value, split: bool, side_b: bool = false) fails { DevError } {
     let .Some(results) = doc.get_view("results") else { fail value_err("Missing summary results") }
     if !results.is_array() || results.len() == 0 { fail value_err("Expected non-empty summary results") }
+    if comparison_scene_issue(doc) is .Some(issue) { c.issues.push(move issue) }
     let command = report_get(doc, "command", "")
     if command == "vvl" || doc.get_view("vvl_errors").is_some() {
         c.issues.push("VVL validation windows are incompatible with performance timing")

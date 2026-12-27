@@ -42,7 +42,10 @@ must cover each A/B/B/A session once, in complete four-session blocks.
 A/B/B, duplicate windows, and a view missing an entire block fail this
 check. Profiles and captures must be
 consistent across windows for each view. Validation-layer runs are unsuitable
-for timing comparisons, even with zero validation errors.
+for timing comparisons, even with zero validation errors. If the run contains
+scene evidence, every timing row must be marked comparable. A flagged run or
+incomplete observations produce an exploratory report and fail strict comparison.
+Older runs with no observations retain their previous behavior.
 
 For two independent timing runs, use `compare BEFORE AFTER --strict`. Both
 sides must cover the same views with equal sample counts and a single build

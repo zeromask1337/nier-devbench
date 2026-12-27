@@ -179,6 +179,17 @@ test "report sweep schemas weighted duplicates and pass aliases" {
     }
 }
 
+test "report marks a flagged sweep as exploratory" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("summary.json")?, r#"{"command":"sweep","scene_quality":{"comparable":false},
+            "results":[{"location":"park","build":"same","fps":60,"scene":{"comparable":false}}]}"#)?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        assert page.contains("Exploratory only") && page.contains("Scene checks flagged")
+    }
+}
+
 test "report GPU windows integrity and validation evidence" {
     provide { std.sys.Host, HostBridge } {
         let dir = std.r#test.TempDir.new()?

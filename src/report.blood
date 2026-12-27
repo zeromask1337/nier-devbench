@@ -620,6 +620,7 @@ priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) ne
         run.issues = move inputs.issues
     } else if !run.abba {
         report_records(mut run.rows, doc, fallback)
+        if comparison_scene_issue(doc) is .Some(issue) { run.issues.push(move issue) }
     }
     if doc.is_array() { return }
     if root {
