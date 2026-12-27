@@ -259,7 +259,6 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
             }
             for mode in timing.motion.split(",") { check_motion(mode)? }
         },
-        .Analyze(.Qualify { command, controls, policy, .. }) => validate_qualification(command, controls, policy)?,
         .Analyze(.Discover { profiles, prof_dir, .. }) => {
             if profiles.is_empty() && prof_dir.is_none() { fail value_err("Expected LOCATION=PATH or --prof-dir DIR") }
             for item in profiles {
@@ -267,6 +266,7 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
                 if split == 0 || split + 1 == item.len() { fail value_err("Expected LOCATION=PATH") }
             }
         },
+        .Analyze(.Qualify { command, controls, policy, .. }) => validate_qualification(command, controls, policy)?,
         .Diff { crop_size, num_crops, .. } if crop_size < 1 || num_crops < 0 =>
             fail value_err("Expected a positive crop size and nonnegative crop count"),
         _ => (),
