@@ -133,6 +133,10 @@ without Steam, output directories or command evidence. A preview validates
 the requested locations but skips candidate and source verification. Its
 durations exclude startup, travel, readbacks and retries.
 
+Use `sweep --profile-only` for guarded GPU diagnostics without FPS windows.
+Read the [phase timing guide](docs/phase-timing.md) to compare planned work
+with elapsed time, interpret retries and inspect interrupted runs.
+
 `abba` defaults to two A/B/B/A blocks. `--blocks` and `--pairs` are aliases.
 `--max-sessions` rejects oversized plans before hashing staged builds.
 `sweep` and `abba` support `--capture-once` for one still after the first

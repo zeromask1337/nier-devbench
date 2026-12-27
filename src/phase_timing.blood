@@ -1,0 +1,121 @@
+namespace devbench
+
+// Only the orchestration thread records intervals. Worker probes overlap the
+// monitored callback and must never be added to its wall time.
+@derive(std.Json)
+priv struct PhaseInterval {
+    name: str
+    @std.Json(omit_empty) context: str = ""
+    @std.Json(omit_empty) attempt: Option<u64> = .None
+    @std.Json(omit_empty) parent: Option<u64> = .None
+    parallel_probes: bool = false
+    start_mono_ns: u64
+    end_mono_ns: Option<u64> = .None
+    nested_ns: u64 = 0
+    exclusive_ns: u64 = 0
+    status: str = "running"
+}
+
+@derive(std.Json)
+pub struct PhaseTiming {
+    plan: std.json.Value = .Null
+    status: str = "running"
+    start_mono_ns: u64 = 0
+    end_mono_ns: Option<u64> = .None
+    elapsed_ns: u64 = 0
+    exclusive_ns: Map<str, u64> = Map.new()
+    intervals: Vec<PhaseInterval> = []
+    @std.Json(omit_empty) current: Option<u64> = .None
+    @std.Json(omit_empty) next: str = ""
+}
+
+pub fn PhaseTiming.start(plan: BenchmarkPlan) -> PhaseTiming needs { std.sys.Clock } fails { DevError } {
+    let json = benchmark_workload(plan)?
+    let workload = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
+    PhaseTiming { plan: move workload, start_mono_ns: std.sys.Clock.now() }
+}
+
+pub fn PhaseTiming.begin(mut t: PhaseTiming, name: str, context: str = "", attempt: Option<u64> = .None,
+    at: Option<u64> = .None) needs { std.sys.Clock } {
+    // Standalone sessions and callers of the public guard API have no plan.
+    if t.plan.is_null() { return }
+    let start = at ?? std.sys.Clock.now()
+    t.intervals.push(PhaseInterval { name: name.clone(), context: context.clone(), attempt, parent: t.current,
+        parallel_probes: name == "monitored", start_mono_ns: start })
+    t.current = .Some(t.intervals.len() - 1)
+}
+
+pub fn PhaseTiming.end(mut t: PhaseTiming, status: str = "completed", at: Option<u64> = .None) needs { std.sys.Clock } {
+    let .Some(i) = t.current else { return }
+    let stop = at ?? std.sys.Clock.now()
+    let elapsed = stop - t.intervals[i].start_mono_ns
+    let own = elapsed - t.intervals[i].nested_ns
+    t.intervals[i].end_mono_ns = .Some(stop)
+    t.intervals[i].exclusive_ns = own
+    t.intervals[i].status = status.clone()
+    t.current = t.intervals[i].parent
+    if t.current is .Some(p) { t.intervals[p].nested_ns += elapsed }
+    let key = t.exclusive_ns.ensure_str(t.intervals[i].name, 0)
+    let totals = t.exclusive_ns.values_view_mut()
+    totals[key] += own
+}
+
+// Reuse the two timestamps that actually delimit presentation sampling.
+// No new bookkeeping, allocation or I/O is needed inside that interval.
+pub fn PhaseTiming.record(mut t: PhaseTiming, name: str, start: u64, stop: u64) needs { std.sys.Clock } {
+    t.begin(name, "", .None, .Some(start))
+    t.end("completed", .Some(stop))
+}
+
+@inline
+pub fn PhaseTiming.during<T>(mut t: PhaseTiming, name: str, context: str = "", action: () -> T from { action } fails E)
+    -> T needs { std.sys.Clock } fails { DevError, E } {
+    t.begin(name, context)
+    errdefer t.end("failed")
+    let result = action()?
+    t.end()
+    result
+}
+
+pub fn PhaseTiming.finish(mut t: PhaseTiming, status: str) needs { std.sys.Clock } {
+    let stop = std.sys.Clock.now()
+    while t.current.is_some() { t.end("failed", .Some(stop)) }
+    t.status = status.clone()
+    t.end_mono_ns = .Some(stop)
+    t.elapsed_ns = stop - t.start_mono_ns
+    let _ = t.exclusive_ns.remove("other")
+    let accounted = 0u64
+    for ns in t.exclusive_ns.values_view() { accounted += ns }
+    t.exclusive_ns.insert("other", t.elapsed_ns - accounted)
+}
+
+// A hard stop leaves the latest atomic checkpoint. A normal error replaces it
+// after cleanup. Success embeds the final trace in the receipt-bound summary.
+pub fn PhaseTiming.partial_path(t: PhaseTiming, out: str) -> str {
+    std.path.join(out, "phases-${t.start_mono_ns}.partial.json")
+}
+
+pub fn PhaseTiming.checkpoint(mut t: PhaseTiming, out: str, next: str = "")
+    needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+    if t.plan.is_null() { return }
+    let at = std.sys.Clock.now()
+    if t.end_mono_ns.is_none() { t.elapsed_ns = at - t.start_mono_ns }
+    t.next = next.clone()
+    let json = std.json.encode(t)
+    t.next = ""
+    std.sys.Fs.write_atomic(t.partial_path(out), json) catch { e => fail io_to_dev(e) }
+    if t.end_mono_ns.is_none() { t.record("checkpoint", at, std.sys.Clock.now()) }
+}
+
+// Lend the same trace to the launcher, including its internal bootstrap retries.
+// Return it even on failure, before the next cleanup phase starts.
+@inline
+priv fn timed_session<T>(mut phases: PhaseTiming, mut manager: SessionManager, name: str, context: str,
+    action: (mut SessionManager) -> Result<T, DevError>) -> Result<T, DevError> needs { std.sys.Clock } {
+    phases.begin(name, context)
+    std.mem.swap(mut manager.phases, mut phases)
+    let result = action(mut manager)
+    std.mem.swap(mut manager.phases, mut phases)
+    phases.end(if result.is_ok() { "completed" } else { "failed" })
+    result
+}

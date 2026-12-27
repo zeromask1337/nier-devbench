@@ -1,0 +1,158 @@
+namespace devbench
+
+priv fn assert_reconciled(t: PhaseTiming) fails { DevError } {
+    let total = 0u64
+    for ns in t.exclusive_ns.values_view() { total += ns }
+    assert t.current.is_none() && total == t.elapsed_ns && t.end_mono_ns == .Some(t.start_mono_ns + total)
+    for i in 0..t.intervals.len() {
+        let span = t.intervals[i]
+        let end = span.end_mono_ns ?? fail runtime_err("Missing phase end")
+        assert span.start_mono_ns + span.nested_ns + span.exclusive_ns == end
+        if span.parent is .Some(p) {
+            assert p < i && t.intervals[p].start_mono_ns <= span.start_mono_ns
+            assert (t.intervals[p].end_mono_ns ?? 0) >= end
+        }
+    }
+}
+
+test "phase timing counts guarded retries and parallel probes once" {
+    provide { std.sys.Host, HostBridge, std.tasks.PoolTasks,
+              ScriptedGpu(["desktop", "clean", "desktop", "clean", "clean"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let gate = GpuGate.new(1, 0.5, 60.0, tmp.join("lock")?)?
+        provide { std.sys.Clock.Test } {
+            let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: ["fixture"], seconds: 2.0, out: "" }
+            let trace = PhaseTiming.start(plan)?
+            let window = {
+                let held = gate.reserve()?
+                defer held.close()
+                held.run_window(mut trace, "sample_attempt", "view", tmp.path()) { mut phases =>
+                    let start = std.sys.Clock.now()
+                    std.sys.Clock.sleep(std.time.millis(2000))
+                    phases.record("sample", start, std.sys.Clock.now())
+                    1u64
+                }?
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+            trace.finish("completed")
+            assert_reconciled(trace)?
+            assert window.ok && window.attempts.len() == 2 && trace.elapsed_ns == 14505000000
+            assert trace.plan.get("measurement_seconds")?.as_f64() == .Some(2.0)
+            let saved = std.json.decode<PhaseTiming>(std.sys.Fs.read_text(trace.partial_path(tmp.path()))?)?
+            let pending = saved.intervals.filter { item => item.name == "sample_attempt" }
+            assert saved.status == "running" && pending[0].status == "rejected" && pending[1].status == "running"
+            assert saved.exclusive_ns.get("sample")? == 2000000000
+            assert trace.exclusive_ns.get("guard_pre_backoff")? == 500000000
+            assert trace.exclusive_ns.get("guard_window_backoff")? == 10000000000
+            assert trace.exclusive_ns.get("sample")? == 4000000000
+            assert trace.exclusive_ns.get("other")? == 5000000
+            let attempts = trace.intervals.filter { item => item.name == "sample_attempt" }
+            assert attempts.len() == 2 && attempts[0].status == "rejected" && attempts[1].status == "accepted"
+            assert attempts[1].context == "view" && attempts[1].attempt == .Some(2)
+            let monitors = trace.intervals.filter { item => item.parallel_probes }
+            assert monitors.len() == 2 && monitors[0].nested_ns == 2000000000 && monitors[0].exclusive_ns == 0
+        }
+    }
+}
+
+test "phase timing preserves launch retries and integrity checks" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manager = SessionManager { paths: fixture_paths(tmp.path())?, phase_out: tmp.path() }
+        let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: tmp.path() }
+        let trace = PhaseTiming.start(plan)?
+        let opts = StartOptions { profile: false, high: false, companion: .Disabled }
+        let session = timed_session(mut trace, mut manager, "setup", "stock",
+            { mut m => try m.start("stock", opts) })?
+        let _ = timed_session(mut trace, mut manager, "teardown", session.id, { mut m => try m.stop() })?
+        trace.finish("completed")
+        assert_reconciled(trace)?
+        let launches = trace.intervals.filter { item => item.name == "launch_attempt" }
+        assert launches.len() == 2 && launches[0].status == "failed" && launches[1].status == "completed"
+        assert launches[0].context != launches[1].context && launches[1].context == session.id
+        assert launches[0].attempt == .Some(1) && launches[1].attempt == .Some(2)
+        for phase in ["integrity_snapshot", "workspace", "steam", "gamescope", "game_launch", "boot_and_navigation", "integrity_verify"] {
+            assert trace.intervals.filter({ item => item.name == phase }).len() == 2
+        }
+        assert trace.exclusive_ns.contains("launch_cleanup")
+        let saved = std.json.decode<PhaseTiming>(std.sys.Fs.read_text(trace.partial_path(tmp.path()))?)?
+        assert saved.next == "navigation ${session.id}" && saved.exclusive_ns.contains("launch_cleanup")
+    }
+}
+
+test "phase timing checkpoints before collection and keeps the primary failure through cleanup" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let lock = tmp.join("lock")?
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
+            let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
+            let path = "/run/phases-0.partial.json"
+            let snapshot = ""
+            let .Err(error) = try run_benchmark(plan, Map.new<str, LocationSpec>(), RunnerPaths {},
+                { => std.sys.Clock.sleep(std.time.millis(100)); .Ok(()) },
+                { mut _m, _build, _opts =>
+                    std.sys.Clock.sleep(std.time.millis(400))
+                    .Ok(SessionInfo { id: "mock", build: "stock", log_dir: "/logs" })
+                },
+                { _session, _arm, gate, mut _summary =>
+                    assert gate.is_some() && !can_bench(lock, true)
+                    snapshot = std.sys.Fs.read_text(path) ?? ""
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    .Err(runtime_err("interrupted"))
+                },
+                { mut _manager => std.sys.Clock.sleep(std.time.millis(70)); .Err(runtime_err("stop failed")) },
+                { _keep => std.sys.Clock.sleep(std.time.millis(30)); .Err(runtime_err("release failed")) })
+                else { fail runtime_err("Expected interruption") }
+            assert error.message == "interrupted" && can_bench(lock, true)
+            assert !std.sys.Fs.exists("/run/summary.json")?
+            let live = std.json.decode<PhaseTiming>(snapshot)?
+            assert live.status == "running" && live.end_mono_ns.is_none() && live.next == "collection mock"
+            assert live.exclusive_ns.get("setup")? == 400000000
+            let trace = std.json.decode<PhaseTiming>(std.sys.Fs.read_text(path)?)?
+            assert_reconciled(trace)?
+            assert trace.status == "failed" && trace.elapsed_ns == 800000000
+            for (name, ns) in [("preflight", 100000000u64), ("setup", 400000000), ("collection", 200000000),
+                               ("teardown", 70000000), ("steam_release", 30000000)] {
+                assert trace.exclusive_ns.get(name)? == ns
+            }
+            assert trace.intervals.filter({ item => item.status == "failed" }).len() == 3
+        }
+    }
+}
+
+test "phase timing uses the actual presentation window and separates a late log flush" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let ctl = ProfilerControl.new(tmp.path())?
+        std.sys.write_text(tmp.join("frames-1.csv")?, r#"frame,mono_ns,dt_ms,result,swap_w,swap_h
+1,100000000,100,0,2560,1440
+2,200000000,100,0,2560,1440
+3,1000000001,800,0,2560,1440
+"#)?
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: ["fixture"], seconds: 1.0, out: "" }
+        scope {
+            let trace = provide { std.sys.Clock.Test } { PhaseTiming.start(plan)? }
+            let server = fork { serve_companion(listener, 0, 1)? }
+            provide { std.sys.Clock.Test } {
+                let measured = try measure_window(client, ctl, "still", plan.seconds, .None, mut trace)
+                let _ = std.tasks.Task.join(move server)?
+                let (stats, _) = measured?
+                trace.finish("completed")
+                assert_reconciled(trace)?
+                assert stats.frames == 1 && stats.seconds == 0.1
+                assert trace.intervals[0].start_mono_ns == stats.start_mono_ns.to_u64()
+                assert trace.intervals[0].end_mono_ns == .Some(stats.end_mono_ns.to_u64())
+                assert trace.exclusive_ns.get("sample")? == 1000000000
+                assert trace.exclusive_ns.get("presentation_readback")? == 100000000
+            }
+        }
+    }
+}

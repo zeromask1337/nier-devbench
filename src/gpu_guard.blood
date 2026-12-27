@@ -386,13 +386,18 @@ priv fn GpuGate.window_pause(g: GpuGate, attempt: i64) needs { std.sys.Clock } {
     }
 }
 
-pub fn GpuGate.pre_window(g: GpuGate) -> GatePre needs { GpuProbe, std.sys.Clock } fails { DevError } {
+pub fn GpuGate.pre_window(g: GpuGate, mut phases: PhaseTiming) -> GatePre
+    needs { GpuProbe, std.sys.Clock } fails { DevError } {
     g.check_timing()?
     let history = Vec.new<GateSampleReport>()
     let attempt = 0i64
     loop {
-        g.pause(attempt)
-        let report = GpuProbe.sample(true)?
+        if attempt > 0 && g.backoff > 0.0 {
+            phases.begin("guard_pre_backoff")
+            g.pause(attempt)
+            phases.end()
+        }
+        let report = phases.during("guard_pre") { => GpuProbe.sample(true)? }?
         if !report.retryable || attempt == g.retries {
             history.push(report.clone())
             let GateSampleReport { ok, reasons, sample, competitors, compilers, retryable } = move report
@@ -428,16 +433,26 @@ pub fn TimingReservation.close(move lease: TimingReservation) needs { HostBridge
 }
 
 @inline
-pub fn TimingReservation.run_window<T>(lease: TimingReservation, measure: () -> T from { measure } fails E)
-    -> GateWindow<T> needs { std.sys.Clock, GpuProbe, std.tasks.Tasks }
-    fails { DevError, E } {
+pub fn TimingReservation.run_window<T>(lease: TimingReservation, mut phases: PhaseTiming, role: str, tag: str,
+    out: str = "", measure: (mut PhaseTiming) -> T from { measure } fails E)
+    -> GateWindow<T> needs { std.sys.Clock, std.sys.Fs, GpuProbe, std.tasks.Tasks } fails { DevError, E } {
     let g = lease.gate
     let attempts = Vec.new<GateAttempt>()
     let attempt = 0i64
     loop {
-        g.window_pause(attempt)
-        let pre = g.pre_window()?
+        let outcome = "failed"
+        phases.begin(role, tag, .Some(attempt.to_u64() + 1))
+        defer phases.end(outcome)
+        // Persist prior attempts before backoff. No checkpoint I/O with monitors active.
+        if !out.is_empty() { phases.checkpoint(out, "$role $tag")? }
+        if attempt > 0 && g.window_backoff > 0.0 {
+            phases.begin("guard_window_backoff")
+            g.window_pause(attempt)
+            phases.end()
+        }
+        let pre = g.pre_window(mut phases)?
         if !pre.ok {
+            outcome = "rejected"
             let retry = pre.retryable
             attempts.push(GateAttempt { ok: false, pre, retryable: .Some(retry) })
             if !retry || attempt == g.retries { break }
@@ -450,23 +465,35 @@ pub fn TimingReservation.run_window<T>(lease: TimingReservation, measure: () -> 
         let fast: Result<Vec<GateSampleReport>, DevError> = .Ok([])
         let slow: Result<Vec<GateSampleReport>, DevError> = .Ok([])
         let boundary: Option<Result<GateSampleReport, DevError>> = .None
-        let result = scope {
-            let a = fork { gpu_monitor(stop, ns, false)? }
-            let b = fork { gpu_monitor(stop, 1000000000, true)? }
-            defer { fast = std.tasks.Task.join(move a) }
-            defer { slow = std.tasks.Task.join(move b) }
-            // Signal both workers, sample immediately at the boundary, then join
-            // any in-flight pmon call before releasing the NVML handle or lock.
-            defer { boundary = .Some(try GpuProbe.sample(false)) }
-            defer stop.notify_all()
-            measure()?
+        let joined_from: Option<u64> = .None
+        let result = {
+            phases.begin("monitored")
+            let status = "failed"
+            defer {
+                if joined_from is .Some(at) { phases.record("guard_boundary_join", at, std.sys.Clock.now()) }
+                phases.end(status)
+            }
+            let value = scope {
+                let a = fork { gpu_monitor(stop, ns, false)? }
+                let b = fork { gpu_monitor(stop, 1000000000, true)? }
+                defer { fast = std.tasks.Task.join(move a) }
+                defer { slow = std.tasks.Task.join(move b) }
+                // Signal both workers, sample immediately at the boundary, then join
+                // any in-flight pmon call before releasing the NVML handle or lock.
+                defer { boundary = .Some(try GpuProbe.sample(false)) }
+                defer { joined_from = .Some(std.sys.Clock.now()) }
+                defer stop.notify_all()
+                measure(mut phases)?
+            }
+            status = "completed"
+            value
         }
         let samples = fast?
         samples.append_move(slow?)
         let final_fast = boundary ?? fail runtime_err("Missing boundary sample")
         samples.push(final_fast?)
         samples.sort_by { a, b => a.sample.mono_ns.cmp(b.sample.mono_ns) }
-        let post = GpuProbe.sample(true)?
+        let post = phases.during("guard_post") { => GpuProbe.sample(true)? }?
         let ok = post.ok
         let transient = post.ok || post.retryable
         for check in samples {
@@ -475,6 +502,7 @@ pub fn TimingReservation.run_window<T>(lease: TimingReservation, measure: () -> 
                 transient = transient && check.retryable
             }
         }
+        outcome = if ok { "accepted" } else { "rejected" }
         let retry = !ok && transient
         attempts.push(GateAttempt { ok, pre, samples, post: .Some(post), retryable: .Some(retry) })
         if ok { return GateWindow { ok, result: .Some(result), attempts } }

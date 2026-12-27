@@ -101,7 +101,8 @@ test "gpu rejection keeps all samples on disk and prints the persistent blocker"
     provide { std.sys.MemFs, std.sys.Clock.Test, ScriptedGpu(["clean", "competitor"]) } {
         std.sys.Fs.make_dir_all("/prof")?
         let gate = GpuGate.new(0)?
-        let pre = gate.pre_window()?
+        let trace = PhaseTiming {}
+        let pre = gate.pre_window(mut trace)?
         let samples = Vec.filled<GateSampleReport>(60, validate_sample(good_gpu()))
         samples.push(validate_sample(good_gpu(), gpu_desktop("Hyprland")))
         let blocked = validate_sample(good_gpu(), [], ["112 cc1plus"])
@@ -113,7 +114,7 @@ test "gpu rejection keeps all samples on disk and prints the persistent blocker"
         assert message.contains(path) && message.contains("112 cc1plus") && !message.contains("Hyprland")
         assert message.len() * 10 < full.len() && std.sys.Fs.read_text(path)? == full
         let pre_failure = GateWindow<u64> { ok: false, result: .None,
-            attempts: [GateAttempt { ok: false, pre: gate.pre_window()? }] }
+            attempts: [GateAttempt { ok: false, pre: gate.pre_window(mut trace)? }] }
         assert gate_failure(pre_failure, "/prof", "desert").message.contains("other-game")
         assert std.sys.Fs.read_text("/prof/desert.timing.rejected.json")? == pre_failure.evidence("desert")
         std.sys.write_text("/file", "not a directory")?
@@ -131,7 +132,8 @@ test "gpu transient pre gate and whole window retry" {
         let result = {
             let held = gate.reserve()?
             defer held.close()
-            held.run_window() { =>
+            let trace = PhaseTiming {}
+            held.run_window(mut trace, "sample_attempt", "") { mut _trace =>
                 calls += 1
                 assert !can_bench(path, true)
                 calls
@@ -162,9 +164,10 @@ test "gpu timed session excludes builds between FPS and profile windows" {
         let path = tmp.join("bench")?
         let gate = GpuGate.new(0, 0.0, 60.0, path)?
         let lock = gate.reserve()?
-        let first = try lock.run_window() { => 1u64 }
+        let trace = PhaseTiming {}
+        let first = try lock.run_window(mut trace, "sample_attempt", "") { mut _trace => 1u64 }
         let build = can_bench(path, true)
-        let second = try lock.run_window() { => 2u64 }
+        let second = try lock.run_window(mut trace, "sample_attempt", "") { mut _trace => 2u64 }
         lock.close()
         assert first?.ok && second?.ok && !build && can_bench(path, true)
     }
@@ -187,7 +190,8 @@ test "gpu repeated sweeps use the preflight reservation for every window" {
                 },
                 { _session, _arm, timing, mut _summary =>
                     if timing is .Some(gate) {
-                        let window = try gate.run_window() { => can_bench(path, true) }
+                        let trace = PhaseTiming {}
+                        let window = try gate.run_window(mut trace, "sample_attempt", "") { mut _trace => can_bench(path, true) }
                         assert window is .Ok(GateWindow { ok: true, result: .Some(false), .. })
                         windows += 1
                     }
@@ -209,7 +213,8 @@ test "gpu compiler blocks callback" {
         let result = {
             let held = gate.reserve()?
             defer held.close()
-            held.run_window() { => called = true; 1i64 }?
+            let trace = PhaseTiming {}
+            held.run_window(mut trace, "sample_attempt", "") { mut _trace => called = true; 1i64 }?
         }
         assert !called && !result.ok && result.result.is_none()
         assert result.attempts.len() == 1 && !result.attempts[0].pre.ok
@@ -221,7 +226,8 @@ test "gpu compiler blocks callback" {
 
 test "gpu exponential pre-window backoff and exhaustion" {
     provide { std.sys.Clock.Test, ScriptedGpu(["desktop", "desktop", "desktop"]) } {
-        let pre = GpuGate.new(2, 0.5)?.pre_window()?
+        let trace = PhaseTiming {}
+        let pre = GpuGate.new(2, 0.5)?.pre_window(mut trace)?
         assert !pre.ok && pre.history.len() == 3
         assert std.sys.Clock.Test.reading() == 1500000000
     }
@@ -256,7 +262,8 @@ test "gpu periodic monitoring rejects a mid-window compiler" {
         let result = {
             let held = gate.reserve()?
             defer held.close()
-            held.run_window() { =>
+            let trace = PhaseTiming {}
+            held.run_window(mut trace, "sample_attempt", "") { mut _trace =>
                 assert ProbeSignal.wait()
                 42i64
             }?
@@ -281,7 +288,8 @@ test "gpu measurement and monitoring failures release the lock" {
         let .Err(probe) = {
             let held = gate.reserve()?
             defer held.close()
-            try held.run_window() { =>
+            let trace = PhaseTiming {}
+            try held.run_window(mut trace, "sample_attempt", "") { mut _trace =>
                 assert ProbeSignal.wait()
                 0i64
             }
@@ -291,7 +299,8 @@ test "gpu measurement and monitoring failures release the lock" {
         let .Err(callback) = {
             let held = gate.reserve()?
             defer held.close()
-            try held.run_window() { => failed_measure()? }
+            let trace = PhaseTiming {}
+            try held.run_window(mut trace, "sample_attempt", "") { mut _trace => failed_measure()? }
         } else { fail runtime_err("Expected failure") }
         assert callback.message == "Measurement failed"
         assert can_bench(gate.lock, false)
@@ -466,7 +475,8 @@ test "gpu exhausted transient pre gate retries the window before measuring" {
             let window = {
                 let held = gate.reserve()?
                 defer held.close()
-                held.run_window() { => calls += 1; calls }?
+                let trace = PhaseTiming {}
+                held.run_window(mut trace, "sample_attempt", "") { mut _trace => calls += 1; calls }?
             }
             assert window.ok && calls == 1 && window.attempts.len() == 2
             assert !window.attempts[0].pre.ok && window.attempts[0].pre.history.len() == 2
@@ -490,7 +500,8 @@ test "gpu post failures use capped whole window delays and stop on exhaustion" {
             let window = {
                 let held = gate.reserve()?
                 defer held.close()
-                held.run_window() { => times.push(std.sys.Clock.Test.reading()); 1i64 }?
+                let trace = PhaseTiming {}
+                held.run_window(mut trace, "sample_attempt", "") { mut _trace => times.push(std.sys.Clock.Test.reading()); 1i64 }?
             }
             assert !window.ok && window.result.is_none() && window.attempts.len() == 6
             assert times == [0u64, 10000000000, 22500000000, 37500000000, 52500000000, 67500000000]
@@ -508,7 +519,8 @@ test "gpu transient boundary uses custom window delay and non-desktop post stops
             let window = {
                 let held = gate.reserve()?
                 defer held.close()
-                held.run_window() { => calls += 1; calls }?
+                let trace = PhaseTiming {}
+                held.run_window(mut trace, "sample_attempt", "") { mut _trace => calls += 1; calls }?
             }
             assert window.ok && window.result == .Some(2) && window.attempts.len() == 2
             assert window.attempts[0].retryable == .Some(true)
@@ -519,7 +531,8 @@ test "gpu transient boundary uses custom window delay and non-desktop post stops
             let window = {
                 let held = gate.reserve()?
                 defer held.close()
-                held.run_window() { => 1u64 }?
+                let trace = PhaseTiming {}
+                held.run_window(mut trace, "sample_attempt", "") { mut _trace => 1u64 }?
             }
             assert !window.ok && window.attempts.len() == 1
             assert window.attempts[0].retryable == .Some(false)
