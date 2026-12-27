@@ -220,6 +220,12 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
                 for crop in comparison.crops { record_artifact(mut record, "$out/${crop.path}")? }
             }
         },
+        .VisualRegression { baseline, candidate, out, .. } => {
+            let report = std.json.decode<RegressionReport>(output) catch { e => fail json_to_dev(e) }
+            record_regression_inputs(mut record, baseline, candidate, report)?
+            regression_artifact(mut record, "$out/regression.json", text_digest("$output\n"))?
+            for check in report.checks { record_artifact(mut record, "$out/${check.heatmap}")? }
+        },
         _ => (),
     }
     record.exit_code = 0

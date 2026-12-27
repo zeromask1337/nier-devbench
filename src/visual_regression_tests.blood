@@ -1,0 +1,251 @@
+namespace devbench
+
+priv fn regression_fixture(root: str) needs { std.sys.Fs } fails { DevError } {
+    make_dirs("$root/history")?
+    make_dirs("$root/new")?
+    let a = r#"{
+        "scenario":"shore-v1", "phases":["still"],
+        "repeats":[
+            {"id":"a1","frames":[{"phase":"still","png":"first.png"}]},
+            {"id":"a2","frames":[{"phase":"still","png":"second.png"}]}
+        ],
+        "regions":[{"name":"edge","x":2,"y":2,"width":2,"height":2}]
+    }"#
+    let b = r#"{"scenario":"shore-v1","repeats":[{"id":"b1","frames":[{"phase":"still","png":"shot.png"}]}]}"#
+    write_json_line("$root/history/base.json", a)?
+    write_json_line("$root/new/test.json", b)?
+    for file in ["history/first", "history/second", "new/shot"] {
+        visual_save("$root/$file.png", visual_fixture(4, 4, 0xff000000))?
+    }
+}
+
+priv fn regression_args(root: str, dir: str) -> Vec<str> {
+    ["visual-regression", "$root/history/base.json", "$root/new/test.json", "--out", "$root/$dir"]
+}
+
+test "visual regression passes normal local motion, ignores alpha and binds both manifests, inputs and outputs" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        regression_fixture(root)?
+        let a2 = visual_fixture(4, 4, 0xff000000)
+        a2.pixels[0] = 80
+        visual_save("$root/history/second.png", a2)?
+        let b = visual_fixture(4, 4, 0x00000000)
+        b.pixels[0] = 55
+        b.pixels[62] = 2
+        visual_save("$root/new/shot.png", b)?
+        let args = regression_args(root, "review")
+        args.push("--max-variable-pct=6.25")
+        let cmd = parse_command(args)?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let record = begin_record(cmd, args, paths)?
+        let output = dispatch(cmd)?
+        let r = std.json.decode<RegressionReport>(output)?
+        assert r.verdict == "pass" && r.passed == 2 && r.failed == 0 && r.inconclusive == 0
+        assert r.inputs.len() == 3 && r.checks.len() == 1 && r.checks[0].from_phase.is_none()
+        assert r.limits.tolerance == 2 && r.limits.max_changed_pct == 0.1 && !r.limits.temporal
+        let full = r.checks[0].regions[0]
+        assert full.variable_pixels == 1 && full.variable_pct == 6.25 && full.peak_baseline_span == 80
+        assert full.changed_pixels == 0 && full.peak_excess == 2 && full.mean_excess == 0.125
+        assert std.sys.Fs.read_text("$root/review/regression.json")? == "$output\n"
+        let map_path = "$root/review/${r.checks[0].heatmap}"
+        let heat = visual_load(map_path)?
+        assert heat.w == 4 && heat.h == 4
+        assert std.bytes.load_u32_le(heat.pixels, 0) == 0xffff0000
+        assert std.bytes.load_u32_le(heat.pixels, 60) == 0xff000010
+        record_result(cmd, mut record, output)?
+        assert record.artifacts.len() == 7
+        record.output_sha256 = text_digest(output)
+        let id = save_record(record, output, paths)?
+        let _ = verify_evidence(id, "visual-regression", .None, .None, paths)?
+        assert (try dispatch(cmd)).is_err()
+        let _ = verify_evidence(id, "visual-regression", .None, .None, paths)?
+        std.sys.write_text(map_path, "tampered")?
+        assert (try verify_evidence(id, "visual-regression", .None, .None, paths)).is_err()
+        visual_save(map_path, heat)?
+        let _ = verify_evidence(id, "visual-regression", .None, .None, paths)?
+        visual_save("$root/history/first.png", a2)?
+        assert (try verify_evidence(id, "visual-regression", .None, .None, paths)).is_err()
+        assert (try record_result(cmd, mut record, output)).is_err()
+    } }
+}
+
+test "visual regression catches a local change in just one candidate visit at the exact region threshold" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        regression_fixture(root)?
+        let json = r#"{"scenario":"shore-v1","repeats":[
+            {"id":"changed","frames":[{"phase":"still","png":"bad.png"}]},
+            {"id":"normal","frames":[{"phase":"still","png":"shot.png"}]}
+        ]}"#
+        std.sys.write_text("$root/new/test.json", json)?
+        let b = visual_fixture(4, 4, 0xff000000)
+        b.pixels[62] = 8
+        visual_save("$root/new/bad.png", b)?
+        let args = regression_args(root, "strict")
+        args.push("--max-changed-pct=6.25")
+        let r = std.json.decode<RegressionReport>(dispatch(parse_command(args)?)?)?
+        assert r.verdict == "fail" && r.passed == 3 && r.failed == 1 && r.inconclusive == 0
+        assert r.checks.len() == 2 && r.checks[0].candidate_id == "changed" && r.checks[1].candidate_id == "normal"
+        let full = r.checks[0].regions[0]
+        assert full.rect.name == "full" && full.changed_pct == 6.25 && full.verdict == "pass"
+        let edge = r.checks[0].regions[1]
+        assert edge.rect.name == "edge" && edge.pixels == 4 && edge.changed_pixels == 1 && edge.changed_pct == 25.0
+        assert edge.peak_excess == 8 && edge.peak_x == 3 && edge.peak_y == 3 && edge.verdict == "fail"
+        let loose = regression_args(root, "loose")
+        loose.push("--max-changed-pct=25")
+        assert std.json.decode<RegressionReport>(dispatch(parse_command(loose)?)?)?.verdict == "pass"
+    } }
+}
+
+test "visual regression treats excessive baseline spread as inconclusive and measures changes beyond all repeats" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        regression_fixture(root)?
+        let plan = std.json.decode<RegressionBaseline>(std.sys.Fs.read_text("$root/history/base.json")?)?
+        plan.repeats.push(RegressionRepeat { id: "a3", frames: [RegressionFrame { phase: "still", png: "third.png" }] })
+        write_json_line("$root/history/base.json", std.json.encode(plan))?
+        visual_save("$root/history/third.png", visual_fixture(4, 4, 0xff00c800))?
+        visual_save("$root/new/shot.png", visual_fixture(4, 4, 0xff008000))?
+        let r = std.json.decode<RegressionReport>(dispatch(parse_command(regression_args(root, "noisy"))?)?)?
+        assert r.verdict == "inconclusive" && r.inconclusive == 2 && r.failed == 0
+        let full = r.checks[0].regions[0]
+        assert full.variable_pct == 100.0 && full.peak_baseline_span == 200 && full.peak_excess == 0
+        let args = regression_args(root, "changed")
+        args.push("--max-variable-pct=100")
+        args.push("--tolerance=5")
+        visual_save("$root/new/shot.png", visual_fixture(4, 4, 0xff00ce00))?
+        let beyond = std.json.decode<RegressionReport>(dispatch(parse_command(args)?)?)?
+        assert beyond.verdict == "fail" && beyond.checks[0].regions[0].peak_excess == 6
+        assert beyond.checks[0].regions[0].changed_pct == 100.0
+    } }
+}
+
+priv fn regression_sequence(root: str) needs { std.sys.Fs } fails { DevError } {
+    make_dirs("$root/history")?
+    make_dirs("$root/new")?
+    let a = RegressionBaseline { scenario: "pan", phases: ["p0", "p1", "p2"], repeats: [] }
+    let b = RegressionCandidate { scenario: "pan", repeats: [] }
+    for id in ["a1", "a2", "b1"] {
+        let visit = RegressionRepeat { id: id.clone(), frames: [] }
+        let dir = if id == "b1" { "new" } else { "history" }
+        for phase in a.phases {
+            let png = "${id}-$phase.png"
+            let high = id == "a2" || (id == "b1" && phase == "p1")
+            let color = if high { 0xff00006eu32 } else { 0xff000064u32 }
+            visual_save("$root/$dir/$png", visual_fixture(3, 2, color))?
+            visit.frames.push(RegressionFrame { phase: phase.clone(), png })
+        }
+        if id == "b1" { b.repeats.push(move visit) } else { a.repeats.push(move visit) }
+    }
+    write_json_line("$root/history/base.json", std.json.encode(a))?
+    write_json_line("$root/new/test.json", std.json.encode(b))?
+}
+
+test "visual regression identifies flicker even when every phase fits its historical range" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        regression_sequence(root)?
+        let args = regression_args(root, "motion")
+        args.push("--max-variable-pct=100")
+        args.push("--temporal")
+        let r = std.json.decode<RegressionReport>(dispatch(parse_command(args)?)?)?
+        assert r.inputs.len() == 9 && r.checks.len() == 5 && r.passed == 3 && r.failed == 2 && r.verdict == "fail"
+        for i in [0u64, 1, 3] {
+            assert r.checks[i].from_phase.is_none() && r.checks[i].regions[0].peak_excess == 0
+        }
+        assert r.checks[2].from_phase == .Some("p0") && r.checks[2].phase == "p1"
+        assert r.checks[4].from_phase == .Some("p1") && r.checks[4].phase == "p2"
+        for i in [2u64, 4] {
+            let stats = r.checks[i].regions[0]
+            assert stats.peak_baseline_span == 0 && stats.peak_excess == 10 && stats.changed_pixels == 6
+        }
+    } }
+    // A black-to-white transition reversed by the candidate differs by 510.
+    let prev = [visual_fixture(1, 1, 0), visual_fixture(1, 1, 0), visual_fixture(1, 1, 255)]
+    let now = [visual_fixture(1, 1, 255), visual_fixture(1, 1, 255), visual_fixture(1, 1, 0)]
+    assert regression_deltas(now, prev, 2, 0)[0].excess == 510
+}
+
+test "visual regression rejects mismatched or incomplete capture sets before scoring" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        regression_sequence(root)?
+        let cmd = parse_command(regression_args(root, "out"))?
+        let path = "$root/new/test.json"
+        let original = std.sys.Fs.read_text(path)?
+        for invalid in [
+            original.replace("pan", "orbit"), original.replace("p2", "p1"),
+            original.replace("p1", "p3").replace("p0", "p1").replace("p3", "p0"),
+            original.replace("b1-p2.png", "missing.png"), original.replace("b1-p2.png", "b1-p1.png"),
+            r#"{"scenario":"pan","repeats":[]}"#,
+            r#"{"scenario":"pan","repeats":[{"id":"empty","frames":[]}]}"#,
+            "{",
+        ] {
+            std.sys.write_text(path, invalid)?
+            assert (try dispatch(cmd)).is_err()
+            assert !std.sys.Fs.exists("$root/out")?
+        }
+        let baseline = "$root/history/base.json"
+        let plan = std.sys.Fs.read_text(baseline)?
+        std.sys.write_text(path, original)?
+        std.sys.write_text(baseline, plan.replace("regions", "regons"))?
+        assert (try dispatch(cmd)).is_err()
+        std.sys.write_text(baseline, plan)?
+        let hardlink = "$root/new/alias.png"
+        host_link("$root/history/a2-p1.png", hardlink)?
+        std.sys.write_text(path, original.replace("b1-p2.png", "alias.png"))?
+        assert (try dispatch(cmd)).is_err()
+        std.sys.write_text(path, original)?
+        let last = "$root/new/b1-p2.png"
+        for content in ["broken", "P6\n3 2\n255\n123456789012345678"] {
+            std.sys.write_text(last, content)?
+            let .Err(e) = try dispatch(cmd) else { fail value_err("Accepted invalid PNG") }
+            assert e.message.contains("b1 at p2") && !std.sys.Fs.exists("$root/out")?
+        }
+        visual_save(last, visual_fixture(2, 3, 0))?
+        let .Err(e) = try dispatch(cmd) else { fail value_err("Accepted mismatched dimensions") }
+        assert e.message.contains("3×2") && e.message.contains("2×3") && !std.sys.Fs.exists("$root/out")?
+        assert std.sys.Fs.list(root)?.len() == 2
+    } }
+}
+
+test "visual regression requires distinct baseline repeats, named phases and bounded regions" {
+    let first = RegressionRepeat { id: "a1", frames: [RegressionFrame { phase: "pose", png: "a.png" }] }
+    let second = RegressionRepeat { id: "a2", frames: [RegressionFrame { phase: "pose", png: "b.png" }] }
+    let a = RegressionBaseline { scenario: "lake", phases: ["pose"], repeats: [first.clone()] }
+    let b = RegressionCandidate { scenario: "lake", repeats: [second.clone()] }
+    assert (try validate_regression_plan(a, b, false)).is_err()
+    a.repeats.push(first.clone())
+    assert (try validate_regression_plan(a, b, false)).is_err()
+    a.repeats[1] = second.clone()
+    assert (try validate_regression_plan(a, b, true)).is_err()
+    validate_regression_plan(a, b, false)?
+    a.phases.push("pose")
+    assert (try validate_regression_plan(a, b, false)).is_err()
+    a.phases = ["  "]
+    assert (try validate_regression_plan(a, b, false)).is_err()
+    for rect in [
+        RegressionRegion { name: "full", x: 0, y: 0, width: 1, height: 1 },
+        RegressionRegion { name: "empty", x: 0, y: 0, width: 1, height: 0 },
+        RegressionRegion { name: "outside", x: 3, y: 0, width: 2, height: 4 },
+        RegressionRegion { name: "overflow", x: 1, y: 1, width: 2, height: 4294967295 },
+    ] {
+        assert (try regression_regions([rect.clone()], 4, 4)).is_err()
+    }
+    for option in ["--tolerance=-1", "--tolerance=256", "--max-changed-pct=-0.1",
+                   "--max-changed-pct=101", "--max-variable-pct=nan", "--max-variable-pct=inf"] {
+        let parsed: Option<DevCommand> = try parse_command("visual-regression a b --out new $option".split(" "))
+        assert parsed.is_none()
+    }
+}
