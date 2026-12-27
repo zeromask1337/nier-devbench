@@ -24,7 +24,13 @@ The original runner was verified in all 10 zones on real hardware (GTX 980 Ti, 2
 
 ## Quick Start
 
-All three production components use Blood 0.0.23. On Linux x86-64 the profiler
+All three production components pin Blood 0.0.24. If needed, run
+`blood toolchain install 0.0.24` and then `blood pkg fetch` from the repository
+root to populate the locked `image` package before offline builds. See the
+[0.0.24 performance measurements](docs/blood-0.0.24.md) for CPU and allocation
+changes in the CLI and profiler.
+
+On Linux x86-64 the profiler
 uses LLVM and Clang for the idle lookup, then links with the system C driver,
 GNU ld and the GCC atomic support archive. The tested LLVM version is 23.1.5.
 The [Windows cross-build](companion/README.md) uses LLVM, Clang and MinGW-w64.
