@@ -237,16 +237,14 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
     record.exit_code = 0
 }
 
-// Reading the evidence store must never add a new receipt to that store.
-// Previews also have no executed work to certify.
-priv fn records_evidence(cmd: DevCommand) -> bool {
-    !(cmd is .Verify { .. } || cmd is .History { .. } || benchmark_preview(cmd))
-}
-
 priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
-    if !records_evidence(cmd) { return dispatch(cmd)? }
+    // History queries must never add a receipt to the store they inspect.
+    if cmd is .History { .. } { return dispatch(cmd)? }
+    // A plan has neither results nor verified candidates. Never let a preview
+    // create evidence that could be mistaken for an executed benchmark.
+    if cmd is .Verify { .. } || benchmark_preview(cmd) { return dispatch(cmd)? }
     let paths = cli_paths()
     let record = begin_record(cmd, argv, paths)?
     let expected = if record.source is .Some(snapshot) { snapshot.sha256.clone() } else { "" }

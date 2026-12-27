@@ -147,13 +147,21 @@ test "history keeps same-build arms distinct and matches settings on one arm" {
     }
 }
 
+test "history query failures never write a receipt for the query itself" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        let args = ["history", "--status", "invalid"].to_vec()
+        let .Err(error) = try run_recorded(parse_command(args)?, args) else { fail runtime_err("Expected a bad status") }
+        assert error.message.contains("Expected verified")
+        assert !std.sys.Fs.exists("$STATE_ROOT/evidence")?
+    } } }
+}
+
 test "history collects test coverage and failure output without indexing itself" {
     provide { std.sys.Host, HostBridge } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let paths = RunnerPaths { state_root: tmp.path() }
         let dir = "${paths.state_root}/evidence"
-        assert !records_evidence(parse_command(["history", "--json"])?)
         assert history_fixture_rows(paths)?.is_empty() && !std.sys.Fs.exists(dir)?
         let source = history_fixture_source(paths, "test")
         let record = CommandRecord { argv: ["test-nvr", "--src", source.root.clone(), "--gpu", "--dxvk"],
