@@ -1,5 +1,106 @@
 namespace devbench
 
+// Only the arm labels in the old comparison are authoritative. Recompute the
+// timing from the windows even if old totals or other files disagree.
+priv const COMPARE_TOGGLE: str = r#"{"command":"abba","results":[
+  {"build":"toggle","session":"s0","arm":"a","location":"park","fps":100,"p99_ms":12,"activation_rates":{"feature":0}},
+  {"build":"toggle","session":"s1","arm":"b","location":"park","fps":120,"p99_ms":11,"activation_rates":{"feature":1}},
+  {"build":"toggle","session":"s2","arm":"b","location":"park","fps":120,"p99_ms":11},
+  {"build":"toggle","session":"s3","arm":"a","location":"park","fps":100,"p99_ms":12}
+],"comparison":{"label_a":"toggle (MODE=full)","label_b":"toggle (MODE=effects)","matched_count":0},
+"pooled_speedup_pct":90}"#
+
+priv const COMPARE_REVERSE: str = r#"{"command":"abba","results":[
+  {"build":"toggle","arm":"a","location":"park","fps":120,"p99_ms":11},
+  {"build":"toggle","arm":"b","location":"park","fps":100,"p99_ms":12},
+  {"build":"toggle","arm":"b","location":"park","fps":100,"p99_ms":12},
+  {"build":"toggle","arm":"a","location":"park","fps":120,"p99_ms":11}
+],"comparison":{"label_a":"toggle (MODE=effects)","label_b":"toggle (MODE=full)"}}"#
+
+priv const COMPARE_PARTIAL: str = r#"{"command":"abba","results":[
+  {"session":"s0","arm":"a","location":"park","fps":100},
+  {"session":"s0","arm":"a","location":"missing-in-b","fps":50},
+  {"session":"s1","arm":"b","location":"park","fps":120},
+  {"session":"s1","arm":"b","location":"park","motion":"orbit360","fps":60},
+  {"session":"s2","arm":"b","location":"park","fps":120}
+]}"#
+
+test "compare preserves saved option labels and the direction of a same-build toggle" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/toggle")?
+        std.sys.write_text("/toggle/summary.json", COMPARE_TOGGLE)?
+        let json = dispatch(parse_command(["compare", "/toggle", "--json", "--strict"])?)?
+        let result = std.json.decode<CompareReport>(json)?
+        assert !result.exploratory && result.issues.is_empty()
+        assert result.label_a == "toggle (MODE=full)" && result.label_b == "toggle (MODE=effects)"
+        assert result.matched_count == 1 && result.pooled_a_fps == 100.0 && result.pooled_b_fps == 120.0
+        assert result.mean_p99_delta_ms == .Some(-1.0) && result.scenarios[0].pairs == "++"
+        let table = dispatch(parse_command(["compare", "/toggle/summary.json"])?)?
+        assert table == format_compare_report(result) && table.contains("+20.00%")
+        std.sys.write_text("/toggle/summary.json", COMPARE_REVERSE)?
+        let reversed = dispatch(parse_command(["compare", "/toggle", "--strict"])?)?
+        assert reversed.contains("A  toggle (MODE=effects)") && reversed.contains("B  toggle (MODE=full)")
+        assert reversed.contains("-16.67%")
+    } } }
+}
+
+test "compare discloses partial blocks and exclusions in text and JSON and rejects them in strict mode" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        std.sys.write_text("/partial.json", COMPARE_PARTIAL)?
+        let table = dispatch(parse_command(["compare", "/partial.json"])?)?
+        let json = dispatch(parse_command(["compare", "/partial.json", "--json"])?)?
+        let report = std.json.decode<CompareReport>(json)?
+        assert report.exploratory && report.matched_count == 1 && table.contains("Exploratory only")
+        assert report.scenarios[0].pairs.is_empty() && report.scenarios[0].b_samples.len() == 2
+        let .Err(e) = try dispatch(parse_command(["compare", "--strict", "/partial.json", "--json"])?)
+            else { fail runtime_err("Expected strict comparison rejection") }
+        for token in ["A=1, B=2", "missing-in-b / still (A only)", "park / orbit360 (B only)", "3 of 4 views"] {
+            assert table.contains(token) && json.contains(token) && e.message.contains(token)
+        }
+    } } }
+}
+
+test "compare strict checks session identity and ABBA order even with equal sample counts" {
+    provide { std.sys.MemFs } {
+        for input in [
+            COMPARE_TOGGLE.replace("s2", "s1"),
+            COMPARE_TOGGLE.replace("\"session\":\"s3\",", ""),
+            COMPARE_TOGGLE.replace("\"comparison\":", "\"integrity\":[{},{},{},{},{},{},{},{}],\"comparison\":"),
+            COMPARE_TOGGLE.replace("\"s2\",\"arm\":\"b\"", "\"s2\",\"arm\":\"a\"")
+                .replace("\"s3\",\"arm\":\"a\"", "\"s3\",\"arm\":\"b\""),
+            COMPARE_TOGGLE.replace("\"s2\",", "\"s2\",\"capture\":\"still.png\","),
+            COMPARE_TOGGLE.replace("\"s1\",", "\"s1\",\"profile\":{},"),
+            r#"{"command":"abba","results":[{"location":"park","fps":90},{"location":"park","fps":100}]}"#,
+        ] {
+            std.sys.write_text("/run.json", input)?
+            assert compare_runs("/run.json", .None)?.contains("Exploratory only")
+            assert (try compare_runs("/run.json", .None, false, .Strict)).is_err()
+        }
+    }
+}
+
+test "compare strict checks timing modes, both sides of the view grid and repeat counts" {
+    provide { std.sys.MemFs } {
+        let sweep = r#"{"command":"sweep","results":[{"location":"park","fps":100}]}"#
+        std.sys.write_text("/vvl", sweep.replace("sweep", "vvl"))?
+        std.sys.write_text("/timed", sweep)?
+        for paths in [("/vvl", "/timed"), ("/timed", "/vvl")] {
+            let json = compare_runs(paths.0, .Some(paths.1.clone()), true)?
+            assert std.json.decode<CompareReport>(json)?.exploratory && json.contains("VVL")
+            assert (try compare_runs(paths.0, .Some(paths.1.clone()), false, .Strict)).is_err()
+        }
+        std.sys.write_text("/other", sweep)?
+        assert !compare_runs("/timed", .Some("/other"), false, .Strict)?.contains("Exploratory")
+        for extra in [r#"{"location":"city","fps":50}"#, r#"{"location":"park","fps":95}"#] {
+            std.sys.write_text("/other", sweep.replace("]}", ",$extra]}"))?
+            assert (try compare_runs("/timed", .Some("/other"), false, .Strict)).is_err()
+        }
+        std.sys.write_text("/abba", COMPARE_TOGGLE)?
+        assert (try compare_runs("/abba", .Some("/timed"))).is_err()
+        assert (try compare_runs("/timed", .Some("/abba"))).is_err()
+    }
+}
+
 priv const COMPARE_FIXTURE_A: str = r#"{"command":"bench","results":[
   {"location":"Park","motion":"still","fps":50,"seconds":1,"p99_ms":20,"tag":"a1",
    "profile":{"gpu_ms":6,"passes":{"R07":{"mean_us":25},"R26":{"mean_us":100},"Gaps":5},
@@ -81,6 +182,8 @@ test "compare splits identical builds by ABBA sessions and attaches only their o
       {"tag":"unknown","attempts":[{"post":{"sample":{"core_mhz":3000}}}]}
     ]}"#)?
     let report = compare_summary_values(doc, .None)?
+    assert report.label_a == "same (A)" && report.label_b == "same (B)"
+    assert report.exploratory && format_compare_report(report).contains("Incomplete A/B/B/A for Park / still")
     assert report.scenarios[0].a_samples == [100.0, 115.0, 120.0, 119.0]
     assert report.scenarios[0].b_samples == [110.0, 105.0, 121.0, 122.0]
     assert report.scenarios[0].pairs == "+-++" && report.scenarios[1].pairs == "=="

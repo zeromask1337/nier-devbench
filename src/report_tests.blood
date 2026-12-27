@@ -1,5 +1,59 @@
 namespace devbench
 
+test "report preserves saved option labels and the direction of a same-build toggle" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("summary.json")?, COMPARE_TOGGLE)?
+        std.sys.write_text(dir.join("park.json")?, r#"{"location":"park","build":"toggle","fps":999}"#)?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        for token in ["park · still · A — toggle (MODE=full)", "park · still · B — toggle (MODE=effects)", "1 matched scenarios",
+                      "100.00 FPS", "120.00 FPS", "+20.00%", "-1.00 ms"] {
+            assert page.contains(token)
+        }
+        for token in ["Stock", "110.00 FPS", "999.00 FPS", "+90.00%", "Exploratory"] { assert !page.contains(token) }
+        std.sys.write_text(dir.join("summary.json")?, COMPARE_REVERSE.replace("MODE=effects", "MODE=a/b<&>"))?
+        let reversed = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        assert reversed.contains("A — toggle (MODE=a/b&lt;&amp;&gt;) vs B — toggle (MODE=full)")
+        assert reversed.contains("-16.67%") && reversed.contains("+1.00 ms")
+        assert !reversed.contains("MODE=a/b<&>") && !reversed.contains("Stock")
+    }
+}
+
+test "report shows partial views without inventing a baseline or dropping the warnings" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("summary.json")?, COMPARE_PARTIAL.replace("missing-in-b", "<other>"))?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        for token in ["Exploratory only", "A=1, B=2", "&lt;other&gt; / still (A only)", "park / orbit360 (B only)"] {
+            assert page.contains(token)
+        }
+        assert !page.contains("<other>") && !page.contains("Stock")
+        std.sys.write_text(dir.join("summary.json")?, r#"{"command":"abba","results":[
+            {"location":"park","arm":"b","build":"demo","fps":55}]}"#)?
+        let single = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        assert single.contains("55.00 FPS") && single.contains("B only") && !single.contains("Stock")
+    }
+}
+
+test "report historical ABBA uses build order and keeps repeated windows" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("summary.json")?, r#"{"command":"abba","results":[
+            {"location":"park","build":"new","fps":50},{"location":"park","build":"stock","fps":55},
+            {"location":"park","build":"stock","fps":65},{"location":"park","build":"new","fps":50},
+            {"location":"park","build":"new","fps":50},{"location":"park","build":"stock","fps":55},
+            {"location":"park","build":"stock","fps":65},{"location":"park","build":"new","fps":90}
+        ]}"#)?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        assert page.contains("A — new vs B — stock") && page.contains("+0.00%")
+        assert page.contains("A — new · 60.00 FPS") && page.contains("B — stock · 60.00 FPS")
+        assert !page.contains("Exploratory")
+    }
+}
+
 test "report gallery chunks preserve base64 padding and reuse across images" {
     provide { std.sys.Host, HostBridge } {
         let dir = std.r#test.TempDir.new()?
