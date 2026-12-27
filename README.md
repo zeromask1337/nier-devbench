@@ -168,18 +168,20 @@ files. Builds and tests compare the isolated copy against that digest.
 
 ### Compiler cache
 
-`test-nvr` and `build-nvr` use `ccache` automatically when it is on the
-build PATH and the renderer supports the corresponding native or DXVK hook.
+`test-nvr` and `build-nvr` look for `ccache` on the build PATH. Each
+toolchain uses its renderer hook when available. Older checkouts can use
+[private compiler launchers](docs/legacy-cache.md) for compile-only commands.
+Preflight on stderr shows the native and DXVK modes, reasons and Ninja workspace.
 DevBench gives each run its own configuration and statistics log. The
 shared local store is `~/.local/state/nier-devbench/cache/ccache` with
 a 2 GB target size. Inherited remote storage and relaxed hash checks are
 cleared. Shader generation, generated-file comparisons and tests still run.
 
-Use `--no-ccache` for a compiler-cache bypass. To disable one hook,
+Use `--no-ccache` for a compiler-cache bypass. To disable one toolchain,
 set `NVR_CCACHE=0` or `NVR_BRIDGE_CCACHE=0`. The `cache` object in verified
 build and test evidence reports the selected modes, compiler identities,
-cache paths and per-command hits and misses when available. Missing counts
-mean no statistics log was produced. Older receipts remain verifiable.
+cache paths and per-command hits and misses when available. Counts are
+unknown without a recorded hit or miss. Older receipts remain verifiable.
 
 ### Reuse a DXVK workspace
 
