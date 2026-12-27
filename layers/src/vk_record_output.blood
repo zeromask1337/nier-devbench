@@ -1,8 +1,27 @@
 namespace telemetry
 
-// Keep just the next shader row in memory. Different VkPipeline handles
-// may refer to the same shaders, but a serial always identifies one snapshot.
-priv fn materialize_use(data: Recording, event: BurstEvent, counts: PipelineCounts) -> BurstUse {
+// Program serials identify immutable snapshots in the finished recording.
+// Cache their CSV columns by dense map index across output batches, with
+// a fixed upper bound even for captures containing many one-off pipelines.
+priv const CACHED_PROGRAMS: u64 = 512
+
+priv struct ProgramCsv {
+    columns: std.bytes.Bytes
+    spans: Vec<std.bytes.Span>
+}
+
+priv fn program_csv(count: u64) -> ProgramCsv {
+    let n = std.num.min(count, CACHED_PROGRAMS)
+    // 256 bytes usually covers a vertex/fragment pair and all sample fields.
+    // Store offsets so a larger program can grow the buffer safely.
+    ProgramCsv {
+        columns: std.bytes.Bytes.with_capacity(n * 256),
+        spans: Vec.filled<std.bytes.Span>(n, std.bytes.Span { off: 0, len: 0 }),
+    }
+}
+
+priv fn append_recorded_use(mut out: BurstOutput, mut cache: ProgramCsv, data: Recording,
+                            event: BurstEvent, counts: PipelineCounts) fails { std.sys.IoError } {
     let row = BurstUse {
         event: event.event, frame: event.frame, parent: event.parent,
         color_samples: event.samples, depth_samples: event.depth_samples,
@@ -10,7 +29,12 @@ priv fn materialize_use(data: Recording, event: BurstEvent, counts: PipelineCoun
         vertices: counts.vertices, indices: counts.indices, first_draw: counts.first_draw,
         dispatches: counts.dispatches,
     }
-    if counts.pipeline != 0 && data.programs.get_view(counts.pipeline) is .Some(p) {
+    let index = data.programs.index_of_opt(counts.pipeline) ?? data.programs.len()
+    let span = if index < cache.spans.len() { cache.spans[index] } else { std.bytes.Span { off: 0, len: 0 } }
+    // A cached child draw needs only its varying columns. Parent passes
+    // still require the snapshot for the sample-shading audit.
+    if counts.pipeline != 0 && index < data.programs.len() && (span.len == 0 || event.parent == 0) {
+        let p = data.programs.values_view()[index]
         row.vs = p.vs.clone()
         row.fs = p.fs.clone()
         row.cs = p.cs.clone()
@@ -19,7 +43,14 @@ priv fn materialize_use(data: Recording, event: BurstEvent, counts: PipelineCoun
         row.sample = p.sample
         row.minimum = p.minimum
     }
-    row
+    if span.len == 0 && index < cache.spans.len() {
+        let at = cache.columns.len()
+        append_program(mut cache.columns, row)?
+        span = std.bytes.Span { off: at.to_u32(), len: (cache.columns.len() - at).to_u32() }
+        cache.spans[index] = span
+    }
+    append_use(mut out.shaders, row, cache.columns.view_span(span))?
+    audit_record(mut out.audit, row)?
 }
 
 priv fn materialize_event(data: Recording, slot: u64) -> BurstEvent {
@@ -51,6 +82,7 @@ priv fn publish_recording(dir: str, tag: str, info: BurstInfo, data: Recording)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let slot = 0u64
     let used = 0u64
+    let cache = program_csv(data.programs.len())
     publish_burst(dir, tag, info) { mut out =>
         // Limit both streams even when one render pass has hundreds of
         // pipeline uses. Resume it without duplicating its event row.
@@ -65,18 +97,16 @@ priv fn publish_recording(dir: str, tag: str, info: BurstInfo, data: Recording)
             }
             let link = data.slots[slot]
             if e.parent != 0 {
-                let u = materialize_use(data, e, PipelineCounts {
+                append_recorded_use(mut out, mut cache, data, e, PipelineCounts {
                     pipeline: link.pipeline, draws: 1, indexed: e.indexed,
                     vertices: e.vertices, indices: e.indices,
-                })
-                let _ = append_batch(mut out, [], [u], info.period_ns)?
+                })?
                 uses += 1
             } else {
                 let scope = link.scope.to_u64()
                 let n = data.scopes[scope].uses.len()
                 while used < n && uses < 64 {
-                    let u = materialize_use(data, e, data.scopes[scope].uses[used])
-                    let _ = append_batch(mut out, [], [u], info.period_ns)?
+                    append_recorded_use(mut out, mut cache, data, e, data.scopes[scope].uses[used])?
                     used += 1
                     uses += 1
                 }

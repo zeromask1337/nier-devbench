@@ -276,3 +276,41 @@ test "detailed batches retain query order and stop before the pool limit" {
         assert rd64(p, TARGET) == 0
     } }
 }
+
+test "cached shader columns match fresh rows through growth, unknown pipelines and overflow" {
+    let data = Recording {}
+    // Sparse serials identify different snapshots. Two full records exceed
+    // the initial byte reservation and leave the third on the uncached path.
+    for id in [4097u64, 13, 65537] {
+        let stage = BurstStage { sha: ['f'; 64], fnv: b"0123456789abcdef", matcher: ['x'; 16], bytes: id }
+        data.programs.insert(id, Program {
+            id, vs: stage.clone(), fs: stage.clone(), cs: move stage, samples: 8,
+            shading: if id == 13 { 0 } else { 1 }, minimum: 0.125,
+        })
+    }
+    let out = BurstOutput {}
+    let reference = BurstOutput {}
+    let cache = program_csv(2)
+    let empty = program_csv(0)
+    let event = BurstEvent { event: 1, frame: 2, samples: 8 }
+    let cached_bytes = 0u64
+    for parent in [0u32, 1, 0] {
+        let before = std.perf.heap_allocs()
+        event.parent = parent
+        for pipeline in [4097u64, 13, 65537, 0] {
+            let counts = PipelineCounts { pipeline, draws: 2, first_draw: event.event }
+            append_recorded_use(mut out, mut cache, data, event, counts)?
+            append_recorded_use(mut reference, mut empty, data, event, counts)?
+            event.event += 2
+        }
+        if parent != 0 { assert std.perf.heap_allocs() == before }
+        if cached_bytes == 0 { cached_bytes = cache.columns.len() }
+        assert cache.columns.len() == cached_bytes
+        event.frame += 1
+    }
+    assert cached_bytes > 512 && cache.spans.len() == 2
+    assert out.shaders.view_of() == reference.shaders.view_of()
+    assert out.audit.draws == 16 && out.audit.shaded == 8 && out.audit.unknown == 4
+    assert audit_json(out.audit) == audit_json(reference.audit)
+    assert program_csv(std.u64.MAX).spans.len() == CACHED_PROGRAMS
+}

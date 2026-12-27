@@ -61,18 +61,23 @@ test "burst publication can stream many batches with split events and uses" {
         let info = BurstInfo { pid: 342, first_frame: 8, frames: 2, requested_frames: 3,
                                queries: 1024, missing: 4, skipped: 3, result: -1, profile_draws: 1 }
         let pass = 0u64
-        let rows = Vec.filled<BurstEvent>(64, BurstEvent {})
-        let uses = Vec.filled<BurstUse>(64, BurstUse { event: 1, samples: 8, draws: 1 })
+        let u = BurstUse { event: 1, samples: 8, draws: 1 }
         publish_burst(dir.path(), "zone", info) { mut out =>
             let n = if pass < 8 { 64u64 } else { 0u64 }
             let m = if pass < 9 { 64u64 } else { 0u64 }
             for i in 0..n {
                 let id = (pass * 64 + i) * 2 + 1
-                rows[i] = BurstEvent { event: id.to_u32(), bits: 64, end_tick: id, available: 1 }
-                put_op(mut rows[i], "dispatch_indirect")
+                let e = BurstEvent { event: id.to_u32(), bits: 64, end_tick: id, available: 1 }
+                put_op(mut e, "dispatch_indirect")
+                append_event(mut out.events, e, info.period_ns)?
+            }
+            out.event_count += n
+            for _ in 0..m {
+                append_use(mut out.shaders, u)?
+                audit_record(mut out.audit, u)?
             }
             pass += 1
-            append_batch(mut out, rows[..n], uses[..m], info.period_ns)?
+            n + m != 0
         }?
         let events = std.sys.Fs.read_text(dir.join("zone.events.csv")?)?
         let shaders = std.sys.Fs.read_text(dir.join("zone.shaders.csv")?)?
