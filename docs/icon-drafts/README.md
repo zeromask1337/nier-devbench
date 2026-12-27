@@ -2,9 +2,9 @@
 
 ## DevBench icon
 
-[<img src="../../assets/nier-devbench.png" width="160" alt="A small machine scratching its tilted head and holding an open-ended wrench">](../../assets/nier-devbench.png)
+[<img src="../../assets/nier-devbench.png" width="160" alt="A small machine scratching its tilted head and holding a red Supreme pipe wrench">](../../assets/nier-devbench.png)
 
-The machine scratches its head with one hand. A steel wrench fits through the original curled claw just above its foot.
+The machine holds a red Supreme pipe wrench in its lowered claw. The wrench is about twice the length of the original spanner, with the handle passing through the same grip just above the foot.
 
 - [512 × 512 launcher PNG](../../assets/nier-devbench.png) with transparent padding
 - [Multi-size ICO](../../assets/nier-devbench.ico) with 16, 24, 32, 48, 64, 128 and 256 pixel images
@@ -13,7 +13,7 @@ The machine scratches its head with one hand. A steel wrench fits through the or
 <details>
 <summary>Icon generation and edit prompts</summary>
 
-The built-in image generation tool used the supplied photograph for the first pass, then edited that transparent PNG to remove the display and add the wrench.
+The built-in image generation tool used the robot photograph for the original pose and the supplied Supreme wrench photograph for the final tool. Each edit used the previous transparent PNG.
 
 ### Original illustration
 
@@ -25,7 +25,7 @@ The built-in image generation tool used the supplied photograph for the first pa
 >
 > Premium hand-painted 3D application icon with a bold clean silhouette and subtle charcoal edge definition. Warm ivory enamel armour, a few restrained edge scuffs, dark gunmetal mechanical joints and recessed seams. Warm key light from above left and a subtle lavender rim on the right echoing the photo. Strong graphic value separation, beautiful tactile materials, simplified shapes readable at 32px. No fine noise, no plastic print lines. No additional accessories, no speech bubble, no question mark, no text of any kind, no logo, no pedestal, no floor or cast shadow, no outline sticker border, no backing tile. Single subject optically centred on a 1:1 square with real alpha transparency around it and through the gaps between limbs. Use about 91% of canvas height with even clear margin all around. Show every fingertip and both feet, no clipping.
 
-### Wrench edit
+### Original spanner
 
 > Use case: precise-object-edit. Make only two local edits to this exact transparent app icon. Treat the entire robot as a locked photograph. It is crucial that his existing LOWER HAND remain exactly where it is in exactly this curled pose, almost touching the top of the foot on the right of the image. Keep the exact original diagonal forearm, visible round wrist hinge, claw, and angular segmented pincer fingers. Keep every joint in place. The gap in that pincer is already the correct size for the tool. There is NO need to redraw, lift, turn or close the hand.
 >
@@ -34,6 +34,24 @@ The built-in image generation tool used the supplied photograph for the first pa
 > Second, thread the narrow shaft of ONE steel open-ended mechanic's wrench through the existing small dark gap between those curled pincer fingers just above the foot. The wrench must adapt to the existing pose. Angle the wrench across his front like a backslash: its open U-shaped jaw points diagonally UP and LEFT towards the lower-left side of his belly, the handle slopes down to the RIGHT through the pincer, ending a little beyond the claw over the right boot. The handle sits behind the near ivory fingers, which stay clearly visible in front of it. Keep the visible round wrist bolt and curled segmented pincer identical to the photo. The wrench is cool gunmetal steel with light silvery beveled edges, a slim straight shank that fits the gap, a broad, simple open jaw and a short rounded handle end. A real separate tool with believable depth. No human fist, no parallel row of knuckles, no replacement hand.
 >
 > Everything else unchanged, especially the eye color, raised scratching gesture, blank torso, legs, lighting, viewpoint, size, silhouette and framing. Same 1:1 square PNG with true alpha transparency around the figure and through the gaps between limbs. No text, logo, ground, background or extra objects.
+
+### Supreme pipe wrench
+
+> Use case: precise-object-edit. Image 1 is the exact transparent robot app icon to edit. Image 2 is a product reference for the replacement wrench ONLY. Make a single local object substitution in image 1. Preserve the robot and its pose exactly.
+>
+> Replace the little silver spanner with the actual RED SUPREME PIPE WRENCH from image 2. Make the new tool TWICE AS LONG as the existing spanner, and proportionally chunkier. The original wrench is one third of the picture in length. The new one should measure TWO THIRDS of the whole square along its long axis, approximately 830 pixels tip to tip in this 1254 pixel canvas. Keep the product photo's diagonal orientation. The big hooked head is far to the LEFT, clearly sticking out into the empty area LEFT of the belly, below the raised elbow, with its outer edge about 20% across the image. The bright red handle slopes down to the RIGHT across the lower belly, through the EXACT EXISTING grip, with its rounded slotted end sticking out over the right boot near the bottom-right. All of the wrench fits inside the canvas.
+>
+> Match the supplied wrench faithfully, with its fire-engine red cast body, heavy dark steel curved hook, two facing silver serrated jaws, black knurled adjusting wheel, toothed steel rail, long recessed red handle and oval hanging hole. Reproduce the word "Supreme" exactly, clearly legible in raised red-on-red relief along the handle facing us, between the jaw and the hand. Keep the characteristic RIDGID USA markings on the metal rail as in the photo. Integrate the tool with the same polished dimensional illustration, highlights and shadows as the robot. No white background from the product photo. No second tool or old spanner.
+>
+> LOCK the robot in place. Keep the exact existing curled ivory pincer fingers just above the foot in front of the red handle. Pass the new handle through the same gap behind those fingers. Do not shift, raise, rotate, resize or redesign the hand, wrist, arm, foot, or robot. Keep the wrist hinge visible. Keep the plain riveted ivory belly, his head tilt, scratching hand, lime lenses, scale, highlights and framing unchanged. Square 1:1 transparent PNG, preserve real alpha and the empty gaps. No text outside of the wrench itself, no ground or background, no badge, no clipping.
+
+### Size adjustment
+
+> Use case: precise-object-edit. The input is a finished transparent app icon. Make one precise scale correction: reduce the red Supreme pipe wrench to 72% of its current length and width. Keep the entire robot exactly the same size, position, shape, pose and color. The wrench must become noticeably shorter and narrower. Treat the wrench as one rigid object scaled down uniformly about the point where it passes through the lower claw. Keep the same diagonal tilt, with the head on the left. Do not zoom the image.
+>
+> For placement: move the left end of the jaws to directly BELOW the scratching elbow, leaving a clear gap of ivory-forearm length between elbow and wrench. The wrench head's left edge should sit about one fifth of the canvas width in from the left (x=255), with its top edge a little below half the canvas height (y=708). The red handle with the oval hole should now END above the heel of his right foot (x=990, y=1160). It should still be slightly visible past the grip. The wrench must not extend past the left elbow or right foot. Fill in the revealed areas with the existing background transparency and plain riveted ivory belly exactly as appropriate.
+>
+> Preserve the shape and details of this bright red pipe wrench, the open black and steel serrated jaws, black knurled adjustment wheel, silver toothed rail with "RIDGID" and "USA", and clearly legible raised red-on-red "Supreme" lettering on the handle. Preserve the hanging slot. Leave the low articulated pincer fingertips in their identical positions over the new narrower handle. Keep the visible diagonal forearm, wrist screw and exact hand pose. Nothing else changes. Keep the tilted face, green eyes, head-scratching pose, feet, lighting, viewpoint, rendering style and framing. Same square transparent PNG, empty background and clear gaps between limbs. No extra objects or text.
 
 </details>
 
