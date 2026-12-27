@@ -25,4 +25,5 @@ Package {
         ]
         linux: Link { libs: ["m"] }
     }
+    toolchain: "0.0.24"
 }

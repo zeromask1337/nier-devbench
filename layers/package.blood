@@ -9,4 +9,5 @@ Package {
             "memset", "strcmp", "open", "close", "write", "lseek", "access"
         ]
     }
+    toolchain: "0.0.24"
 }

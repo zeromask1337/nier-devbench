@@ -123,6 +123,9 @@ priv fn create_test_module(mut v: Device) needs { std.Unsafe, VK } {
     let info = [16u64, 0, 0, 16384, address(mut words)]
     let ptr = address(mut info)
     resource_after(mut v, OP_CreateShaderModule, [23u64, ptr, 0, address(mut dest)], 0)
+    // The create info stores a raw address. Keep the owner live through the
+    // callback and check that it left the trailing instruction intact.
+    assert words[2047] == vk_pair(2, 17)
 }
 
 test "shader metadata survives release of the original SPIR-V allocation" {

@@ -37,7 +37,7 @@ if ! cache_matches "$archive" build/profiler.key "$key"; then
     blood build telemetry --release --emit staticlib --rt-prefix db_runtime -o "$archive"
 fi
 
-# Blood 0.0.23 leaves both compiler atomics as calls through libatomic.
+# Blood 0.0.24 leaves both compiler atomics as calls through libatomic.
 # Optimize just the allocation-free idle lookup.
 idle=build/idle.o
 if ! cache_matches "$idle" build/idle.key "$key"; then

@@ -22,7 +22,7 @@ emit_ir() {
         BLOOD_CPU=generic blood build --release --emit ir --target windows-x64 -o "$work/ir"
     )
 
-    # Blood 0.0.23 only emits Windows IR for a program. Keep its actual callback
+    # Emit Windows IR from a Blood 0.0.24 program. Keep its actual callback
     # wrappers, TLS and checked-arithmetic traps. Do not initialize a standalone
     # program or replace the host's exception filter. Use the same fallback
     # symbols as MSVC /alternatename when targeting the GNU linker.
@@ -58,7 +58,7 @@ object_inputs() {
 source_inputs() {
     printf '%s\0' "$tools"
     blood_sources core || return 1
-    blood_toolchain clang
+    (cd core && blood_toolchain clang)
 }
 
 # One record binds both input digests to the same validated COFF object.

@@ -8,7 +8,7 @@ by `--check`.
 
 ## Build and test
 
-From the DevBench repository root on x86-64 Linux, use Blood 0.0.23, a
+From the DevBench repository root on x86-64 Linux, use Blood 0.0.24, a
 matching set of LLVM tools (`clang`, `llvm-link`, `opt`, `llvm-nm`), and the
 existing MinGW-w64 development tree. Override `DEV` to select another tree.
 The checks also use host `g++` and `llvm-readobj`.
@@ -51,7 +51,7 @@ game. Live engine calls and installation on a supported game remain untested.
 
 ## Windows build boundary
 
-Blood 0.0.23 emits Windows LLVM IR for executables. [main.blood](core/src/main.blood)
+Blood 0.0.24 emits Windows LLVM IR for executables. [main.blood](core/src/main.blood)
 keeps the DLL and test entry points reachable during IR generation.
 [build.sh](build.sh) drops the standalone process initializer, resolves the
 compiler's MSVC fallback names for the GNU linker, and reserves aligned

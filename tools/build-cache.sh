@@ -67,8 +67,9 @@ compiler_tools() {
 }
 
 blood_toolchain() {
-    local name compiler
-    blood --version || return 1
+    local name compiler version installed launcher
+    version=$(blood --version) || return 1
+    printf '%s\n' "$version"
     printf '%s\0' "${CCC_OVERRIDE_OPTIONS:-}" "${LD_PRELOAD:-}"
     for name in "${!BLOOD_@}"; do
         # Worker count only changes scheduling. External toolchains and
@@ -81,6 +82,17 @@ blood_toolchain() {
     done
     grep -m1 '^flags[[:space:]]*:' /proc/cpuinfo || return 1
     compiler=$(realpath -e "$(type -P blood)") || return 1
+    # A package pin can make the PATH executable launch a different compiler.
+    # Track both binaries and the selected compiler's standard library.
+    [[ $version =~ ^blood\ ([0-9]+\.[0-9]+\.[0-9]+)\  ]] || return 1
+    installed="$HOME/.blood/toolchains/v${BASH_REMATCH[1]}/blood"
+    if [[ ! $installed -ef $compiler ]]; then
+        launcher=$(BLOOD_TOOLCHAIN=local blood --version) || return 1
+        if [[ $launcher != "$version" ]]; then
+            compiler=$(realpath -e "$installed") || return 1
+            set -- "$compiler" "$@"
+        fi
+    fi
     if [[ -d ${compiler%/*}/std-store ]]; then
         find -L "${compiler%/*}/std-store" -type f -printf '%p %i %s %T@ %C@\n' | LC_ALL=C sort || return 1
     fi

@@ -183,7 +183,7 @@ repair, source discovery, symbol checks and failed links.
 
 ## Forced layer builds
 
-Blood 0.0.23 emits `db_idle_ir` and its inline helpers together. The
+Blood 0.0.24 emits `db_idle_ir` and its inline helpers together. The
 [layer build](../layers/build.sh) finds that file by the function definition
 before invoking LLVM. This avoids linking the rest of the program just to
 discard it. A missing or ambiguous definition stops the build. The ABI,
@@ -231,7 +231,7 @@ the caches.
 
 The scripts rebuild on missing inputs, unsupported library paths or
 incomplete tool checks. The CLI shortcut uses the Blood
-0.0.23 package store layout and GNU find with `-files0-from`. Review the
+0.0.24 package store layout and GNU find with `-files0-from`. Review the
 dependency checks when changing compiler or linker configurations.
 
 On the i5-11400F with two Blood jobs and warm compiler caches, the
