@@ -110,7 +110,8 @@ attempt=$(jq -er '.state.sealed[0].attempt' "$dir/journal.json")
 ```
 
 A block is sealed only after all four sessions finish cleanup, all planned
-windows and guard results are present, and DevBench verifies the receipt,
+windows and guard results are present, timing windows stay within their
+session in order without overlap, and DevBench verifies the receipt,
 both arms, arguments, summary and requested captures. Profiles are embedded
 in the summary. Session logs stay in the normal run directories.
 

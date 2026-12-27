@@ -40,10 +40,11 @@ priv struct QueueTrace {
     releases: u64 = 0
     interrupt: u64 = 0
     omit_window: bool = false
+    stale_window: bool = false
 }
 
 priv fn fake_queue_windows(plan: BenchmarkPlan, session: SessionInfo, arm: Option<str>, mut summary: RunSummary)
-    needs { std.sys.Fs } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
     let stats = Measurement { fps: 60.0, seconds: 1.0, frames: 60, p99_ms: 20.0,
         start_mono_ns: 0, end_mono_ns: 1000000000, first_frame: 1, last_frame: 61 }
     let pre = GatePre { ok: true, reasons: [], sample: good_gpu(), competitors: [], compilers: [],
@@ -51,6 +52,9 @@ priv fn fake_queue_windows(plan: BenchmarkPlan, session: SessionInfo, arm: Optio
     if plan.warmup > 0.0 { summary.warmup.push(WarmupReport { requested_s: plan.warmup, elapsed_s: plan.warmup }) }
     for id in plan.locations {
         for m in 0..plan.motions.len() {
+            stats.start_mono_ns = std.sys.Clock.now().to_i64()
+            std.sys.Clock.sleep(std.time.millis(1000))
+            stats.end_mono_ns = std.sys.Clock.now().to_i64()
             let tag = "0${summary.integrity.len()}_${id}_${plan.motions[m]}"
             let row = BenchmarkRow { stats, location: id.clone(), motion: plan.motions[m].clone(), tag: tag.clone(),
                 build: session.build.clone(), session: session.id.clone(), arm: arm.clone() }
@@ -77,12 +81,13 @@ priv fn fake_queue_windows(plan: BenchmarkPlan, session: SessionInfo, arm: Optio
 // Only the live gate, launch, sampling and teardown operations are fakes.
 priv fn fake_queue_block(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths,
     timing: Option<TimingReservation>, mut trace: QueueTrace) -> str
-    needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HostBridge } fails { DevError } {
     assert timing.is_some() && !can_bench("", true)
     assert plan.repeats == 1 && plan.arm_tags == ["a", "b", "b", "a"]
     trace.dirs.push(plan.out.clone())
     let interrupt = "session-${trace.interrupt}"
     let omit_window = trace.omit_window
+    let stale_window = trace.stale_window
     let stops = 0u64
     let releases = 0u64
     defer { trace.stops += stops; trace.releases += releases }
@@ -97,7 +102,12 @@ priv fn fake_queue_block(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, p
             assert lease.is_some() && !can_bench("", true)
             if session.id == interrupt { .Err(runtime_err("injected interruption")) }
             else if omit_window { .Ok(()) }
-            else { try fake_queue_windows(plan, session, arm, mut summary) }
+            else {
+                try {
+                    fake_queue_windows(plan, session, arm, mut summary)?
+                    if stale_window { summary.results[summary.results.len() - 1].stats.start_mono_ns = -1 }
+                }
+            }
         },
         { mut _manager => assert !can_bench("", true); stops += 1; .Ok(()) },
         { keep => assert !keep && !can_bench("", true); releases += 1; .Ok(()) }, .Some(timing))?
@@ -106,10 +116,27 @@ priv fn fake_queue_block(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, p
 }
 
 priv fn fake_queue(paths: RunnerPaths, resume: bool, mut trace: QueueTrace, name: str = "bench", dry_run: bool = false)
-    -> str needs { std.sys.Fs, std.sys.Env, HostBridge, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    -> str needs { std.sys.Fs, std.sys.Env, HostBridge, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { DevError } {
-    run_queue(name, "${paths.project}/plan.json", resume, dry_run, paths,
-        { plan, catalog, roots, timing => try fake_queue_block(plan, catalog, roots, timing, mut trace) })?
+    provide { std.sys.Clock.Test } {
+        run_queue(name, "${paths.project}/plan.json", resume, dry_run, paths,
+            { plan, catalog, roots, timing => try fake_queue_block(plan, catalog, roots, timing, mut trace) })?
+    }
+}
+
+test "queue refuses a stale timing window and tears down before the next arm" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        let trace = QueueTrace { stale_window: true }
+        let .Err(error) = try fake_queue(paths, false, mut trace) else { fail runtime_err("Expected stale timing") }
+        assert error.message.contains("Stale") && trace.stops == 1 && trace.releases == 1
+        let journal = std.sys.Fs.read_text("$root/state/queues/bench/journal.json")?
+        assert std.json.decode<QueueJournal>(journal)?.state.sealed.is_empty() && can_bench("", false)
+    } }
 }
 
 test "queue interrupts block two and resumes only whole verified blocks on fresh paths" {

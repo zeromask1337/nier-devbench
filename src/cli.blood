@@ -821,12 +821,12 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     collect: (SessionInfo, Option<str>, Option<TimingReservation>, mut RunSummary) -> Result<(), DevError>,
     stop: (mut SessionManager) -> Result<(), DevError>,
     release_steam: (bool) -> Result<(), DevError>, reserved: Option<view Option<TimingReservation>> = .None)
-    -> (str, Option<CompareReport>) needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
+    -> (str, Option<CompareReport>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, HostBridge } fails { DevError } {
     for id in plan.locations {
         validate_benchmark_location(id, catalog)?
     }
-    // A queue lends its existing reservation across blocks. Standalone runs
-    // own their lock across all launches and teardown between arms.
+    // Reserve once before checking load. All sessions borrow the same lock,
+    // including across launches and teardown between ABBA arms.
     let owned: Option<TimingReservation> = if plan.command == "vvl" || reserved.is_some() {
         .None
     } else {
@@ -850,11 +850,15 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let arm: Option<str> = if idx < plan.arm_tags.len() { .Some(plan.arm_tags[idx].clone()) } else { .None }
                 let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl",
                     keep_steam: true, options }
+                let earliest = if reserved.is_some() { std.sys.Clock.now().to_i64() } else { 0i64 }
                 let first = summary.results.len()
                 let session = start(mut manager, build, opts)?
                 let collected = collect(session, arm, timing, mut summary)
                 let stopped = stop(mut manager)
                 collected?
+                if reserved.is_some() && stopped.is_ok() {
+                    validate_queue_times(summary, first, earliest, std.sys.Clock.now().to_i64())?
+                }
                 stopped?
                 summary.integrity.push(IntegrityCheck { session: session.id.clone() })
                 session_logs(session, first, mut summary)?

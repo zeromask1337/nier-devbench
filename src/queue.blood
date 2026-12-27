@@ -171,6 +171,19 @@ priv fn queue_gate_ok(gate: GateEvidence, tag: str, profile: bool) -> bool {
     true
 }
 
+// Check the local clock before writing a successful receipt. A stale window
+// from an interrupted attempt must not be sealed into the replacement block.
+priv fn validate_queue_times(summary: RunSummary, first: u64, start: i64, stop: i64) fails { DevError } {
+    let earliest = start
+    for i in first..summary.results.len() {
+        let window = summary.results[i].stats
+        if window.start_mono_ns < earliest || window.end_mono_ns <= window.start_mono_ns || window.end_mono_ns > stop {
+            fail runtime_err("Stale, overlapping or out-of-session queue window")
+        }
+        earliest = window.end_mono_ns
+    }
+}
+
 // The benchmark writer emits one timing gate, then an optional profile gate,
 // for each row in arm/location/motion order. A successful process alone is
 // insufficient if the expected independent sessions or windows are missing.
