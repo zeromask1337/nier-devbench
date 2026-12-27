@@ -56,7 +56,18 @@ priv fn history_fixture_run(paths: RunnerPaths, line: str, time: i64, fps: u64, 
     if fault == "partial" { summary.results.truncate(summary.results.len() - 1) }
     if fault == "wrong-build" { summary.results[0].build = "stock" }
     let path = "${paths.state_root}/run-$time/summary.json"
-    fixture_file(path, if fault == "malformed" { "{" } else { std.json.encode(summary) })?
+    if fault == "with-capture" {
+        let image = "${summary.results[0].tag}.png"
+        summary.results[0].capture = .Some(image.clone())
+        let file = "${paths.state_root}/run-$time/$image"
+        fixture_file(file, "capture")?
+        record_artifact(mut record, file)?
+    }
+    let json = std.json.encode(summary)
+    if fault == "scene-drift" {
+        json = "{\"scene_quality\":{\"comparable\":false,\"flagged_rows\":1},${json[1..json.len()]}"
+    }
+    fixture_file(path, if fault == "malformed" { "{" } else { json })?
     record_result(run, mut record, path)?
     if fault == "no-stage" { record.stages = [] }
     if fault == "unbound" { record.artifacts = Map.new() }
@@ -94,6 +105,7 @@ test "history compares the last compatible verified sweep before filtering on bu
         let _ = history_fixture_run(paths, "$base $options --no-stabilize", 30, 60)?
         let _ = history_fixture_run(paths, "$base $options", 35, 65, "no-guard")?
         let _ = history_fixture_run(paths, "$base $options", 40, 70, "failed")?
+        let _ = history_fixture_run(paths, "$base $options", 45, 70, "scene-drift")?
         let _ = history_fixture_run(paths, "$base $options", 49, 80)?
         let newer = base.replace("before", "after")
         let current = history_fixture_run(paths, "$newer --opt=NIER_HDR=off --opt=NIER_AO=on", 50, 90)?
@@ -119,6 +131,31 @@ test "history compares the last compatible verified sweep before filtering on bu
         assert history_fixture_rows(paths, args)?[0].arms[0].windows[0].baseline.is_none()
         assert history_fixture_rows(paths, "--status unverified --command sweep")?.len() == 2
     }
+}
+
+test "history reads queue captures with a bound summary and rechecks every artifact" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: tmp.path() }
+        let _ = history_fixture_build(paths, "toggle")?
+        let line = "abba --blocks 1 --a toggle --b toggle --locations park --capture"
+        let id = history_fixture_run(paths, line, 10, 100, "with-capture")?
+        let rows = history_fixture_rows(paths, "--command abba --status verified")?
+        assert rows.len() == 1 && rows[0].evidence == id
+        let file = rows[0].arms[0].windows[0].capture_reference ?? fail value_err("Missing capture")
+        fixture_file("${paths.state_root}/run-10/$file", "changed")?
+        assert history_fixture_rows(paths, "--command abba --status verified")?.is_empty()
+        assert history_fixture_rows(paths, "--command abba --status unverified")?.len() == 1
+    }
+}
+
+test "history distinguishes legacy, observed, flagged and diagnostic windows" {
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{}]}"#)?) == "legacy"
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{"scene":{"comparable":true}}]}"#)?) == "observed"
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{"scene":{"comparable":false}}]}"#)?) == "excluded"
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{},{"scene":{"comparable":true}}]}"#)?) == "excluded"
+    assert history_timing_kind(std.json.Value.parse(r#"{"profile_only":true,"results":[]}"#)?) == "diagnostic"
 }
 
 test "history keeps same-build arms distinct and matches settings on one arm" {

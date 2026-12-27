@@ -89,14 +89,50 @@ priv fn history_arm(record: CommandRecord, index: u64, build: str, options: Map<
     arm
 }
 
-priv fn history_summary(record: CommandRecord) -> RunSummary needs { std.sys.Fs, HostBridge } fails { DevError } {
-    if record.artifacts.len() != 1 { fail value_err("Expected one bound summary") }
-    let path = record.artifacts.keys_view()[0]
-    if !path.ends_with("/summary.json") { fail value_err("Missing bound summary.json") }
+// Older summaries lack scene observations. They may only be compared with
+// other legacy summaries. A known exclusion always rules out a baseline.
+priv fn history_timing_kind(doc: std.json.Value) -> str {
+    if report_field(doc, "profile_only").as_bool() == .Some(true) { return "diagnostic" }
+    if report_field(doc, "fps_comparable").as_bool() == .Some(false) { return "excluded" }
+    let verdict = doc.get_view("scene_quality")
+    if verdict is .Some(v) && (report_field(v, "comparable").as_bool() != .Some(true) ||
+        (report_field(v, "flagged_rows").as_u64() ?? 0) > 0) { return "excluded" }
+    let .Some(rows) = doc.get_view("results") else { return "excluded" }
+    let checked = 0u64
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let .Some(scene) = row.get_view("scene") else { continue }
+        if report_field(scene, "comparable").as_bool() != .Some(true) { return "excluded" }
+        checked += 1
+    }
+    if checked == 0 && verdict.is_none() { return "legacy" }
+    if checked == rows.len() { "observed" } else { "excluded" }
+}
+
+priv fn history_summary(record: CommandRecord) -> (RunSummary, str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let path = ""
+    for file in record.artifacts.keys_view() {
+        if !file.ends_with("/summary.json") { continue }
+        if !path.is_empty() { fail value_err("Ambiguous bound summaries") }
+        path = file.clone()
+    }
+    if path.is_empty() { fail value_err("Missing bound summary.json") }
     // Parse the same bytes we check, even if a run directory is being reused.
     let json = read_evidence_text(path)?
     if text_digest(json) != (record.artifacts.get(path) ?? "") { fail value_err("Changed summary.json") }
-    std.json.decode<RunSummary>(json) catch { _ => fail value_err("Invalid benchmark summary") }
+    let summary = std.json.decode<RunSummary>(json) catch { _ => fail value_err("Invalid benchmark summary") }
+    if record.artifacts.len() > 1 {
+        let dir = std.path.parent(path) ?? fail value_err("Missing summary directory")
+        let allowed = Set.new<str>()
+        for row in summary.results {
+            if row.capture is .Some(image) { let _ = allowed.insert("$dir/$image") }
+        }
+        for file in record.artifacts.keys_view() {
+            if file != path && !allowed.contains(file) { fail value_err("Unexpected benchmark artifact") }
+        }
+    }
+    let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
+    (move summary, history_timing_kind(doc))
 }
 
 priv fn history_windows(plan: BenchmarkPlan, summary: RunSummary, mut arms: Vec<HistoryArm>) fails { DevError } {
@@ -187,8 +223,20 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
         entry.arms.push(move arm)
     }
     if record.exit_code != 0 { return }
-    let summary = history_summary(record)?
+    let (summary, kind) = history_summary(record)?
+    if kind == "diagnostic" {
+        if summary.command != "sweep" || plan.command != "sweep" || !summary.results.is_empty() {
+            fail value_err("Unexpected diagnostic summary")
+        }
+        entry.arms[0].configuration.push("profile_only=true")
+        entry.baseline_note = "Diagnostic sweep without FPS windows"
+        return
+    }
     history_windows(plan, summary, mut entry.arms)?
+    if kind == "excluded" {
+        entry.baseline_note = "Scene or timing evidence excludes this run from comparisons"
+        return
+    }
     if plan.command != "sweep" { return }
     let options = plan.arm_options[0]
     if entry.arms[0].stage_sha256.is_empty() { entry.baseline_note = "No staged runtime identity" }
@@ -204,7 +252,7 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
         }
         // Keep order, instrumentation and effective options. Only the staged
         // build (the variable under test) and output directory may differ.
-        let key: Vec<Vec<str>> = [plan.locations.clone(), plan.motions.clone(), entry.arms[0].configuration.clone()]
+        let key: Vec<Vec<str>> = [plan.locations.clone(), plan.motions.clone(), entry.arms[0].configuration.clone(), [kind]]
         entry.sweep_key = text_digest(std.json.encode(key))
         entry.baseline_note = "No earlier comparable sweep"
     }

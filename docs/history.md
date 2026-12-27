@@ -58,6 +58,8 @@ Each measured window includes its session, tag, scene, motion and timing
 statistics. The receipt binds the summary. A `capture_reference` in that
 summary is a relative filename for review. Its bytes and other files missing
 from `record.artifacts` have no integrity guarantee from this command.
+History accepts a bound summary alongside its referenced capture files
+and rechecks every bound file, including those from queued blocks.
 
 ## Interpret the FPS change
 
@@ -69,6 +71,9 @@ and motion grid, renderer option values, requested duration, warm-up,
 profiling, capture, stabilization and Steam settings must match. Each
 scenario needs one window, complete timing guards and the requested
 instrumentation. Build identity and output directory may differ.
+Flagged scenes, partial scene observations and diagnostic-only sweeps
+cannot supply FPS baselines. History keeps runs with confirmed observations
+separate from older runs with no observations.
 
 Each matched window's `baseline` identifies the earlier receipt, build,
 runtime digest and FPS. Its `delta_pct` is
@@ -81,6 +86,6 @@ validation, an unstaged runtime, an empty option set or `--locations all`
 as a sweep baseline. A historical catalog expansion cannot be reconstructed
 from the current catalog. These deltas help investigate regressions. A single
 window cannot establish statistical significance. Version 1 receipts also
-lack a catalog revision, observed scene state and a complete machine and
+lack a catalog revision and a complete machine and
 game settings fingerprint. Check the original evidence and use controlled
 repeat runs before making a release decision.
