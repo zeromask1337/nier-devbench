@@ -128,6 +128,7 @@ priv enum DevCommand {
         build: str
         run: BenchmarkArgs
         timing: TimingArgs
+        @cli.Command(help: "Collect guarded GPU bursts without FPS windows. Diagnostics cannot be compared as FPS.") profile_only: bool
         profile: bool
         profile_draws: bool
         capture: bool
@@ -472,11 +473,14 @@ priv fn measurement(rows: Vec<FrameRow>, start: i64, end: i64) -> Measurement fa
 }
 
 priv fn measure_window(client: CompanionClient, ctl: ProfilerControl, mode: str, seconds: f64, game_pid: Option<u64>,
-    spec: LocationSpec, pin: Stabilization) -> (Measurement, Option<CpuWindowStats>, SceneQuality)
+    spec: LocationSpec, pin: Stabilization, mut phases: PhaseTiming)
+     -> (Measurement, Option<CpuWindowStats>, SceneQuality)
     needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { DevError } {
     // Sample the settled still baseline, then start the script. Neither state
     // read belongs in the FPS/CPU interval or after the frame log flush wait.
+    phases.begin("scene_before")
     let pre = observe_scene(try client.state())
+    phases.end()
     let motion = client.camera_motion(mode, seconds)?
     let start = std.sys.Clock.now().to_i64()
     let before: Option<CpuSnapshot> = .None
@@ -485,8 +489,14 @@ priv fn measure_window(client: CompanionClient, ctl: ProfilerControl, mode: str,
     let end = std.sys.Clock.now().to_i64()
     let after: Option<CpuSnapshot> = .None
     if game_pid is .Some(pid) { after = .Some(snapshot_process_cpu(pid, end)) }
+    phases.record("sample", start.to_u64(), end.to_u64())
+    phases.begin("scene_after")
     let post = observe_scene(try client.state())
     let scene = scene_quality(spec, mode, seconds, pin, motion, move pre, move post)
+    phases.end()
+    phases.begin("presentation_readback")
+    let outcome = "failed"
+    defer phases.end(outcome)
     // Presents flush in batches. Require a record beyond the end of the sample.
     loop {
         let now = std.sys.Clock.now().to_i64()
@@ -496,6 +506,7 @@ priv fn measure_window(client: CompanionClient, ctl: ProfilerControl, mode: str,
             let cpu: Option<CpuWindowStats> = if before is .Some(a) && after is .Some(b) {
                 compute_cpu_stats(a, b, stats.frames, stats.seconds)
             } else { .None }
+            outcome = "completed"
             return (stats, cpu, scene)
         }
         if now - end >= 3000000000 { fail timeout_err("No complete presentation log for the measurement window") }
@@ -536,12 +547,14 @@ priv struct BenchmarkPlan {
     seconds: f64 = 10.0
     profile: bool = false
     profile_draws: bool = false
+    profile_only: bool = false
     capture: bool = false
     capture_once: bool = false
     warmup: f64 = 0.0
     keep_steam: bool = false
     stabilize: bool = true
     strict_scene: bool = false
+    catalog_combat_free: Map<str, Option<bool>> = Map.new()
     out: str
 }
 
@@ -549,14 +562,14 @@ priv fn capture_motion(plan: BenchmarkPlan, index: u64) -> bool {
     plan.capture && (!plan.capture_once || index == 0)
 }
 
-priv fn validate_benchmark_location(id: str, catalog: Map<str, LocationSpec>, plan: BenchmarkPlan) fails { DevError } {
+priv fn validate_benchmark_location(id: str, catalog: Map<str, LocationSpec>, strict_scene: bool = false, stabilize: bool = true) fails { DevError } {
     let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
     if !spec.verified { fail value_err("Cannot benchmark unverified location $id") }
-    if plan.strict_scene {
+    if strict_scene {
         if spec.combat_free == .Some(false) {
             fail value_err("--strict-scene rejects $id due to known combat risk. Run it separately as a stress case.")
         }
-        if !plan.stabilize || !spec.stabilize { fail value_err("--strict-scene requires stabilization at $id") }
+        if !stabilize || !spec.stabilize { fail value_err("--strict-scene requires stabilization at $id") }
     }
 }
 
@@ -567,10 +580,11 @@ priv fn work_count(n: u64, multiplier: u64) -> u64 fails { DevError } {
 
 // Count requested work, before retries. Launches, warps, guard checks and
 // readbacks have no fixed cost and are excluded from the duration fields.
-priv fn benchmark_workload(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>) -> str fails { DevError } {
+priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     let sessions = work_count(plan.repeats, plan.builds.len())?
     let visits = work_count(sessions, plan.locations.len())?
-    let windows = work_count(visits, plan.motions.len())?
+    let scenarios = work_count(visits, plan.motions.len())?
+    let windows = if plan.profile_only { 0u64 } else { scenarios }
     let per_visit = 0u64
     for i in 0..plan.motions.len() {
         if capture_motion(plan, i) { per_visit += 1 }
@@ -579,12 +593,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>)
     w.begin_object()
     w.field_str("command", plan.command)
     w.field_bool("strict_scene", plan.strict_scene)
-    let combat_free = Map.new<str, Option<bool>>()
-    for id in plan.locations {
-        let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
-        combat_free.insert(id.clone(), spec.combat_free)
-    }
-    w.field("catalog_combat_free", combat_free)
+    w.field("catalog_combat_free", plan.catalog_combat_free)
     if plan.command == "abba" {
         w.field_u64("abba_blocks", plan.repeats)
         w.field_u64("sessions_per_arm", sessions / 2)
@@ -592,11 +601,14 @@ priv fn benchmark_workload(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>)
     w.field_u64("sessions", sessions)
     w.field_u64("location_visits", visits)
     w.field_u64("timing_windows", windows)
-    w.field_u64("profile_bursts", if plan.profile { windows } else { 0 })
+    w.field_bool("profile_only", plan.profile_only)
+    if plan.profile_only { w.field_bool("fps_comparable", false) }
+    w.field_u64("profile_bursts", if plan.profile { scenarios } else { 0 })
     w.field_bool("profile_draws", plan.profile_draws)
     w.field_u64("captures", work_count(visits, per_visit)?)
     w.field_f64("measurement_seconds", plan.seconds * windows.to_f64())
     w.field_f64("warmup_seconds", plan.warmup * sessions.to_f64())
+    w.field_str("duration_scope", "Requested sampling and warmup only. Setup, travel, guards, retries, profiles, captures and teardown vary.")
     w.end_object()
     w.finish()
 }
@@ -604,7 +616,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>)
 @derive(std.Json)
 priv struct BenchmarkRow {
     @std.Json(flatten) stats: Measurement
-    scene: Option<SceneQuality> = .None
+    @std.Json(omit_empty) scene: Option<SceneQuality> = .None
     location: str
     motion: str
     tag: str
@@ -634,8 +646,12 @@ priv struct IntegrityCheck { session: str, protected_paths: str = "verified" }
 @derive(std.Json)
 priv struct RunSummary {
     command: str
-    scene_quality: SceneVerdict = SceneVerdict {}
+    @std.Json(omit_empty) scene_quality: Option<SceneVerdict> = .None
     results: Vec<BenchmarkRow> = []
+    phase_timing: PhaseTiming = PhaseTiming {}
+    profile_only: bool = false
+    @std.Json(omit_empty) fps_comparable: Option<bool> = .None
+    @std.Json(omit_empty) diagnostics: Vec<DiagnosticRow> = []
     gpu_guard: Vec<GateEvidence> = []
     integrity: Vec<IntegrityCheck> = []
     @std.Json(omit_empty) warmup: Vec<WarmupReport> = []
@@ -685,37 +701,52 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
                    mut summary: RunSummary)
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
     let tag = "${ctx.prefix}_${spec.id}_$mode"
-    let window = gate.run_window() { =>
-        let pin = prepare_sample(ctx.client, spec, ctx.stabilize)?
-        measure_window(ctx.client, ctx.ctl, mode, plan.seconds, ctx.game_pid, spec, pin)?
-    }?
-    if !window.ok { fail gate_failure(window, ctx.ctl.prof_dir, tag) }
-    let (stats, cpu, scene) = window.result ?? fail runtime_err("Missing measurement for $tag")
-    summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: move window.attempts })
-    let row = BenchmarkRow { stats, scene: .Some(move scene), location: spec.id.clone(), motion: mode.clone(), tag: tag.clone(),
-        build: ctx.build.clone(), session: ctx.session.clone(), arm: ctx.arm.clone(), cpu }
+    let measurement: Option<(Measurement, Option<CpuWindowStats>, SceneQuality)> = .None
+    if !plan.profile_only {
+        let window = gate.run_window(mut summary.phase_timing, "sample_attempt", tag, plan.out) { mut phases =>
+            let pin = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
+            measure_window(ctx.client, ctx.ctl, mode, plan.seconds, ctx.game_pid, spec, pin, mut phases)?
+        }?
+        if !window.ok { fail gate_failure(window, ctx.ctl.prof_dir, tag) }
+        measurement = .Some(window.result ?? fail runtime_err("Missing measurement for $tag"))
+        summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: move window.attempts })
+    }
     // Profiling and readback each get a fresh pose outside the FPS sample.
+    let profile: Option<ProfileAnalysis> = .None
     if plan.profile {
-        let burst = gate.run_window() { =>
-            let _ = prepare_sample(ctx.client, spec, ctx.stabilize)?
+        let burst = gate.run_window(mut summary.phase_timing, "profile_attempt", tag, plan.out) { mut phases =>
+            let _ = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
             let _ = ctx.client.camera_motion(mode, plan.seconds)?
-            ctx.ctl.trigger_profile(tag, 24, 30.0, plan.profile_draws)?
+            phases.during("profile") { => ctx.ctl.trigger_profile(tag, BURST_FRAMES, 30.0, plan.profile_draws)? }?
         }?
         if !burst.ok { fail gate_failure(burst, ctx.ctl.prof_dir, tag, true) }
         let path = burst.result ?? fail runtime_err("Missing profile path for $tag")
         summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
-        let profile = analyze_profile(load_profile(path, .None)?)?
-        if !profile.valid { fail runtime_err("Incomplete GPU profile $tag in ${ctx.ctl.prof_dir}") }
-        row.profile = .Some(move profile)
+        profile = .Some(summary.phase_timing.during("profile_analysis", tag) { =>
+            let data = load_profile(path, .None)?
+            if plan.profile_only { validate_screen_burst(data, tag, plan.profile_draws)? }
+            let analysis = analyze_profile(data)?
+            if !analysis.valid { fail runtime_err("Incomplete GPU profile $tag in ${ctx.ctl.prof_dir}") }
+            analysis
+        }?)
     }
+    let capture: Option<str> = .None
     if ctx.capture {
-        let _ = prepare_sample(ctx.client, spec, ctx.stabilize)?
+        summary.phase_timing.checkpoint(plan.out, "capture $tag")?
+        let _ = summary.phase_timing.during("settle", tag) { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
         let _ = ctx.client.camera_motion("still")?
         let name = "$tag.png"
-        capture_png(ctx.ctl, std.path.join(plan.out, name))?
-        row.capture = .Some(move name)
+        summary.phase_timing.during("capture", tag) { => capture_png(ctx.ctl, std.path.join(plan.out, name))? }?
+        capture = .Some(move name)
     }
-    summary.results.push(move row)
+    if measurement is .Some((stats, cpu, scene)) {
+        summary.results.push(BenchmarkRow { stats, scene: .Some(move scene), location: spec.id.clone(), motion: mode.clone(), tag,
+            build: ctx.build.clone(), session: ctx.session.clone(), arm: ctx.arm.clone(), cpu, profile, capture })
+    } else {
+        let burst = profile ?? fail runtime_err("Missing diagnostic profile for $tag")
+        summary.diagnostics.push(DiagnosticRow { location: spec.id.clone(), motion: mode.clone(), tag,
+            build: ctx.build.clone(), session: ctx.session.clone(), profile: move burst, capture })
+    }
 }
 
 priv fn session_device(session: SessionInfo) -> GpuDevice needs { std.sys.Fs } fails { DevError } {
@@ -760,11 +791,14 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
             let needs_warmup = plan.warmup > 0.0
             for id in plan.locations {
                 let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
-                prepare_location(ctx.client, spec)?
+                summary.phase_timing.checkpoint(plan.out, "warp $id")?
+                summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec)? }?
                 if needs_warmup {
-                    let _ = prepare_sample(ctx.client, spec, ctx.stabilize)?
+                    summary.phase_timing.checkpoint(plan.out, "warmup $id")?
+                    let _ = summary.phase_timing.during("settle", id) { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
                     let _ = ctx.client.camera_motion("still", plan.warmup)?
-                    summary.warmup.push(warmup_gpu(plan.warmup)?)
+                    let warm = summary.phase_timing.during("warmup", id) { => warmup_gpu(plan.warmup)? }?
+                    summary.warmup.push(move warm)
                     needs_warmup = false
                 }
                 for i in 0..plan.motions.len() {
@@ -776,10 +810,11 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
     } else {
         for id in plan.locations {
             let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
-            prepare_location(ctx.client, spec)?
-            prepare_camera(ctx.client, spec, 6)?
+            summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec)? }?
+            summary.phase_timing.during("settle", id) { => prepare_camera(ctx.client, spec, 6)? }?
+            summary.phase_timing.checkpoint(plan.out, "sample $id")?
             let (stats, cpu, scene) = measure_window(ctx.client, ctx.ctl, "still", plan.seconds, ctx.game_pid,
-                spec, Stabilization {})?
+                spec, Stabilization {}, mut summary.phase_timing)?
             summary.results.push(BenchmarkRow { stats, cpu, scene: .Some(move scene), location: id.clone(), motion: "still",
                 tag: "${ctx.prefix}_${id}_vvl", build: ctx.build.clone(), session: ctx.session.clone() })
         }
@@ -842,27 +877,53 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     start: (mut SessionManager, str, StartOptions) -> Result<SessionInfo, DevError>,
     collect: (SessionInfo, Option<str>, Option<TimingReservation>, mut RunSummary) -> Result<(), DevError>,
     stop: (mut SessionManager) -> Result<(), DevError>,
-    release_steam: (bool) -> Result<(), DevError>)
-    -> (str, Option<CompareReport>) needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
+    release_steam: (bool) -> Result<(), DevError>, reserved: Option<view Option<TimingReservation>> = .None)
+    -> (str, Option<CompareReport>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, HostBridge } fails { DevError } {
     for id in plan.locations {
-        validate_benchmark_location(id, catalog, plan)?
+        validate_benchmark_location(id, catalog, plan.strict_scene, plan.stabilize)?
     }
+    let summary = RunSummary { command: plan.command.clone(), profile_only: plan.profile_only,
+        phase_timing: PhaseTiming.start(plan)? }
+    if plan.profile_only {
+        if plan.command != "sweep" || !plan.profile { fail value_err("Expected a profiled sweep") }
+        summary.fps_comparable = .Some(false)
+    }
+    // A caller can already own the reservation. Time only work done here.
+    let preflight_start = std.sys.Clock.now()
     // Reserve once before checking load. All sessions borrow the same lock,
     // including across launches and teardown between ABBA arms.
-    let timing: Option<TimingReservation> = if plan.command == "vvl" {
+    let owned: Option<TimingReservation> = if plan.command == "vvl" || reserved.is_some() {
         .None
     } else {
-        .Some(GpuGate.new()?.reserve()?)
+        let gate = GpuGate.new()?.reserve()?
+        summary.phase_timing.record("reservation", preflight_start, std.sys.Clock.now())
+        preflight_start = std.sys.Clock.now()
+        .Some(gate)
     }
-    defer close_timing_reservation(move timing)
+    defer close_timing_reservation(move owned)
+    let timing: view Option<TimingReservation> = if reserved is .Some(lease) { lease } else { owned }
+    if timing.is_none() && plan.command != "vvl" { fail runtime_err("Missing benchmark reservation") }
     if timing.is_some() { preflight()? }
+    if timing.is_some() { summary.phase_timing.record("preflight", preflight_start, std.sys.Clock.now()) }
     std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
-    let summary = RunSummary { command: plan.command.clone() }
+    let published = false
+    errdefer {
+        if !published {
+            summary.phase_timing.finish("failed")
+            let _ = try summary.phase_timing.checkpoint(plan.out)
+        }
+    }
     // Release Steam once across all sessions, keeping any primary failure.
     let released: Result<(), DevError> = .Ok(())
     {
-        let manager = SessionManager { paths: paths.clone() }
-        defer { if !plan.keep_steam { released = release_steam(false) } }
+        let manager = SessionManager { paths: paths.clone(), phase_out: plan.out.clone() }
+        defer {
+            if !plan.keep_steam {
+                summary.phase_timing.begin("steam_release")
+                released = release_steam(false)
+                summary.phase_timing.end(if released.is_ok() { "completed" } else { "failed" })
+            }
+        }
         for _ in 0..plan.repeats {
             for idx in 0..plan.builds.len() {
                 let build = plan.builds[idx]
@@ -871,17 +932,28 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl",
                     keep_steam: true, options }
                 let first = summary.results.len()
-                let session = start(mut manager, build, opts)?
-                let collected = collect(session, arm, timing, mut summary)
-                let stopped = stop(mut manager)
+                summary.phase_timing.checkpoint(plan.out, "setup $build")?
+                let session = timed_session(mut summary.phase_timing, mut manager, "setup", build,
+                    { mut m => start(mut m, build, opts) })?
+                summary.phase_timing.begin("collection", session.id)
+                let collected = try {
+                    summary.phase_timing.checkpoint(plan.out, "collection ${session.id}")?
+                    collect(session, arm, timing, mut summary)?
+                }
+                summary.phase_timing.end(if collected.is_ok() { "completed" } else { "failed" })
+                let saved = try summary.phase_timing.checkpoint(plan.out, "teardown ${session.id}")
+                let stopped = timed_session(mut summary.phase_timing, mut manager, "teardown", session.id, stop)
                 collected?
                 stopped?
+                saved?
                 summary.integrity.push(IntegrityCheck { session: session.id.clone() })
-                session_logs(session, first, mut summary)?
+                if !plan.profile_only { session_logs(session, first, mut summary)? }
+                summary.phase_timing.checkpoint(plan.out)?
             }
         }
     }
     released?
+    if plan.profile_only { validate_screen_summary(summary)? }
     if plan.command == "discover" {
         let profiles = Map.new<str, Vec<CoverageProfile>>()
         for row in summary.results {
@@ -891,8 +963,9 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
         }
         summary.discover = .Some(analyze_coverage(profiles, NvrCoverageCatalog.scan(plan.discover_src)?)?)
     }
-    summary.scene_quality = scene_verdict(summary.results, plan.strict_scene)
-    let rejected = plan.strict_scene && !summary.scene_quality.comparable
+    let verdict = scene_verdict(summary.results, plan.strict_scene)
+    if !plan.profile_only { summary.scene_quality = .Some(verdict) }
+    let rejected = plan.strict_scene && !verdict.comparable
     if plan.command == "abba" && !summary.results.is_empty() && !rejected {
         let doc = std.json.Value.parse(std.json.encode(summary)) catch { e => fail json_to_dev(e) }
         match try compare_summary_values(doc, .None, plan.arm_label_a, plan.arm_label_b) {
@@ -901,11 +974,14 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
             _ => (),
         }
     }
+    summary.phase_timing.finish("completed")
     let path = std.path.join(plan.out, "summary.json")
     let json = std.json.format_pretty(std.json.encode(summary)) catch { e => fail json_to_dev(e) }
     write_json_line(path, move json)?
+    std.sys.Fs.remove(summary.phase_timing.partial_path(plan.out)) catch { e => fail io_to_dev(e) }
+    published = true
     if rejected {
-        fail runtime_err("--strict-scene rejected the run (${summary.scene_quality.flagged_rows} flagged rows). See $path")
+        fail runtime_err("--strict-scene rejected the run (${verdict.flagged_rows} flagged rows). See $path")
     }
     (path, move summary.comparison)
 }
@@ -936,7 +1012,11 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         out: args.out ?? "${paths.state_root}/runs/$name-${std.time.wall_ns()}",
         profile: name == "discover", keep_steam: args.keep_steam, stabilize: args.stabilize,
     }
+    for id in plan.locations {
+        if catalog.get_view(id) is .Some(spec) { plan.catalog_combat_free.insert(id.clone(), spec.combat_free) }
+    }
     if cmd is .Discover { src, .. } { plan.discover_src = src.clone() }
+    if cmd is .Sweep { profile_only, .. } { plan.profile_only = profile_only }
     if cmd is .Abba { pairs, a, b, opt_a, opt_b, .. } {
         plan.repeats = pairs
         plan.arm_tags = ["a", "b", "b", "a"]
@@ -953,7 +1033,10 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.motions = timing.motion.split(",")
             plan.seconds = timing.seconds
             plan.strict_scene = timing.strict_scene
-            plan.profile = profile || profile_draws
+            plan.profile = profile || profile_draws || plan.profile_only
+            if plan.profile_only && plan.strict_scene {
+                fail value_err("--strict-scene needs FPS windows and cannot be used with --profile-only")
+            }
             plan.profile_draws = profile_draws
             plan.capture = capture || timing.capture_once
             plan.capture_once = timing.capture_once
@@ -1001,8 +1084,8 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             let paths = cli_paths()
             let plan = benchmark_plan(cmd, catalog, paths)?
             if benchmark_preview(cmd) {
-                for id in plan.locations { validate_benchmark_location(id, catalog, plan)? }
-                return benchmark_workload(plan, catalog)?
+                for id in plan.locations { validate_benchmark_location(id, catalog, plan.strict_scene, plan.stabilize)? }
+                return benchmark_workload(plan)?
             }
             let (path, comparison) = run_benchmark(plan, catalog, paths,
                 { => try check_benchmark_load() },
@@ -1040,6 +1123,6 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
     }
 }
 
-priv fn stop_benchmark(mut manager: SessionManager) needs { std.sys.Fs, HostBridge, SessionRuntime } fails { DevError } {
+priv fn stop_benchmark(mut manager: SessionManager) needs { std.sys.Fs, std.sys.Clock, HostBridge, SessionRuntime } fails { DevError } {
     let _ = manager.stop(true)?
 }

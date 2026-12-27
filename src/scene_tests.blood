@@ -145,6 +145,9 @@ test "scene dry run distinguishes catalog risk from unknown and enforces strict 
         let preview = std.json.Value.parse(dispatch(parse_command(abba.split(" "))?)?)?
         assert preview.get("strict_scene")?.as_bool() == .Some(true)
         assert (try dispatch(parse_command("$abba --no-stabilize".split(" "))?)).is_err()
+        let screen = "sweep --build stock --locations bunker --profile-only --strict-scene --dry-run"
+        let conflict = try dispatch(parse_command(screen.split(" "))?)
+        assert (conflict.err() ?? fail runtime_err("Expected a mode conflict")).message.contains("--profile-only")
     } }
 }
 
@@ -157,7 +160,7 @@ test "scene preparation retains the actual IPC pin reply and explicit legacy rej
         for reply in [r#"{"ok":true,"stabilized":true,"enemy_ai_frozen":false}"#,
                       r#"{"ok":false,"error":"unknown command"}"#] {
             scope {
-                let server = fork { serve_companion(listener, 0, 0, reply)? }
+                let server = fork { serve_companion(listener, 0, 0, "", reply)? }
                 let result = {
                     provide { std.sys.Clock.Test } { try prepare_sample(client, spec, true) }
                 }
@@ -195,7 +198,8 @@ test "scene observations bracket the motion command outside the FPS interval" {
                 let server = fork { serve_companion(listener, 0, 3)? }
                 let result = {
                     provide { std.sys.Clock.Test } {
-                        try measure_window(client, ctl, "still", 1.0, .None, spec, Stabilization {})
+                        let phases = PhaseTiming {}
+                        try measure_window(client, ctl, "still", 1.0, .None, spec, Stabilization {}, mut phases)
                     }
                 }
                 let seen = std.tasks.Task.join(move server)?

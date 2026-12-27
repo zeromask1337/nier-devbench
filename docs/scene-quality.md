@@ -12,9 +12,12 @@ By default, DevBench keeps every measured row accepted by the GPU guard.
 It prints the tag and reasons for each flagged row on stderr. A run with
 any flagged rows is exploratory. Its automatic A/B/B/A comparison includes
 those rows. Check `scene_quality.comparable` in the summary before using a
-comparison. Offline `compare` and `report` do not enforce scene quality.
+comparison. Treat older reports that omit scene information as unverified.
 
-Use `--strict-scene` with `sweep` or `abba` to enforce the check. For example,
+Use `--strict-scene` with `sweep` or `abba` to enforce the check. This policy
+requires FPS windows, so it cannot be combined with `--profile-only`.
+The phase log accounts for the two state observations as `scene_before`
+and `scene_after` outside sampling and presentation readback. For example,
 these previews show the catalog status without launching the game.
 
 ```sh

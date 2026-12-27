@@ -989,6 +989,8 @@ pub struct StartOptions {
 pub struct SessionManager {
     pub paths: RunnerPaths = RunnerPaths {}
     priv children: Map<str, u64> = Map.new()
+    priv phases: PhaseTiming = PhaseTiming {}
+    priv phase_out: str = ""
 }
 
 pub struct SessionStatus {
@@ -1117,29 +1119,31 @@ priv fn prepare_work(session: SessionInfo, source: Option<str>, options: Map<str
 }
 
 priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionInfo, opts: StartOptions, source: Option<str>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
     let paths = manager.paths.clone()
     let guard = IntegrityGuard.protected(paths)
-    let entries = guard.snapshot()?
+    let entries = manager.phases.during("integrity_snapshot") { => guard.snapshot()? }?
     let .Some(exe) = entries.get_view(paths.exe) else { fail runtime_err("Missing Steam executable") }
     if exe.sha256 != paths.exe_sha256 { fail runtime_err("Unsupported Steam executable") }
     session.integrity = .Some(move entries)
     save_session(session, paths)?
-    for name in ["dxvk", "nvidia", "vessel"] {
-        let _ = state_dir(paths.state_root, ["cache", name.clone()])?
-    }
-    prepare_prefix(opts.high, paths)?
-    session.prefix_ready = true
-    save_session(session, paths)?
-    prepare_work(session, source, opts.options, paths)?
-    let audio = AudioSinkGuard.new(session.id)?
-    let started = try SessionRuntime.audio_start(mut audio)
-    session.sink_module_id = audio.module_id
-    session.default_sink = audio.default_sink
-    started?
-    save_session(session, paths)?
-    SessionRuntime.steam(paths)?
-    let ready = try SessionRuntime.gamescope(mut session, paths)
+    manager.phases.during("workspace") { =>
+        for name in ["dxvk", "nvidia", "vessel"] {
+            let _ = state_dir(paths.state_root, ["cache", name.clone()])?
+        }
+        prepare_prefix(opts.high, paths)?
+        session.prefix_ready = true
+        save_session(session, paths)?
+        prepare_work(session, source, opts.options, paths)?
+        let audio = AudioSinkGuard.new(session.id)?
+        let started = try SessionRuntime.audio_start(mut audio)
+        session.sink_module_id = audio.module_id
+        session.default_sink = audio.default_sink
+        started?
+        save_session(session, paths)?
+    }?
+    manager.phases.during("steam") { => SessionRuntime.steam(paths)? }?
+    let ready = try manager.phases.during("gamescope") { => SessionRuntime.gamescope(mut session, paths)? }
     if session.gamescope_pid is .Some(pid) { manager.children.insert(scope_name(session.id, "gs")?, pid) }
     ready?
     save_session(session, paths)?
@@ -1149,7 +1153,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     if session.companion is .Some(proxy) {
         copy_regular(proxy, "${session.work_dir}/${proxy_name(proxy)?}")?
     }
-    let pid = SessionRuntime.game(session, launch)?
+    let pid = manager.phases.during("game_launch") { => SessionRuntime.game(session, launch)? }?
     manager.children.insert(scope_name(session.id, "game")?, pid)
     session.launcher_pid = .Some(pid)
     session.pid = .Some(pid)
@@ -1157,7 +1161,8 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     if opts.bootstrap_game {
         let nav = BootstrapOptions { profiler: session.profile, companion: session.companion.is_some(),
             title_delay_ms: opts.title_delay_ms }
-        SessionRuntime.navigate_game(mut session, nav)?
+        if !manager.phase_out.is_empty() { manager.phases.checkpoint(manager.phase_out, "navigation ${session.id}")? }
+        manager.phases.during("boot_and_navigation") { => SessionRuntime.navigate_game(mut session, nav)? }?
     }
     save_session(session, paths)?
 }
@@ -1176,7 +1181,7 @@ priv fn remove_session_files(session: SessionInfo, paths: RunnerPaths) needs { s
 }
 
 priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInfo)
-    needs { std.sys.Fs, HostBridge, SessionRuntime } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock, HostBridge, SessionRuntime } fails { DevError } {
     let errors = Vec.new<str>()
     for role in ["game", "gs"] {
         let unit = scope_name(session.id, role)?
@@ -1193,13 +1198,13 @@ priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInf
     if session.integrity is .Some(snapshot) {
         let guard = IntegrityGuard.protected(manager.paths)
         guard.before = .Some(snapshot.clone())
-        let _ = guard.verify()?
+        let _ = manager.phases.during("integrity_verify") { => guard.verify()? }?
     }
     if !errors.is_empty() { fail runtime_err("Session cleanup incomplete: $errors") }
 }
 
 pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31", opts: StartOptions = StartOptions {}) -> SessionInfo
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
     if opts.ipc_port < 1 || opts.ipc_port > 65535 || opts.retries < 0 { fail value_err("Invalid IPC port or retry count") }
     let source = resolve_build(build, manager.paths)?
     let proxy = resolve_companion(opts.companion, manager.paths)?
@@ -1220,21 +1225,23 @@ pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31"
     let attempt = 0i64
     loop {
         let session = new_session(build, opts, proxy, manager.paths)?
-        try {
-            manager.launch(mut session, opts, source)?
-            return session
-        } catch {
-            e => {
-                manager._cleanup(session)?
-                if e.kind != "TimeoutError" || attempt >= opts.retries { fail e }
-                attempt += 1
-            }
-        }
+        manager.phases.begin("launch_attempt", session.id, .Some(attempt.to_u64() + 1))
+        let launched = try manager.launch(mut session, opts, source)
+        manager.phases.end(if launched.is_ok() { "completed" } else { "failed" })
+        if launched is .Err(e) {
+            manager.phases.begin("launch_cleanup", session.id)
+            let cleanup = try manager._cleanup(session)
+            manager.phases.end(if cleanup.is_ok() { "completed" } else { "failed" })
+            cleanup?
+            if e.kind != "TimeoutError" || attempt >= opts.retries { fail e }
+            if !manager.phase_out.is_empty() { manager.phases.checkpoint(manager.phase_out, "retry launch")? }
+            attempt += 1
+        } else { return session }
     }
 }
 
 pub fn SessionManager.stop(mut manager: SessionManager, keep_steam: bool = false) -> StopResult
-    needs { std.sys.Fs, HostBridge, SessionRuntime } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock, HostBridge, SessionRuntime } fails { DevError } {
     let lock = session_lock(manager.paths)?
     defer close_runner_fd(lock)
     defer release_steam_scope(keep_steam)?

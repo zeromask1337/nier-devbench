@@ -1,0 +1,178 @@
+namespace devbench
+
+test "profile only is sweep specific and previews diagnostics without FPS or output" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let out = tmp.join("unused")?
+        let base = "sweep --build unstaged --locations abandoned_factory,desert_center --motion still,orbit360 --seconds 5"
+        let args = "$base --profile-only --profile-draws --warmup 6 --capture-once --out $out --dry-run".split(" ")
+        let preview = std.json.Value.parse(run_recorded(parse_command(args)?, args)?)?
+        for (key, n) in [("sessions", 1u64), ("location_visits", 2), ("timing_windows", 0), ("profile_bursts", 4), ("captures", 2)] {
+            assert preview.get(key)?.as_u64() == .Some(n)
+        }
+        assert preview.get("profile_only")?.as_bool() == .Some(true)
+        assert preview.get("fps_comparable")?.as_bool() == .Some(false)
+        assert preview.get("profile_draws")?.as_bool() == .Some(true)
+        assert preview.get("measurement_seconds")?.as_f64() == .Some(0.0)
+        assert preview.get("warmup_seconds")?.as_f64() == .Some(6.0)
+        assert !std.sys.Fs.exists(out)?
+        let only = benchmark_plan(parse_command("$base --profile-only".split(" "))?, load_locations()?, cli_paths())?
+        assert only.profile_only && only.profile && !only.profile_draws && only.seconds == 5.0
+        let full = std.json.Value.parse(dispatch(parse_command("$base --profile --dry-run".split(" "))?)?)?
+        assert full.get("profile_only")?.as_bool() == .Some(false)
+        assert full.get("timing_windows")?.as_u64() == .Some(4) && full.get("measurement_seconds")?.as_f64() == .Some(20.0)
+        for command in ["abba --a A --b B --locations all", "vvl --locations all", "discover --src . --locations all",
+                        "session start", "sweep --build A --locations all --seconds 0"] {
+            let parsed: Option<DevCommand> = try parse_command("$command --profile-only".split(" "))
+            assert parsed.is_none()
+        }
+    } }
+}
+
+priv fn screen_fixture(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/00_desert_center_still"
+    let frames = "frame,mono_ns,result,swap_w,swap_h\n"
+    let events = "event,frame,op,gpu_us\n"
+    for i in 1..25u64 {
+        frames.push("$i,${i * 10000000},0,2560,1440\n")
+        events.push("$i,$i,render,10\n")
+    }
+    std.sys.write_text("$dir/frames-1.csv", frames)?
+    std.sys.write_text("$path.events.csv", events)?
+    std.sys.write_text("$path.shaders.csv", "")?
+    std.sys.write_text("$path.audit.json", "{}")?
+    std.sys.write_text("$path.meta.json",
+        r#"{"tag":"00_desert_center_still","pid":1,"first_frame":1,"frames":24,"requested_frames":24,"profile_draws":true,"queries":48,"missing":0,"result":0,"skipped":0}"#)?
+}
+
+test "profile only requires a complete matching presentation range and requested draw mode" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prof")?
+        screen_fixture("/prof")?
+        let tag = "00_desert_center_still"
+        let data = load_profile("/prof", .Some(tag.clone()))?
+        validate_screen_burst(data, tag, true)?
+        assert (try validate_screen_burst(data, "another", true)).is_err()
+        data.meta.insert("profile_draws", std.json.Value.Bool { value: false })
+        assert (try validate_screen_burst(data, tag, true)).is_err()
+        data.frames[1].result = 1000001003
+        validate_screen_burst(data, tag, false)?
+        data.frames[1].result = -1
+        assert (try validate_screen_burst(data, tag, false)).is_err()
+        data.frames[1].result = 0
+        data.frames[1].swap_h = 900
+        assert (try validate_screen_burst(data, tag, false)).is_err()
+        data.frames[1].swap_h = 1440
+        data.frames[1].frame = 1
+        assert (try validate_screen_burst(data, tag, false)).is_err()
+        data.frames.clear()
+        assert (try validate_screen_burst(data, tag, false)).is_err()
+    }
+}
+
+// Serve both protocols from one synthetic worker. A second motion or a
+// timing-window readback would fail, even if the plan advertised zero FPS.
+priv fn serve_screen(listener: std.os.Fd, dir: str) -> Vec<std.json.Value>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { DevError } {
+    let seen = serve_companion(listener, 1, 0, "camera_motion")?
+    let path = "$dir/request"
+    let end = ipc_deadline(3.0)?
+    while !(std.sys.Fs.exists(path) ?? false) { ipc_pause(end, "profile request", 5000000)? }
+    let request = std.sys.Fs.read_text(path) ?? fail io_err("Cannot read request")
+    profiler_unlink(path)?
+    if request != "profile_draws 00_desert_center_still 24\n" { fail value_err("Unexpected $request") }
+    std.sys.write_text("$dir/00_desert_center_still.done", "ok") catch { e => fail io_to_dev(e) }
+    seen
+}
+
+test "profile only executes a guarded burst and never publishes an FPS or activation row" {
+    provide { std.sys.Host, std.os.Libc, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["clean", "clean"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        screen_fixture(dir)?
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let ctx = WindowContext { client: CompanionClient { port: std.os.port_of(listener)? }, ctl: ProfilerControl.new(dir)?,
+            prefix: "00", build: "stock", session: "mock", game_pid: .None, arm: .None, stabilize: true }
+        let spec = get_location("desert_center")?
+        let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [spec.id.clone()],
+            profile_only: true, profile: true, profile_draws: true, out: dir.clone() }
+        let catalog = Map.new<str, LocationSpec>()
+        catalog.insert(spec.id.clone(), spec.clone())
+        let lock = tmp.join("lock")?
+        let path = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
+            scope {
+                let worker = fork { serve_screen(listener, dir)? }
+                let collected = try run_benchmark(plan, catalog, RunnerPaths {},
+                    { => assert !can_bench(lock, true); .Ok(()) },
+                    { mut _m, _build, opts =>
+                        assert opts.profile && opts.keep_steam && !opts.vvl
+                        .Ok(SessionInfo { id: "mock", build: "stock", log_dir: dir.clone() })
+                    },
+                    { _session, _arm, timing, mut summary =>
+                        let .Some(held) = timing else { return .Err(runtime_err("Missing reservation")) }
+                        try run_window(ctx, held, plan, spec, "still", mut summary)
+                    },
+                    { mut _m => assert !can_bench(lock, true); .Ok(()) },
+                    { _keep => assert !can_bench(lock, true); .Ok(()) })
+                let seen = std.tasks.Task.join(move worker)?
+                assert seen[seen.len() - 1].get("duration_s")?.as_f64() == .Some(plan.seconds)
+                collected?.0
+            }
+        }
+        assert can_bench(lock, true)
+        let json = std.sys.Fs.read_text(path)?
+        let summary = std.json.decode<RunSummary>(json)?
+        assert summary.profile_only && summary.fps_comparable == .Some(false)
+        assert summary.session_counters.is_empty() && summary.integrity.len() == 1
+        assert !std.sys.Fs.exists(summary.phase_timing.partial_path(dir))?
+        assert_reconciled(summary.phase_timing)?
+        assert summary.phase_timing.exclusive_ns.contains("profile") && !summary.phase_timing.exclusive_ns.contains("sample")
+        assert summary.gpu_guard.len() == 1 && summary.gpu_guard[0].profile == .Some("00_desert_center_still")
+        assert summary.gpu_guard[0].attempts[0].ok && summary.gpu_guard[0].attempts[0].post.is_some()
+        let doc = std.json.Value.parse(json)?
+        assert doc.get("results")?.len() == 0 && doc.get_view("comparison").is_none()
+        let row = doc.get("diagnostics")?.at(0)?
+        assert row.get("profile")?.get("valid")?.as_bool() == .Some(true)
+        for key in ["fps", "seconds", "activation_rates", "counters", "first_frame"] { assert row.get_view(key).is_none() }
+        let normal = std.json.Value.parse(r#"{"results":[{"location":"desert_center","motion":"still","fps":60,"seconds":1}]}"#)?
+        assert (try compare_summary_values(doc, .Some(normal.clone()))).is_err()
+        assert (try compare_summary_values(normal, .Some(doc.clone()))).is_err()
+        let rows = Vec.new<ReportRow>()
+        report_records(mut rows, doc, "fixture")
+        assert rows.is_empty()
+        summary.gpu_guard.clear()
+        assert (try validate_screen_summary(summary)).is_err()
+    }
+}
+
+test "profile only retains the strict competitor guard and its rejection record" {
+    provide { std.sys.Host, std.os.Libc, HostBridge, std.tasks.PoolTasks, ScriptedGpu(["compiler", "competitor"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let ctx = WindowContext { client: CompanionClient { port: 0 }, ctl: ProfilerControl.new(dir)?,
+            prefix: "00", build: "stock", session: "mock", game_pid: .None, arm: .None, stabilize: true }
+        let spec = get_location("desert_center")?
+        let held = GpuGate.new(2, 0.0, 60.0, tmp.join("lock")?)?.reserve()?
+        defer held.close()
+        for only in [true, false] {
+            let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [spec.id.clone()],
+                profile_only: only, profile: true, out: dir.clone() }
+            let summary = RunSummary { command: "sweep", profile_only: only, phase_timing: PhaseTiming.start(plan)? }
+            let .Err(error) = try run_window(ctx, held, plan, spec, "still", mut summary)
+                else { fail runtime_err("Expected guard rejection") }
+            let role = if only { "profile" } else { "timing" }
+            let rejected = "$dir/00_desert_center_still.$role.rejected.json"
+            assert error.message.contains(rejected) && std.sys.Fs.exists(rejected)?
+            assert summary.results.is_empty() && summary.diagnostics.is_empty()
+            let name = if only { "profile_attempt" } else { "sample_attempt" }
+            let attempts = summary.phase_timing.intervals.filter { item => item.name == name }
+            assert attempts.len() == 1 && attempts[0].status == "rejected"
+            assert !summary.phase_timing.exclusive_ns.contains("settle")
+        }
+    }
+}

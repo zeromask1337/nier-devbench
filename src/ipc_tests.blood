@@ -116,8 +116,8 @@ test "ipc profiler publication, capture and timeout cleanup" {
     }
 }
 
-priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 = 0, pin_reply: str = "")
-    -> Vec<std.json.Value>
+priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 = 0,
+    stop_command: str = "", pin_reply: str = "") -> Vec<std.json.Value>
     needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let requests = Vec.new<std.json.Value>()
     let states = 0i64
@@ -176,7 +176,7 @@ priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 =
         }
         std.os.send_all(conn, response) catch { e => fail io_err("send ${e.code}") }
         std.os.send_all(conn, "\nignored") catch { e => fail io_err("send ${e.code}") }
-        if requests.len() == stop_after { return requests }
+        if requests.len() == stop_after || cmd == stop_command { return requests }
     }
 }
 
