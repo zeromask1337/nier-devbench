@@ -373,3 +373,57 @@ test "profile CSV scratch keeps strings owned and retains final completed burst 
         assert data.shaders[0].vs_sha == .Some("") && data.shaders[1].vs_sha == .Some("beta")
     }
 }
+
+test "profile CSV accepts reordered fields and checks unknown numeric columns" {
+    provide { std.sys.MemFs } {
+        park_fixture()?
+        let events = "/captures/park.events.csv"
+        let shaders = "/captures/park.shaders.csv"
+        std.sys.write_text(events, "gpu_us,w,h,x,y,z,extra,event,op\r\n\r\n0.25,1,2,3,4,5,6,7,render\r\n")?
+        let digest = "a".repeat(64)
+        let fields = "vs_sha,fs_fnv,cs_match,has_sample_rate_spirv,min_sample_shading,first_draw,fs_sha"
+        std.sys.write_text(shaders, "$fields\n$digest,0ff,unknown,1,0.5,23,\n\"$digest\",\"1ff\",\"two,words\",0,1.0,24,\"\"")?
+        let data = load_profile("/captures/park.done", .None)?
+        assert data.events.len() == 1
+        let e = data.events[0]
+        assert e.gpu_us == 0.25 && e.w == 1 && e.h == 2 && e.x == 3 && e.y == 4 && e.z == 5 && e.event == 7
+        assert data.shaders.len() == 2
+        let a = data.shaders[0]
+        assert a.vs_sha == .Some(digest.clone()) && a.fs_sha == .Some("") && a.fs_fnv == .Some("0ff")
+        assert a.has_sample_rate_spirv == .Some(1) && a.min_sample_shading == .Some(0.5) && a.first_draw == .Some(23)
+        assert data.shaders[1].cs_match == .Some("two,words") && data.shaders[1].fs_sha == .Some("")
+        std.sys.write_text(events, "event,extra\n1,bad")?
+        assert (try load_profile("/captures/park.done", .None)).is_err()
+        std.sys.write_text(events, "")?
+        assert load_profile("/captures/park.done", .None)?.events.is_empty()
+    }
+}
+
+test "profile interleaved uses preserve draw attribution and separate equal shader digests" {
+    let a = ShaderUse { pipeline: 42, draws: 1, fs_sha: .Some("a".repeat(64)), fs_fnv: .Some("1") }
+    let b = ShaderUse { pipeline: 43, fs_fnv: .Some("2"), ..a.clone() }
+    let data = ProfileData {
+        meta: std.json.decode<Map<str, std.json.Value>>(r#"{"frames":1,"missing":0}"#)?,
+        audit: Map.new(),
+        events: [
+            ProfileEvent { event: 8, gpu_us: 40.0, draws: 2, ..render_fixture(100) },
+            ProfileEvent { event: 9, op: "draw", parent: 8, gpu_us: 30.0 },
+            ProfileEvent { event: 10, gpu_us: 18.0, draws: 2, ..render_fixture(100) },
+        ],
+        shaders: [
+            ShaderUse { event: .Some(8), ..a.clone() },
+            ShaderUse { event: .Some(10), ..a.clone() },
+            ShaderUse { event: .Some(9), ..a },
+            ShaderUse { event: .Some(8), ..b.clone() },
+            ShaderUse { event: .Some(10), ..b },
+        ],
+    }
+    let result = analyze_profile(data)?
+    assert result.valid && result.shaders.len() == 3
+    assert result.shaders[0].pipeline == 42 && result.shaders[1].pipeline == 43
+    let list = result.pass_hotlists.get("R07")?
+    assert list.len() == 3
+    assert list[0].attribution == "draw" && list[0].fnv == "1" && list[0].mean_us == 30.0
+    assert list[1].attribution == "estimated" && list[1].fnv == "2" && list[1].mean_us == 19.0
+    assert list[2].attribution == "estimated" && list[2].fnv == "1" && list[2].mean_us == 9.0
+}

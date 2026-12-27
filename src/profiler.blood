@@ -66,6 +66,24 @@ priv fn profile_float(s: str) -> f64 fails { DevError } {
     v
 }
 
+// Decode snake_case column names once, including reordered and partial exports.
+// A field unknown to the current row type must still be a valid unsigned number.
+@derive(Copy, std.FromName)
+priv enum ProfileColumn {
+    Frame, MonoNs, DtMs, PresentMs, Result, Indexed, Draws, Dispatches, Passes, Pipelines, SwapW, SwapH,
+    Event, Op, Parent, StartTick, EndTick, Bits, Available, GpuUs, W, H, Format, Samples, Resolve, Colors,
+    DepthFormat, DepthSamples, Load, Store, Vertices, Indices, X, Y, Z, Barriers, ColorW, ColorH, Clears,
+    Pipeline, VsSha, FsSha, CsSha, VsBytes, FsBytes, CsBytes, VsFnv, FsFnv, CsFnv, VsMatch, FsMatch, CsMatch,
+    RasterSamples, SampleShading, MinSampleShading, HasSampleRateSpirv, FirstDraw, Unknown,
+}
+
+priv fn profile_columns(header: view str) -> Vec<ProfileColumn> {
+    let keys = csv_cells(header)
+    let cols = Vec.with_capacity<ProfileColumn>(keys.len())
+    for name in keys { cols.push(ProfileColumn.from_name(name) ?? .Unknown) }
+    cols
+}
+
 @derive(std.Json)
 pub struct ProfileFrame {
     pub frame: u64 = 0
@@ -82,23 +100,23 @@ pub struct ProfileFrame {
     pub swap_h: u64 = 0
 }
 
-priv fn ProfileFrame.parse(keys: [view str], cells: [view str]) -> ProfileFrame fails { DevError } {
+priv fn ProfileFrame.parse(keys: [ProfileColumn], cells: [view str]) -> ProfileFrame fails { DevError } {
     let row = ProfileFrame {}
     for i in 0..keys.len() {
         let value: view str = cells[i]
         match keys[i] {
-            "frame" => row.frame = profile_uint(value)?,
-            "mono_ns" => row.mono_ns = profile_uint(value)?,
-            "dt_ms" => row.dt_ms = profile_float(value)?,
-            "present_ms" => row.present_ms = profile_float(value)?,
-            "result" => row.result = profile_int(value)?,
-            "indexed" => row.indexed = profile_uint(value)?,
-            "draws" => row.draws = profile_uint(value)?,
-            "dispatches" => row.dispatches = profile_uint(value)?,
-            "passes" => row.passes = profile_uint(value)?,
-            "pipelines" => row.pipelines = profile_uint(value)?,
-            "swap_w" => row.swap_w = profile_uint(value)?,
-            "swap_h" => row.swap_h = profile_uint(value)?,
+            .Frame => row.frame = profile_uint(value)?,
+            .MonoNs => row.mono_ns = profile_uint(value)?,
+            .DtMs => row.dt_ms = profile_float(value)?,
+            .PresentMs => row.present_ms = profile_float(value)?,
+            .Result => row.result = profile_int(value)?,
+            .Indexed => row.indexed = profile_uint(value)?,
+            .Draws => row.draws = profile_uint(value)?,
+            .Dispatches => row.dispatches = profile_uint(value)?,
+            .Passes => row.passes = profile_uint(value)?,
+            .Pipelines => row.pipelines = profile_uint(value)?,
+            .SwapW => row.swap_w = profile_uint(value)?,
+            .SwapH => row.swap_h = profile_uint(value)?,
             _ => { let _ = profile_uint(value)? },
         }
     }
@@ -139,41 +157,41 @@ pub struct ProfileEvent {
     pub clears: u64 = 0
 }
 
-priv fn ProfileEvent.parse(keys: [view str], cells: [view str]) -> ProfileEvent fails { DevError } {
+priv fn ProfileEvent.parse(keys: [ProfileColumn], cells: [view str]) -> ProfileEvent fails { DevError } {
     let row = ProfileEvent {}
     for i in 0..keys.len() {
         let value: view str = cells[i]
         match keys[i] {
-            "event" => row.event = profile_uint(value)?,
-            "frame" => row.frame = profile_uint(value)?,
-            "op" => row.op = value.to_owned(),
-            "parent" => row.parent = profile_uint(value)?,
-            "start_tick" => row.start_tick = .Some(profile_uint(value)?),
-            "end_tick" => row.end_tick = profile_uint(value)?,
-            "bits" => row.bits = profile_uint(value)?,
-            "available" => row.available = profile_uint(value)?,
-            "gpu_us" => row.gpu_us = profile_float(value)?,
-            "w" => row.w = profile_uint(value)?,
-            "h" => row.h = profile_uint(value)?,
-            "format" => row.format = profile_uint(value)?,
-            "samples" => row.samples = profile_uint(value)?,
-            "resolve" => row.resolve = profile_uint(value)?,
-            "colors" => row.colors = profile_uint(value)?,
-            "depth_format" => row.depth_format = profile_uint(value)?,
-            "depth_samples" => row.depth_samples = profile_uint(value)?,
-            "load" => row.load = profile_uint(value)?,
-            "store" => row.store = profile_uint(value)?,
-            "draws" => row.draws = profile_uint(value)?,
-            "indexed" => row.indexed = profile_uint(value)?,
-            "vertices" => row.vertices = profile_uint(value)?,
-            "indices" => row.indices = profile_uint(value)?,
-            "x" => row.x = profile_uint(value)?,
-            "y" => row.y = profile_uint(value)?,
-            "z" => row.z = profile_uint(value)?,
-            "barriers" => row.barriers = .Some(profile_uint(value)?),
-            "color_w" => row.color_w = profile_uint(value)?,
-            "color_h" => row.color_h = profile_uint(value)?,
-            "clears" => row.clears = profile_uint(value)?,
+            .Event => row.event = profile_uint(value)?,
+            .Frame => row.frame = profile_uint(value)?,
+            .Op => row.op = value.to_owned(),
+            .Parent => row.parent = profile_uint(value)?,
+            .StartTick => row.start_tick = .Some(profile_uint(value)?),
+            .EndTick => row.end_tick = profile_uint(value)?,
+            .Bits => row.bits = profile_uint(value)?,
+            .Available => row.available = profile_uint(value)?,
+            .GpuUs => row.gpu_us = profile_float(value)?,
+            .W => row.w = profile_uint(value)?,
+            .H => row.h = profile_uint(value)?,
+            .Format => row.format = profile_uint(value)?,
+            .Samples => row.samples = profile_uint(value)?,
+            .Resolve => row.resolve = profile_uint(value)?,
+            .Colors => row.colors = profile_uint(value)?,
+            .DepthFormat => row.depth_format = profile_uint(value)?,
+            .DepthSamples => row.depth_samples = profile_uint(value)?,
+            .Load => row.load = profile_uint(value)?,
+            .Store => row.store = profile_uint(value)?,
+            .Draws => row.draws = profile_uint(value)?,
+            .Indexed => row.indexed = profile_uint(value)?,
+            .Vertices => row.vertices = profile_uint(value)?,
+            .Indices => row.indices = profile_uint(value)?,
+            .X => row.x = profile_uint(value)?,
+            .Y => row.y = profile_uint(value)?,
+            .Z => row.z = profile_uint(value)?,
+            .Barriers => row.barriers = .Some(profile_uint(value)?),
+            .ColorW => row.color_w = profile_uint(value)?,
+            .ColorH => row.color_h = profile_uint(value)?,
+            .Clears => row.clears = profile_uint(value)?,
             _ => { let _ = profile_uint(value)? },
         }
     }
@@ -218,36 +236,36 @@ pub struct ShaderUse {
     @std.Json(omit_empty) pub estimated: Option<bool> = .None
 }
 
-priv fn ShaderUse.parse(keys: [view str], cells: [view str]) -> ShaderUse fails { DevError } {
+priv fn ShaderUse.parse(keys: [ProfileColumn], cells: [view str]) -> ShaderUse fails { DevError } {
     let row = ShaderUse {}
     for i in 0..keys.len() {
         let value: view str = cells[i]
         match keys[i] {
-            "event" => row.event = .Some(profile_uint(value)?),
-            "frame" => row.frame = .Some(profile_uint(value)?),
-            "pipeline" => row.pipeline = profile_uint(value)?,
-            "vs_sha" => row.vs_sha = .Some(value.to_owned()),
-            "fs_sha" => row.fs_sha = .Some(value.to_owned()),
-            "cs_sha" => row.cs_sha = .Some(value.to_owned()),
-            "vs_bytes" => row.vs_bytes = .Some(profile_uint(value)?),
-            "fs_bytes" => row.fs_bytes = .Some(profile_uint(value)?),
-            "cs_bytes" => row.cs_bytes = .Some(profile_uint(value)?),
-            "vs_fnv" => row.vs_fnv = .Some(value.to_owned()),
-            "fs_fnv" => row.fs_fnv = .Some(value.to_owned()),
-            "cs_fnv" => row.cs_fnv = .Some(value.to_owned()),
-            "vs_match" => row.vs_match = .Some(value.to_owned()),
-            "fs_match" => row.fs_match = .Some(value.to_owned()),
-            "cs_match" => row.cs_match = .Some(value.to_owned()),
-            "raster_samples" => row.raster_samples = .Some(profile_uint(value)?),
-            "sample_shading" => row.sample_shading = .Some(profile_uint(value)?),
-            "min_sample_shading" => row.min_sample_shading = .Some(profile_float(value)?),
-            "has_sample_rate_spirv" => row.has_sample_rate_spirv = .Some(profile_uint(value)?),
-            "draws" => row.draws = profile_uint(value)?,
-            "indexed" => row.indexed = profile_uint(value)?,
-            "vertices" => row.vertices = profile_uint(value)?,
-            "indices" => row.indices = profile_uint(value)?,
-            "dispatches" => row.dispatches = profile_uint(value)?,
-            "first_draw" => row.first_draw = .Some(profile_uint(value)?),
+            .Event => row.event = .Some(profile_uint(value)?),
+            .Frame => row.frame = .Some(profile_uint(value)?),
+            .Pipeline => row.pipeline = profile_uint(value)?,
+            .VsSha => row.vs_sha = .Some(value.to_owned()),
+            .FsSha => row.fs_sha = .Some(value.to_owned()),
+            .CsSha => row.cs_sha = .Some(value.to_owned()),
+            .VsBytes => row.vs_bytes = .Some(profile_uint(value)?),
+            .FsBytes => row.fs_bytes = .Some(profile_uint(value)?),
+            .CsBytes => row.cs_bytes = .Some(profile_uint(value)?),
+            .VsFnv => row.vs_fnv = .Some(value.to_owned()),
+            .FsFnv => row.fs_fnv = .Some(value.to_owned()),
+            .CsFnv => row.cs_fnv = .Some(value.to_owned()),
+            .VsMatch => row.vs_match = .Some(value.to_owned()),
+            .FsMatch => row.fs_match = .Some(value.to_owned()),
+            .CsMatch => row.cs_match = .Some(value.to_owned()),
+            .RasterSamples => row.raster_samples = .Some(profile_uint(value)?),
+            .SampleShading => row.sample_shading = .Some(profile_uint(value)?),
+            .MinSampleShading => row.min_sample_shading = .Some(profile_float(value)?),
+            .HasSampleRateSpirv => row.has_sample_rate_spirv = .Some(profile_uint(value)?),
+            .Draws => row.draws = profile_uint(value)?,
+            .Indexed => row.indexed = profile_uint(value)?,
+            .Vertices => row.vertices = profile_uint(value)?,
+            .Indices => row.indices = profile_uint(value)?,
+            .Dispatches => row.dispatches = profile_uint(value)?,
+            .FirstDraw => row.first_draw = .Some(profile_uint(value)?),
             _ => { let _ = profile_uint(value)? },
         }
     }
@@ -287,6 +305,19 @@ priv fn profile_object(path: str) -> Map<str, std.json.Value> needs { std.sys.Fs
 priv fn csv_cells_into(line: view str, mut cells: Vec<view str>) {
     cells.clear()
     let start = 0u64
+    let bytes: [u8] = line
+    // Native rows have no quotes. Scan several delimiters per vector load.
+    if bytes.find_byte(0, bytes.len(), '"') == bytes.len() {
+        let commas = std.bytes.hits(',', 0)
+        while commas.next(bytes) is .Some(stop) {
+            let cell: view str = line[start..stop]
+            cells.push(cell)
+            start = stop + 1
+        }
+        let cell: view str = line[start..]
+        cells.push(cell)
+        return
+    }
     while start <= line.len() {
         if start < line.len() && line.byte(start) == '"' {
             // Quoted hashes and numbers are emitted by some CSV exporters.
@@ -309,17 +340,22 @@ priv fn csv_cells(line: view str, capacity: u64 = 32) -> Vec<view str> {
     cells
 }
 
-priv fn profile_csv<T>(path: str, parse: ([view str], [view str]) -> T fails E)
+priv fn profile_csv<T>(path: str, parse: ([ProfileColumn], [view str]) -> T fails E)
     -> Vec<T> needs { std.sys.Fs } fails { DevError, E } {
     let source = profile_text(path)?
-    let lines = source.lines_views()
-    if lines.is_empty() { return Vec.new<T>() }
-    let rows = Vec.with_capacity<T>(lines.len() - 1)
-    let keys = csv_cells(lines[0])
+    if source.is_empty() { return Vec.new<T>() }
+    let bytes: [u8] = source
+    let at = 0u64
+    let end = std.bytes.next_line(bytes, mut at)
+    let keys = profile_columns(source[..end])
+    // One LF per data row plus the header, or an unterminated last record.
+    let rows = Vec.with_capacity<T>(std.bytes.count_byte(bytes, '\n'))
     let cells = Vec.with_capacity<view str>(keys.len())
-    for i in 1..lines.len() {
-        if lines[i].is_empty() { continue }
-        csv_cells_into(lines[i], mut cells)
+    while at < source.len() {
+        let start = at
+        let stop = std.bytes.next_line(bytes, mut at)
+        if start == stop { continue }
+        csv_cells_into(source[start..stop], mut cells)
         if cells.len() != keys.len() { fail value_err("Incomplete row in $path") }
         rows.push(parse(keys, cells)?)
     }
@@ -337,10 +373,10 @@ priv fn profile_frames(path: str, first: u64, count: Option<u64>) -> Vec<Profile
     defer std.sys.Fs.close_quiet(move fd)
     let reader = FrameReader { offset: 0, stop: std.sys.Fs.size(fd)? }
     let .Some(header) = frame_line(mut reader, fd, true)? else { return rows }
-    let keys = csv_cells(header)
+    let keys = profile_columns(header)
     let frame_col = keys.len()
     for i in 0..keys.len() {
-        if keys[i] == "frame" { frame_col = i }
+        if keys[i] is .Frame { frame_col = i }
     }
     if frame_col == keys.len() { fail value_err("Missing frame column in $path") }
     if first > 0 && header == FRAME_CSV_HEADER {
@@ -546,9 +582,9 @@ priv fn percentile(values: [f64], p: f64) -> f64 {
     values[lo] + (values[std.f64.ceil(pos).to_u64()] - values[lo]) * (pos - lo.to_f64())
 }
 
-priv fn profile_stats(mut values: Vec<f64>, unit: str) -> Map<str, f64> {
-    let result = Map.with_capacity<str, f64>(4)
-    if values.is_empty() { return result }
+// Shader hotlists only need the mean and median. Pass statistics also use
+// the sorted values for percentiles.
+priv fn sort_mean_median(mut values: Vec<f64>) -> (f64, f64) requires !values.is_empty() {
     values.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
     let sum = 0.0
     let correction = 0.0
@@ -558,8 +594,15 @@ priv fn profile_stats(mut values: Vec<f64>, unit: str) -> Map<str, f64> {
         sum = next
     }
     let n = values.len()
-    result.insert("mean_$unit", (sum + correction) / n.to_f64())
-    result.insert("median_$unit", (values[(n - 1) / 2] + values[n / 2]) / 2.0)
+    ((sum + correction) / n.to_f64(), (values[(n - 1) / 2] + values[n / 2]) / 2.0)
+}
+
+priv fn profile_stats(mut values: Vec<f64>, unit: str) -> Map<str, f64> {
+    let result = Map.with_capacity<str, f64>(4)
+    if values.is_empty() { return result }
+    let (mean, median) = sort_mean_median(mut values)
+    result.insert("mean_$unit", mean)
+    result.insert("median_$unit", median)
     result.insert("p95_$unit", percentile(values, 0.95))
     result.insert("p99_$unit", percentile(values, 0.99))
     result
@@ -603,13 +646,50 @@ priv fn gpu_gaps(mut spans: Vec<GpuSpan>) -> f64 {
 @derive(Copy)
 priv struct MeasuredDraw { us: f64 = 0.0, count: u64 = 0 }
 
+@derive(Copy)
+priv struct UseSpan { start: u64 = 0, count: u64 = 0 }
+
 priv struct ProfileIndex {
-    uses: Map<u64, Vec<view ShaderUse>>
+    uses: Map<u64, UseSpan>
+    rows: Vec<view ShaderUse> = []
     children: Map<u64, Vec<view ProfileEvent>>
     work: Map<u64, Vec<view ProfileEvent>>
 }
 
-@derive(std.Eq, std.Hash)
+// Measured draws often have just one shader use. Partition one array of
+// borrowed rows by event, preserving input order even for interleaved IDs.
+priv fn ProfileIndex.group_shaders(mut index: ProfileIndex, shaders: [ShaderUse]) {
+    if shaders.len() == 0 { return }
+    let groups = Vec.with_capacity<u64>(shaders.len())
+    for s in shaders {
+        let i = index.uses.ensure(s.event ?? 0, UseSpan {})
+        groups.push(i)
+        let spans = index.uses.values_view_mut()
+        spans[i].count += 1
+    }
+    let first: view ShaderUse = shaders[0]
+    let rows = Vec.filled<view ShaderUse>(shaders.len(), first)
+    let offset = 0u64
+    let spans = index.uses.values_view_mut()
+    for span in mut spans {
+        span.start = offset
+        offset += span.count
+        span.count = 0
+    }
+    for j in 0..shaders.len() {
+        let i = groups[j]
+        rows[spans[i].start + spans[i].count] = shaders[j]
+        spans[i].count += 1
+    }
+    index.rows = move rows
+}
+
+priv fn ProfileIndex.event_uses(index: ProfileIndex, id: u64) -> [view ShaderUse] {
+    if index.uses.get_view(id) is .Some(span) { return index.rows[span.start..span.start + span.count] }
+    index.rows[..0]
+}
+
+@derive(std.Eq)
 priv struct PassShaderKey {
     tag: str
     stage: str
@@ -617,6 +697,12 @@ priv struct PassShaderKey {
     fnv: str
     matcher: str
     attribution: str
+}
+
+// Map.find can probe with borrowed stage text. Compare the full identity
+// on a hash hit and allocate an owned digest only when adding a series.
+impl std.Hash for PassShaderKey {
+    fn hash(v: PassShaderKey) -> u64 { std.Hash.hash(v.sha256) }
 }
 
 priv struct ShaderSeries {
@@ -629,7 +715,8 @@ priv struct Programs {
     count: u64
     frame_index: u64 = 0
     series: Map<PassShaderKey, ShaderSeries> = Map.new()
-    ids: Map<(str, u64, str), u64> = Map.new()
+    // Both collections are append-only, so the map index is the output row.
+    ids: Map<(str, u64, str), ()> = Map.new()
     rows: Vec<ShaderUse> = []
 }
 
@@ -644,10 +731,13 @@ priv fn Programs.record_stages(mut programs: Programs, s: ShaderUse, tag: view s
     ]
     for stage in candidates {
         if stage.digest.is_empty() { continue }
-        let key = PassShaderKey { tag: tag.to_owned(), stage: stage.stage.to_owned(), sha256: stage.digest.to_owned(),
-            fnv: stage.fnv.to_owned(), matcher: stage.matcher.to_owned(), attribution: method.clone() }
-        let i = programs.series.index_of_opt(key) ?? programs.series.len()
+        let i = programs.series.find(std.Hash.hash(stage.digest), { k =>
+            k.sha256 == stage.digest && k.stage == stage.stage && k.fnv == stage.fnv &&
+                k.matcher == stage.matcher && k.tag == tag && k.attribution == method
+        }) ?? programs.series.len()
         if i == programs.series.len() {
+            let key = PassShaderKey { tag: tag.to_owned(), stage: stage.stage.to_owned(), sha256: stage.digest.to_owned(),
+                fnv: stage.fnv.to_owned(), matcher: stage.matcher.to_owned(), attribution: method.clone() }
             programs.series.insert(move key, ShaderSeries { times: Vec.filled(programs.count, 0.0) })
         }
         let rows = programs.series.values_view_mut()
@@ -663,14 +753,13 @@ priv fn Programs.hotlists(mut programs: Programs, passes: Map<str, Map<str, f64>
     for i in 0..programs.series.len() {
         let key = programs.series.keys_view()[i].clone()
         let rows = programs.series.values_view_mut()
-        let stats = profile_stats(mut rows[i].times, "us")
-        let mean = stats.lookup("mean_us") ?? 0.0
+        let (mean, median) = sort_mean_median(mut rows[i].times)
         let total = if passes.get_view(key.tag) is .Some(p) { p.lookup("mean_us") ?? 0.0 } else { 0.0 }
         lists.push_entry(move key.tag, PassShaderHotspot {
             stage: move key.stage, sha256: move key.sha256, fnv: move key.fnv,
             matcher: move key.matcher, attribution: move key.attribution,
             draws: rows[i].draws, draws_per_frame: rows[i].draws.to_f64() / programs.count.to_f64(),
-            dispatches: rows[i].dispatches, mean_us: mean, median_us: stats.lookup("median_us") ?? 0.0,
+            dispatches: rows[i].dispatches, mean_us: mean, median_us: median,
             pct_of_pass: if total > 0.0 { 100.0 * mean / total } else { 0.0 },
         })
     }
@@ -688,9 +777,8 @@ priv fn Programs.hotlists(mut programs: Programs, passes: Map<str, Map<str, f64>
 priv fn Programs.add(mut programs: Programs, s: ShaderUse, tag: view str, method: str, us: f64) {
     programs.record_stages(s, tag, method, us)
     let key = (tag.to_owned(), s.pipeline, method.clone())
-    let i = programs.ids.lookup(key) ?? programs.rows.len()
+    let i = programs.ids.ensure(move key, ())
     if i == programs.rows.len() {
-        programs.ids.insert(move key, i)
         let row = s.clone()
         row.event = .None
         row.frame = .None
@@ -716,18 +804,16 @@ priv fn pass_add(mut times: Map<str, f64>, tag: view str, us: f64) {
 }
 
 priv fn attribute_scope(index: ProfileIndex, e: ProfileEvent, uses: [view ShaderUse], tag: str,
-    mut times: Map<str, f64>, mut programs: Programs) {
-    let measured = Map.new<u64, MeasuredDraw>()
+    mut times: Map<str, f64>, mut programs: Programs, mut measured: Map<u64, MeasuredDraw>) {
+    measured.clear()
     if index.children.get_view(e.event) is .Some(children) {
         for child in children.view_of() {
             if child.available == 0 { continue }
-            if index.uses.get_view(child.event) is .Some(rows) {
-                for row in rows.view_of() {
-                    let i = measured.ensure(row.pipeline, MeasuredDraw {})
-                    let values = measured.values_view_mut()
-                    values[i].us += child.gpu_us
-                    values[i].count += row.draws
-                }
+            for row in index.event_uses(child.event) {
+                let i = measured.ensure(row.pipeline, MeasuredDraw {})
+                let values = measured.values_view_mut()
+                values[i].us += child.gpu_us
+                values[i].count += row.draws
             }
         }
     }
@@ -787,10 +873,10 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
     let ordinal = 0u64
     let previous = ""
     let barriers = 0u64
-    let empty = Vec.new<view ShaderUse>()
+    let measured = Map.new<u64, MeasuredDraw>()
     for e in events {
         if stock && e.op == "render" { ordinal += 1 }
-        let uses = if index.uses.get_view(e.event) is .Some(rows) { rows.view_of() } else { empty.view_of() }
+        let uses = index.event_uses(e.event)
         let tag = classify_pass_with_screen(e, uses, scene, screen, previous, ordinal)
         if tag != "Other" && tag != "Barriers" && tag != "Gaps" { previous = tag.clone() }
         barriers += e.barriers ?? (if e.op == "barrier" { 1 } else { 0 })
@@ -799,7 +885,7 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
             let start = tick_delta(tick, anchor, e.bits).to_f64() * period / 1000.0
             spans.push(GpuSpan { start, end: start + e.gpu_us, main: e.op == "render" || e.op == "dispatch" })
         }
-        attribute_scope(index, e, uses, tag, mut times, mut programs)
+        attribute_scope(index, e, uses, tag, mut times, mut programs, mut measured)
     }
     pass_add(mut times, "Gaps", gpu_gaps(mut spans))
     let whole = 0.0
@@ -820,11 +906,8 @@ pub fn analyze_profile(data: ProfileData) -> ProfileAnalysis fails { DevError } 
         uses: Map.with_capacity(std.num.min(data.events.len(), data.shaders.len())),
         children: Map.new(), work: Map.with_capacity(std.num.min(count, data.events.len())),
     }
+    index.group_shaders(data.shaders)
     let minimum = std.u64.MAX
-    for s in data.shaders {
-        let use_row: view ShaderUse = s
-        index.uses.push_entry(s.event ?? 0, use_row)
-    }
     for e in data.events {
         let ev: view ProfileEvent = e
         if e.available == 0 { valid = false }
