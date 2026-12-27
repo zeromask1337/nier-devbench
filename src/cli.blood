@@ -147,6 +147,13 @@ priv enum DevCommand {
         capture: bool
         @cli.Command(default: "15") warmup: f64
     }
+    /// Run a local JSON plan in order, checkpointing verified A/B/B/A blocks
+    Queue {
+        @cli.Command(help: "Local queue name under DevBench state") name: str
+        @cli.Command(value_name: "FILE") plan: str
+        @cli.Command(help: "Verify and continue an existing queue") resume: bool
+        @cli.Command(conflicts: "resume", help: "Preview all jobs without creating state or launching Steam") dry_run: bool
+    }
     /// Compare two benchmark runs or an ABBA summary
     Compare {
         @cli.Command(positional: true) run_a: str
@@ -813,19 +820,21 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     start: (mut SessionManager, str, StartOptions) -> Result<SessionInfo, DevError>,
     collect: (SessionInfo, Option<str>, Option<TimingReservation>, mut RunSummary) -> Result<(), DevError>,
     stop: (mut SessionManager) -> Result<(), DevError>,
-    release_steam: (bool) -> Result<(), DevError>)
+    release_steam: (bool) -> Result<(), DevError>, reserved: Option<view Option<TimingReservation>> = .None)
     -> (str, Option<CompareReport>) needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
     for id in plan.locations {
         validate_benchmark_location(id, catalog)?
     }
-    // Reserve once before checking load. All sessions borrow the same lock,
-    // including across launches and teardown between ABBA arms.
-    let timing: Option<TimingReservation> = if plan.command == "vvl" {
+    // A queue lends its existing reservation across blocks. Standalone runs
+    // own their lock across all launches and teardown between arms.
+    let owned: Option<TimingReservation> = if plan.command == "vvl" || reserved.is_some() {
         .None
     } else {
         .Some(GpuGate.new()?.reserve()?)
     }
-    defer close_timing_reservation(move timing)
+    defer close_timing_reservation(move owned)
+    let timing: view Option<TimingReservation> = if reserved is .Some(lease) { lease } else { owned }
+    if timing.is_none() && plan.command != "vvl" { fail runtime_err("Missing benchmark reservation") }
     if timing.is_some() { preflight()? }
     std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
     let summary = RunSummary { command: plan.command.clone() }
@@ -938,6 +947,20 @@ priv fn cli_paths() -> RunnerPaths needs { std.sys.Fs } {
     paths
 }
 
+priv fn run_live_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths,
+    reserved: Option<view Option<TimingReservation>> = .None) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
+            SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
+    let (path, comparison) = run_benchmark(plan, catalog, paths,
+        { => try check_benchmark_load() },
+        { mut manager, build, opts => try manager.start(build, opts) },
+        { session, arm, timing, mut summary => try live_windows(session, arm, plan, catalog, timing, mut summary) },
+        { mut manager => try stop_benchmark(mut manager) },
+        { keep => try release_steam_scope(keep) }, reserved)?
+    if comparison is .Some(report) { std.sys.Stdio.eprintln(format_compare_report(report)) }
+    path
+}
+
 priv fn dispatch(cmd: DevCommand) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
@@ -969,15 +992,10 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 for id in plan.locations { validate_benchmark_location(id, catalog)? }
                 return benchmark_workload(plan)?
             }
-            let (path, comparison) = run_benchmark(plan, catalog, paths,
-                { => try check_benchmark_load() },
-                { mut manager, build, opts => try manager.start(build, opts) },
-                { session, arm, timing, mut summary => try live_windows(session, arm, plan, catalog, timing, mut summary) },
-                { mut manager => try stop_benchmark(mut manager) },
-                { keep => try release_steam_scope(keep) })?
-            if comparison is .Some(report) { std.sys.Stdio.eprintln(format_compare_report(report)) }
-            path
+            run_live_benchmark(plan, catalog, paths)?
         },
+        .Queue { name, plan, resume, dry_run } => run_queue(name, plan, resume, dry_run, cli_paths(),
+            { block, catalog, paths, timing => try run_live_benchmark(block, catalog, paths, .Some(timing)) })?,
         .Compare { run_a, run_b, json } => compare_runs(run_a, run_b, json)?,
         .BuildNvr { src, name, dxvk, dxvk_cache, no_ccache } => {
             let tag = name.clone() ?? ""

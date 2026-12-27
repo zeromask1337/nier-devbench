@@ -57,3 +57,6 @@ window cannot serve as evidence of a successful run.
    timings out of comparisons. Check `"$DB" session status` after an
    interruption and use `"$DB" session stop` if needed. Leave the session
    record in place for cleanup and integrity verification.
+
+For planned multi-block comparisons, use the [local benchmark queue](benchmark-queue.md)
+to keep verified blocks and restart the entire interrupted block in a fresh directory.

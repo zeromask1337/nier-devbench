@@ -1,0 +1,279 @@
+namespace devbench
+
+priv const QUEUE_FIXTURE: str = r#"{
+    "version": 1, "max_sessions": 12,
+    "jobs": [
+        {"a":"stock","b":"demo","blocks":2,"locations":"desert_center","seconds":1.25,
+         "motion":"still,orbit360","capture_once":true,"opt_b":["NIER_AO=1"]},
+        {"a":"live-v31","b":"stock","locations":"flooded_city","warmup":0}
+    ]
+}"#
+
+priv fn queue_fixture(root: str) -> RunnerPaths
+    needs { std.sys.Fs, std.sys.Process, HostBridge, std.sys.Clock } fails { DevError } {
+    let paths = RunnerPaths { project: root.clone(), state_root: "$root/state", lab: "$root/lab",
+        live: "$root/live", saves: "$root/saves", exe: "$root/game.exe", exe_sha256: text_digest("fixture") }
+    fixture_file("$root/plan.json", QUEUE_FIXTURE)?
+    copy_regular(catalog_path(), "$root/$CATALOG")?
+    for path in ["game.exe", "saves/save.dat", "layers/devbench_prof.so", "layers/devbench_prof.json", "companion/xinput1_4.dll",
+                 "lab/opts/high/Graphic.ini", "lab/opts/high/SystemData.dat", "lab/opts/high/GameData.dat"] {
+        fixture_file("$root/$path", "fixture")?
+    }
+    for path in RUNTIME_FILES { fixture_file("$root/live/$path", "live")? }
+    for path in FPS_FILES { fixture_file("$root/live/$path", "live")? }
+    let stage = "$root/state/builds/demo"
+    fixture_file("$stage/run.sh", "stage")?
+    fixture_source("$root/source")?
+    let args: Vec<str> = ["build-nvr", "--src", "$root/source", "--name", "demo"]
+    let cmd = parse_command(args) catch { _ => fail value_err("Bad fixture command") }
+    let record = begin_record(cmd, args, paths)?
+    record_result(cmd, mut record, stage)?
+    record.output_sha256 = text_digest(stage)
+    let _ = save_record(record, stage, paths)?
+    paths
+}
+
+priv struct QueueTrace {
+    dirs: Vec<str> = []
+    starts: Vec<str> = []
+    stops: u64 = 0
+    releases: u64 = 0
+    interrupt: u64 = 0
+    omit_window: bool = false
+}
+
+priv fn fake_queue_windows(plan: BenchmarkPlan, session: SessionInfo, arm: Option<str>, mut summary: RunSummary)
+    needs { std.sys.Fs } fails { DevError } {
+    let stats = Measurement { fps: 60.0, seconds: 1.0, frames: 60, p99_ms: 20.0,
+        start_mono_ns: 0, end_mono_ns: 1000000000, first_frame: 1, last_frame: 61 }
+    let pre = GatePre { ok: true, reasons: [], sample: good_gpu(), competitors: [], compilers: [],
+        retryable: false, history: [] }
+    if plan.warmup > 0.0 { summary.warmup.push(WarmupReport { requested_s: plan.warmup, elapsed_s: plan.warmup }) }
+    for id in plan.locations {
+        for m in 0..plan.motions.len() {
+            let tag = "0${summary.integrity.len()}_${id}_${plan.motions[m]}"
+            let row = BenchmarkRow { stats, location: id.clone(), motion: plan.motions[m].clone(), tag: tag.clone(),
+                build: session.build.clone(), session: session.id.clone(), arm: arm.clone() }
+            if capture_motion(plan, m) {
+                fixture_file("${plan.out}/$tag.png", "still")?
+                row.capture = .Some("$tag.png")
+            }
+            let sample = validate_sample(good_gpu())
+            let attempt = GateAttempt { ok: true, pre: pre.clone(), samples: [sample.clone()], post: .Some(sample) }
+            summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: [attempt.clone()] })
+            if plan.profile {
+                summary.gpu_guard.push(GateEvidence { profile: .Some(tag), attempts: [move attempt] })
+                row.profile = .Some(ProfileAnalysis { meta: Map.new(), audit: Map.new(), frames: 24, per_frame: [],
+                    shaders: [], passes: Map.new(), gpu_ms: 10.0, non_r32_gpu_ms: 8.0, whole_frame: Map.new(),
+                    non_r32: Map.new(), barriers_per_frame: 0.0, missing: .Some(0), zero_residual_ticks: true,
+                    valid: true, sample_shading_ok: true })
+            }
+            summary.results.push(move row)
+        }
+    }
+}
+
+// Exercise the real session loop, cleanup, summary, evidence and checkpoint.
+// Only the live gate, launch, sampling and teardown operations are fakes.
+priv fn fake_queue_block(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths,
+    timing: Option<TimingReservation>, mut trace: QueueTrace) -> str
+    needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
+    assert timing.is_some() && !can_bench("", true)
+    assert plan.repeats == 1 && plan.arm_tags == ["a", "b", "b", "a"]
+    trace.dirs.push(plan.out.clone())
+    let interrupt = "session-${trace.interrupt}"
+    let omit_window = trace.omit_window
+    let stops = 0u64
+    let releases = 0u64
+    defer { trace.stops += stops; trace.releases += releases }
+    let (path, _) = run_benchmark(plan, catalog, paths,
+        { => assert !can_bench("", true); .Ok(()) },
+        { mut _manager, build, opts =>
+            assert opts.keep_steam && opts.profile && !can_bench("", true)
+            trace.starts.push(build.clone())
+            .Ok(SessionInfo { id: "session-${trace.starts.len()}", build: build.clone(), log_dir: plan.out.clone() })
+        },
+        { session, arm, lease, mut summary =>
+            assert lease.is_some() && !can_bench("", true)
+            if session.id == interrupt { .Err(runtime_err("injected interruption")) }
+            else if omit_window { .Ok(()) }
+            else { try fake_queue_windows(plan, session, arm, mut summary) }
+        },
+        { mut _manager => assert !can_bench("", true); stops += 1; .Ok(()) },
+        { keep => assert !keep && !can_bench("", true); releases += 1; .Ok(()) }, .Some(timing))?
+    assert !can_bench("", true)
+    path
+}
+
+priv fn fake_queue(paths: RunnerPaths, resume: bool, mut trace: QueueTrace, name: str = "bench", dry_run: bool = false)
+    -> str needs { std.sys.Fs, std.sys.Env, HostBridge, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { DevError } {
+    run_queue(name, "${paths.project}/plan.json", resume, dry_run, paths,
+        { plan, catalog, roots, timing => try fake_queue_block(plan, catalog, roots, timing, mut trace) })?
+}
+
+test "queue interrupts block two and resumes only whole verified blocks on fresh paths" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        let journal = "$root/state/queues/bench/journal.json"
+        let trace = QueueTrace { interrupt: 6 }
+        let .Err(e) = try fake_queue(paths, false, mut trace) else { fail runtime_err("Expected interruption") }
+        assert e.message == "injected interruption" && can_bench("", false)
+        assert trace.dirs.len() == 2 && trace.stops == 6 && trace.releases == 2
+        let first = std.json.decode<QueueJournal>(std.sys.Fs.read_text(journal)?)?.state
+        assert first.sealed.len() == 1
+        let id = first.sealed[0].evidence
+        let record = verified_record(id, "abba", .None, .Some("demo"), paths)?
+        assert record.argv.contains("--blocks=1") && record.argv.contains("--seconds=1.25")
+        assert record.argv.contains("--opt-b=NIER_AO=1") && record.artifacts.len() == 5
+        let capture = "${trace.dirs[1]}/00_desert_center_still.png"
+        assert std.sys.Fs.read_text(capture)? == "still"
+        assert (try fake_queue(paths, false, mut trace)).is_err()
+        assert fake_queue(paths, true, mut trace)? == journal
+        let done = std.json.decode<QueueJournal>(std.sys.Fs.read_text(journal)?)?.state
+        assert done.sealed.len() == 3 && done.sealed[0].evidence == id
+        assert trace.dirs.len() == 4 && trace.dirs[1] != trace.dirs[2] && std.sys.Fs.read_text(capture)? == "still"
+        assert trace.starts == ["stock", "demo", "demo", "stock", "stock", "demo",
+            "stock", "demo", "demo", "stock", "live-v31", "stock", "stock", "live-v31"]
+        assert trace.stops == 14 && trace.releases == 4
+        assert fake_queue(paths, true, mut trace)? == journal && trace.dirs.len() == 4
+        assert can_bench("", false)
+    } }
+}
+
+test "queue ignores complete but unsealed evidence and leaves interrupted session cleanup to the operator" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        fixture_file("$root/plan.json", r#"{"version":1,"max_sessions":4,"jobs":[
+            {"a":"demo","b":"demo","opt_b":["NIER_AO=0"],"locations":"flooded_city",
+             "capture":true,"profile_draws":true,"stabilize":false}]}"#)?
+        let trace = QueueTrace {}
+        let journal = fake_queue(paths, false, mut trace)?
+        let saved = std.json.decode<QueueJournal>(std.sys.Fs.read_text(journal)?)?
+        let orphan = saved.state.sealed[0].evidence.clone()
+        // Recreate a crash between a successful receipt and the atomic checkpoint.
+        saved.state.sealed.clear()
+        checkpoint(journal, saved.state)?
+        save_session(SessionInfo { id: TEST_SID }, paths)?
+        assert (try fake_queue(paths, true, mut trace)).is_err()
+        assert trace.dirs.len() == 1 && load_active_session(paths)?.is_some()
+        std.sys.Fs.remove("$root/state/sessions/active.json")?
+        assert fake_queue(paths, true, mut trace)? == journal
+        let done = std.json.decode<QueueJournal>(std.sys.Fs.read_text(journal)?)?
+        assert done.state.sealed.len() == 1 && done.state.sealed[0].evidence != orphan
+        assert trace.dirs[0] != trace.dirs[1] && trace.stops == 8
+        let record = verified_record(orphan, "abba", .None, .Some("demo"), paths)?
+        assert record.argv.contains("--profile-draws") && record.argv.contains("--no-stabilize")
+    } }
+}
+
+test "queue validates all input before launch and previews without creating state" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let paths = RunnerPaths { project: root.clone(), state_root: "$root/state" }
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        copy_regular(catalog_path(), "$root/$CATALOG")?
+        let path = "$root/plan.json"
+        let trace = QueueTrace {}
+        for bad in ["{}", "[]", QUEUE_FIXTURE.replace("12,", "8,"), QUEUE_FIXTURE.replace("blocks\":2", "blocks\":0"),
+            QUEUE_FIXTURE.replace("blocks\":2", "blocks\":65"), QUEUE_FIXTURE.replace("version\": 1", "version\": 2"),
+            QUEUE_FIXTURE.replace("demo", "../demo"), QUEUE_FIXTURE.replace("flooded_city", "unknown"),
+            QUEUE_FIXTURE.replace("NIER_AO", "NIER_BAD-KEY"), QUEUE_FIXTURE.replace("orbit360", "still"),
+            QUEUE_FIXTURE.replace("orbit360", "other"), QUEUE_FIXTURE.replace("1.25", "-1"),
+            QUEUE_FIXTURE.replace("\"warmup\":0", "\"command\":\"false\"")] {
+            fixture_file(path, bad)?
+            assert (try fake_queue(paths, false, mut trace, "preview", true)).is_err()
+        }
+        fixture_file(path, QUEUE_FIXTURE)?
+        assert (try fake_queue(paths, false, mut trace, "../bad", true)).is_err()
+        let argv = ["queue", "--plan", path.clone(), "--name", "preview", "--dry-run"].to_vec()
+        let cmd = parse_command(argv)?
+        let preview = std.json.Value.parse(run_recorded(cmd, argv)?)?
+        assert preview.get("sessions")?.as_u64() == .Some(12)
+        assert preview.get("jobs")?.at(0)?.get("captures")?.as_u64() == .Some(8)
+        let conflict: Option<DevCommand> = try parse_command("queue --plan p --name demo --dry-run --resume".split(" "))
+        assert conflict.is_none() && trace.dirs.is_empty()
+        assert !std.sys.Fs.exists("$root/state")? && !std.sys.Fs.exists("$root/lock")?
+    } } }
+}
+
+test "queue rejects contention, incomplete results and changed inputs even before the first seal" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        let journal = "$root/state/queues/bench/journal.json"
+        let trace = QueueTrace { omit_window: true }
+        let lock = BenchLock.open(true)?
+        let busy = try fake_queue(paths, false, mut trace)
+        lock.close()
+        assert busy.is_err() && trace.dirs.is_empty() && !std.sys.Fs.exists(journal)?
+        assert (try fake_queue(paths, true, mut trace)).is_err()
+        let .Err(e) = try fake_queue(paths, false, mut trace) else { fail runtime_err("Expected incomplete block") }
+        assert e.message.contains("Incomplete") && trace.stops == 4 && trace.releases == 1
+        let saved = std.sys.Fs.read_text(journal)?
+        assert std.json.decode<QueueJournal>(saved)?.state.sealed.is_empty()
+        trace.omit_window = false
+        for changed in [QUEUE_FIXTURE.replace("1.25", "2.5"), QUEUE_FIXTURE.replace("NIER_AO=1", "NIER_AO=0"),
+                        QUEUE_FIXTURE.replace("capture_once\":true", "capture_once\":false")] {
+            fixture_file("$root/plan.json", changed)?
+            assert (try fake_queue(paths, true, mut trace)).is_err()
+        }
+        fixture_file("$root/plan.json", QUEUE_FIXTURE)?
+        for file in ["state/builds/demo/run.sh", "live/bridge/bin/dxgi.dll", "lab/opts/high/Graphic.ini",
+                     "layers/devbench_prof.so", "companion/xinput1_4.dll", "game.exe", "saves/save.dat", CATALOG] {
+            let path = "$root/$file"
+            let old = std.sys.Fs.read_text(path)?
+            fixture_file(path, "$old ")?
+            assert (try fake_queue(paths, true, mut trace)).is_err()
+            fixture_file(path, old)?
+        }
+        assert std.sys.Fs.read_text(journal)? == saved && trace.dirs.len() == 1 && can_bench("", false)
+    } }
+}
+
+test "queue refuses damaged journals, swapped valid receipts and missing evidence before another launch" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        let journal = "$root/state/queues/bench/journal.json"
+        let trace = QueueTrace { interrupt: 9 }
+        assert (try fake_queue(paths, false, mut trace)).is_err()
+        let original = std.sys.Fs.read_text(journal)?
+        let saved = std.json.decode<QueueJournal>(original)?
+        assert saved.state.sealed.len() == 2 && trace.dirs.len() == 3
+        let first = saved.state.sealed[0].evidence.clone()
+        fixture_file(journal, original.replace(saved.sha256, "broken"))?
+        assert (try fake_queue(paths, true, mut trace)).is_err()
+        saved.state.sealed[0].evidence = saved.state.sealed[1].evidence.clone()
+        checkpoint(journal, saved.state)?
+        assert (try fake_queue(paths, true, mut trace)).is_err()
+        fixture_file(journal, original)?
+        for file in ["$root/state/evidence/$first.out", "$root/state/evidence/$first.json",
+                     "${trace.dirs[0]}/summary.json", "${trace.dirs[1]}/00_desert_center_still.png"] {
+            let old = std.sys.Fs.read_text(file)?
+            std.sys.Fs.remove(file)?
+            assert (try fake_queue(paths, true, mut trace)).is_err()
+            fixture_file(file, "changed")?
+            assert (try fake_queue(paths, true, mut trace)).is_err()
+            fixture_file(file, old)?
+        }
+        assert trace.dirs.len() == 3 && std.sys.Fs.read_text(journal)? == original && can_bench("", false)
+        assert fake_queue(paths, true, mut trace)? == journal && trace.dirs.len() == 4
+    } }
+}

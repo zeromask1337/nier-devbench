@@ -138,6 +138,11 @@ priv fn stage_record(build: str, paths: RunnerPaths) -> StageRecord
 
 priv fn verify_evidence(id: str, command: str, src: Option<str>, build: Option<str>, paths: RunnerPaths) -> str
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    std.json.encode_pretty(verified_record(id, command, src, build, paths)?)
+}
+
+priv fn verified_record(id: str, command: str, src: Option<str>, build: Option<str>, paths: RunnerPaths) -> CommandRecord
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     let record = load_record(id, command, paths)?
     let matched = build.is_none()
     let source = record.source.clone()
@@ -167,7 +172,7 @@ priv fn verify_evidence(id: str, command: str, src: Option<str>, build: Option<s
             fail runtime_err("Renderer source, revision or working tree differs from evidence")
         }
     }
-    std.json.encode_pretty(record)
+    record
 }
 
 priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> CommandRecord
@@ -230,7 +235,8 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     // A plan has neither results nor verified candidates. Never let a preview
     // create evidence that could be mistaken for an executed benchmark.
-    if cmd is .Verify { .. } || benchmark_preview(cmd) { return dispatch(cmd)? }
+    // The queue records each abba independently, including failed attempts.
+    if cmd is .Verify { .. } || cmd is .Queue { .. } || benchmark_preview(cmd) { return dispatch(cmd)? }
     let paths = cli_paths()
     let record = begin_record(cmd, argv, paths)?
     let expected = if record.source is .Some(snapshot) { snapshot.sha256.clone() } else { "" }
@@ -240,6 +246,12 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
         .BuildNvr { .. } | .TestNvr { .. } => record.cache = .Some(move cache),
         _ => (),
     }
+    let _ = finish_record(cmd, move record, result, paths)?
+    result?
+}
+
+priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Result<str, DevError>, paths: RunnerPaths)
+    -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostBridge, std.sys.Stdio } fails { DevError } {
     let output: view str = match result {
         .Ok(value) => { record_result(cmd, mut record, value)?; value },
         .Err(e) => e.message,
@@ -248,5 +260,5 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     record.finished_ns = std.time.wall_ns()
     let id = save_record(record, output, paths)?
     std.sys.Stdio.eprintln("DevBench evidence $id")
-    result?
+    id
 }

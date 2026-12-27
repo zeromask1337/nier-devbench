@@ -1,0 +1,303 @@
+namespace devbench
+
+// A plan describes work, never a command line. Each attempt gets its own
+// ordinary, independently verifiable one-block abba invocation.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct QueueJob {
+    a: str
+    b: str
+    blocks: u64 = 1
+    locations: str
+    motion: str = "still"
+    seconds: f64 = 10.0
+    warmup: f64 = 15.0
+    opt: Vec<str> = []
+    opt_a: Vec<str> = []
+    opt_b: Vec<str> = []
+    profile: bool = false
+    profile_draws: bool = false
+    capture: bool = false
+    capture_once: bool = false
+    stabilize: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct QueuePlan {
+    version: u64
+    max_sessions: u64
+    jobs: Vec<QueueJob>
+}
+
+priv fn queue_command(job: QueueJob, out: str) -> (DevCommand, Vec<str>) fails { DevError } {
+    let args: Vec<str> = ["abba", "--a=${job.a}", "--b=${job.b}", "--blocks=1", "--max-sessions=4",
+        "--locations=${job.locations}", "--motion=${job.motion}", "--seconds=${std.json.encode(job.seconds)}",
+        "--warmup=${std.json.encode(job.warmup)}", "--out=$out"]
+    for item in job.opt { args.push("--opt=$item") }
+    for item in job.opt_a { args.push("--opt-a=$item") }
+    for item in job.opt_b { args.push("--opt-b=$item") }
+    if job.profile { args.push("--profile") }
+    if job.profile_draws { args.push("--profile-draws") }
+    if job.capture { args.push("--capture") }
+    if job.capture_once { args.push("--capture-once") }
+    if !job.stabilize { args.push("--no-stabilize") }
+    let cmd = parse_command(args) catch {
+        cli.Usage { message, .. } => fail value_err(message),
+        e => fail e,
+    }
+    (cmd, args)
+}
+
+priv fn queue_unique(values: Vec<str>) fails { DevError } {
+    let seen = Map.new<str, bool>()
+    for value in values {
+        if seen.contains(value) { fail value_err("Duplicate queue location or motion '$value'") }
+        seen.insert(value.clone(), true)
+    }
+}
+
+// Validate the entire schedule before locking, hashing candidates or launching.
+priv fn queue_workload(plan: QueuePlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths)
+    -> (u64, str) needs { std.sys.Clock } fails { DevError } {
+    if plan.version != 1 || plan.jobs.is_empty() { fail value_err("Expected a nonempty version 1 queue") }
+    let blocks = 0u64
+    let jobs = Vec.new<std.json.Value>()
+    for job in plan.jobs {
+        if job.blocks == 0 || job.blocks > 64 - blocks {
+            fail value_err("Expected positive block counts and at most 64 blocks per queue")
+        }
+        blocks += job.blocks
+        if blocks * 4 > plan.max_sessions { fail value_err("Queue exceeds max_sessions") }
+        if !valid_build_name(job.a) || !valid_build_name(job.b) { fail value_err("Expected queue build names") }
+        if job.capture && job.capture_once { fail value_err("Choose capture or capture_once") }
+        let (cmd, _) = queue_command(job, "preview")?
+        let block = benchmark_plan(cmd, catalog, paths)?
+        for id in block.locations { validate_benchmark_location(id, catalog)? }
+        queue_unique(block.locations)?
+        queue_unique(block.motions)?
+        for options in block.arm_options {
+            for key in options.keys_view() {
+                if !renderer_key(key) || (options.get(key) ?? "").contains("\0") {
+                    fail value_err("Invalid queue renderer option $key")
+                }
+            }
+        }
+        block.repeats = job.blocks
+        let workload = benchmark_workload(block)?
+        jobs.push(std.json.Value.parse(workload) catch { e => fail json_to_dev(e) })
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("blocks", blocks)
+    w.field_u64("sessions", blocks * 4)
+    w.field("jobs", jobs)
+    w.end_object()
+    (blocks, w.finish())
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct QueueSeal {
+    attempt: str
+    evidence: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct QueueState {
+    version: u64
+    plan_sha256: str
+    inputs_sha256: str
+    sealed: Vec<QueueSeal>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct QueueJournal {
+    state: QueueState
+    sha256: str
+}
+
+priv fn checkpoint(path: str, state: QueueState) needs { std.sys.Fs } fails { DevError } {
+    let journal = QueueJournal { state: state.clone(), sha256: text_digest(std.json.encode(state)) }
+    write_json_line(path, std.json.encode_pretty(journal))?
+}
+
+priv fn load_checkpoint(path: str, expected: QueueState, blocks: u64) -> QueueState
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let json = read_evidence_text(path)?
+    let saved = std.json.decode<QueueJournal>(json) catch { e => fail json_to_dev(e) }
+    if saved.sha256 != text_digest(std.json.encode(saved.state)) || saved.state.version != expected.version ||
+        saved.state.sealed.len() > blocks { fail runtime_err("Invalid queue checkpoint $path") }
+    if saved.state.plan_sha256 != expected.plan_sha256 { fail runtime_err("Queue plan changed") }
+    if saved.state.inputs_sha256 != expected.inputs_sha256 { fail runtime_err("Queue builds or measurement inputs changed") }
+    move saved.state
+}
+
+// stage_record rehashes each staged tree against its build receipt. The two
+// built-in arms have no receipts, so bind the stock executable and the files
+// copied by copy_runtime for live-v31 explicitly.
+priv fn queue_inputs(plan: QueuePlan, paths: RunnerPaths, catalog_hash: str) -> str
+    needs { std.sys.Fs, std.sys.Env, HostBridge } fails { DevError } {
+    let stages = Map.new<str, str>()
+    for job in plan.jobs {
+        for build in [job.a.clone(), job.b.clone()] {
+            if !stages.contains(build) { stages.insert(build.clone(), stage_record(build, paths)?.evidence.clone()) }
+        }
+    }
+    if digest_file("${paths.project}/$CATALOG")? != catalog_hash { fail runtime_err("Queue catalog changed") }
+    let files: Vec<str> = [paths.exe.clone(), "${paths.project}/layers/devbench_prof.so",
+        "${paths.project}/layers/devbench_prof.json"]
+    let proxy = resolve_companion(.Auto, paths)? ?? fail value_err("Missing benchmark companion")
+    files.push(move proxy)
+    for name in ["Graphic.ini", "SystemData.dat", "GameData.dat"] { files.push("${paths.lab}/opts/high/$name") }
+    if stages.contains("live-v31") {
+        for name in RUNTIME_FILES { files.push("${paths.live}/$name") }
+        for name in FPS_FILES { files.push("${paths.live}/$name") }
+    }
+    let hashes: Vec<str> = [std.json.encode(stages), catalog_hash.clone(), tree_digest(paths.saves, false)?]
+    for file in files { hashes.push(digest_file(file)?) }
+    text_digest(std.json.encode(hashes))
+}
+
+priv fn queue_gate_ok(gate: GateEvidence, tag: str, profile: bool) -> bool {
+    if gate.attempts.is_empty() || gate.profile.is_some() != profile || gate.tag.is_some() == profile { return false }
+    if (gate.profile ?? gate.tag ?? "") != tag { return false }
+    let last = gate.attempts[gate.attempts.len() - 1]
+    let .Some(post) = last.post else { return false }
+    if !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
+    for sample in last.samples { if !sample.ok { return false } }
+    true
+}
+
+// The benchmark writer emits one timing gate, then an optional profile gate,
+// for each row in arm/location/motion order. A successful process alone is
+// insufficient if the expected independent sessions or windows are missing.
+priv fn validate_queue_block(block: BenchmarkPlan, output: str) -> Vec<str>
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let bad = runtime_err("Incomplete or incompatible A/B/B/A block at ${block.out}")
+    if output != "${block.out}/summary.json" { fail bad }
+    let contents = read_evidence_text(output)?
+    let summary = std.json.decode<RunSummary>(contents) catch { e => fail json_to_dev(e) }
+    let rows = 4 * block.locations.len() * block.motions.len()
+    if summary.command != "abba" || summary.integrity.len() != 4 || summary.results.len() != rows ||
+        summary.gpu_guard.len() != rows * (if block.profile { 2 } else { 1 }) ||
+        summary.warmup.len() != (if block.warmup > 0.0 { 4 } else { 0 }) { fail bad }
+    let sessions = Vec.new<str>()
+    let files = Vec.new<str>()
+    let index = 0u64
+    let gate = 0u64
+    for arm in 0..4u64 {
+        let check = summary.integrity[arm]
+        if check.protected_paths != "verified" || check.session.is_empty() || sessions.contains(check.session) { fail bad }
+        if block.warmup > 0.0 && summary.warmup[arm].requested_s != block.warmup { fail bad }
+        sessions.push(check.session.clone())
+        for id in block.locations {
+            for m in 0..block.motions.len() {
+                let row = summary.results[index]
+                let tag = "0${arm}_${id}_${block.motions[m]}"
+                if (row.arm ?? "") != block.arm_tags[arm] || row.build != block.builds[arm] || row.session != check.session ||
+                    row.location != id || row.motion != block.motions[m] || row.tag != tag ||
+                    row.stats.frames == 0 || row.stats.fps <= 0.0 || row.stats.seconds <= 0.0 ||
+                    row.profile.is_some() != block.profile || row.capture.is_some() != capture_motion(block, m) { fail bad }
+                if row.profile is .Some(profile) && !profile.valid { fail bad }
+                if row.capture is .Some(name) {
+                    if name != "$tag.png" { fail bad }
+                    files.push("${block.out}/$name")
+                }
+                if !queue_gate_ok(summary.gpu_guard[gate], tag, false) { fail bad }
+                gate += 1
+                if block.profile {
+                    if !queue_gate_ok(summary.gpu_guard[gate], tag, true) { fail bad }
+                    gate += 1
+                }
+                index += 1
+            }
+        }
+    }
+    files
+}
+
+priv fn verify_block(id: str, argv: Vec<str>, block: BenchmarkPlan, paths: RunnerPaths)
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    let record = verified_record(id, "abba", .None, .None, paths)?
+    let summary = "${block.out}/summary.json"
+    if record.argv != argv || record.stages.len() != 2 || record.stages[0].name != block.builds[0] ||
+        record.stages[1].name != block.builds[1] || !record.artifacts.contains(summary) ||
+        record.output_sha256 != text_digest(summary) { fail runtime_err("Wrong evidence for queue block $id") }
+    for capture in validate_queue_block(block, summary)? {
+        if !record.artifacts.contains(capture) { fail runtime_err("Missing capture in queue evidence $id") }
+    }
+}
+
+@inline
+priv fn run_queue(name: str, path: str, resume: bool, dry_run: bool, paths: RunnerPaths,
+    execute: (BenchmarkPlan, Map<str, LocationSpec>, RunnerPaths, Option<TimingReservation>) -> Result<str, DevError>)
+    -> str needs { std.sys.Fs, std.sys.Env, HostBridge, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { DevError } {
+    if !valid_build_name(name) { fail value_err("Expected a single, non-hidden queue name") }
+    let file = host_stat(path)?
+    if file.is_file == 0 || file.size > 65536 { fail value_err("Expected a regular queue plan up to 64 KiB") }
+    let json = std.sys.Fs.read_text(path) catch { _ => fail io_err("Cannot read queue plan $path") }
+    let plan = std.json.decode<QueuePlan>(json) catch { e => fail json_to_dev(e) }
+    let catalog_path = "${paths.project}/$CATALOG"
+    let catalog_hash = digest_file(catalog_path)?
+    let catalog = load_locations(catalog_path)?
+    let (blocks, preview) = queue_workload(plan, catalog, paths)?
+    if dry_run { return preview }
+    let timing: Option<TimingReservation> = .Some(GpuGate.new()?.reserve()?)
+    defer close_timing_reservation(move timing)
+    let dir = "${paths.state_root}/queues/$name"
+    let journal = "$dir/journal.json"
+    let state = QueueState { version: 1, plan_sha256: text_digest(std.json.encode(plan)),
+        inputs_sha256: queue_inputs(plan, paths, catalog_hash)?, sealed: [] }
+    if resume {
+        state = load_checkpoint(journal, state, blocks)?
+    } else {
+        let _ = state_dir(paths.state_root, ["queues"])?
+        if host_stat(dir)?.exists != 0 { fail value_err("Queue $name already exists. Use --resume or a new name.") }
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail io_to_dev(e) }
+        checkpoint(journal, state)?
+    }
+    let index = 0u64
+    for job in plan.jobs {
+        for _ in 0..job.blocks {
+            let sealed = index < state.sealed.len()
+            let prefix = "block-${index + 1}-"
+            let attempt = if sealed { state.sealed[index].attempt.clone() } else { "$prefix${uuid_hex()?}" }
+            if !valid_build_name(attempt) || !attempt.starts_with(prefix) { fail value_err("Invalid queue attempt") }
+            let out = "$dir/$attempt"
+            let (cmd, argv) = queue_command(job, out)?
+            let block = benchmark_plan(cmd, catalog, paths)?
+            if sealed {
+                verify_block(state.sealed[index].evidence, argv, block, paths)?
+            } else {
+                if load_active_session(paths)?.is_some() {
+                    fail runtime_err("An active or interrupted session owns the prefix. Stop it before resuming the queue.")
+                }
+                let record = begin_record(cmd, argv, paths)?
+                std.sys.Stdio.eprintln("Queue $name block ${index + 1}/$blocks at $out")
+                std.sys.Fs.create_dir_mode(out, 0o700) catch { e => fail io_to_dev(e) }
+                let result = try {
+                    let output = execute(block, catalog, paths, timing)?
+                    for file in validate_queue_block(block, output)? {
+                        if !safe_absolute(file)? { fail value_err("Unsafe queue capture $file") }
+                        record_artifact(mut record, file)?
+                    }
+                    if queue_inputs(plan, paths, catalog_hash)? != state.inputs_sha256 {
+                        fail runtime_err("Queue builds or measurement inputs changed during block")
+                    }
+                    output
+                }
+                let id = finish_record(cmd, move record, result, paths)?
+                let _ = result?
+                verify_block(id, argv, block, paths)?
+                state.sealed.push(QueueSeal { attempt, evidence: id })
+                checkpoint(journal, state)?
+            }
+            index += 1
+        }
+    }
+    journal
+}
