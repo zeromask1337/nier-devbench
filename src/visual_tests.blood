@@ -179,3 +179,44 @@ test "visual dimensions with long comments and RGB comparison ignores alpha" {
         assert r.crops[0].x == 0 && r.crops[0].y == 0
     }
 }
+
+test "visual RGB deltas include the partial vector and render opaque crops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = visual_fixture(3, 3, 0x00000000)
+        let b = visual_fixture(3, 3, 0xff000000)
+        let deltas = [0u8, 2, 3, 7, 8, 9, 10, 16, 255]
+        for i in 0..9u64 {
+            let at = i * 4 + i % 3
+            if i % 2 == 0 { a.pixels[at] = deltas[i] } else { b.pixels[at] = deltas[i] }
+        }
+        let ap = dir.join("a.png")?
+        let bp = dir.join("b.png")?
+        visual_save(ap, a)?
+        visual_save(bp, b)?
+        let r = compare_images(ap, bp, dir.path(), ComparisonOptions { num_crops: 1 })?
+        assert r.max_delta == 255 && r.mae_rgb == 310.0 / 27.0
+        assert r.rmse_rgb == std.f64.sqrt(65588.0 / 27.0)
+        assert r.pct_diff_gt_2 == 700.0 / 9.0 && r.pct_diff_gt_8 == 400.0 / 9.0
+        let crop = visual_load(dir.join(r.crops[0].path)?)?
+        for i in 0..9u64 {
+            let at = ((BAR_HEIGHT.to_u64() + (i / 3) * 2) * 18 + (i % 3) * 2) * 4
+            assert std.bytes.load_u32_le(crop.pixels, at) == (std.bytes.load_u32_le(a.pixels, i * 4) | 0xff000000)
+            assert std.bytes.load_u32_le(crop.pixels, at + 24) == std.bytes.load_u32_le(b.pixels, i * 4)
+            assert std.bytes.load_u32_le(crop.pixels, at + 48) == heat_color(deltas[i].to_u64())
+        }
+    }
+}
+
+test "visual Lanczos partial vectors and row tiles match the scalar filter" {
+    let source = visual_fixture(41, 19, 0)
+    for i in 0..source.pixels.len() { source.pixels[i] = (i * 97 + i / 23 * 31 + 21).to_u8() }
+    let resized = visual_resize(source, 5, 3)?
+    let expected = [
+        0xff867971u32, 0xff7e8887, 0xff817981, 0xff848378, 0xff6c7c8e,
+        0xff846c78, 0xff84877f, 0xff7e7b84, 0xff898079, 0xff728192,
+        0xff826c7e, 0xff7e867f, 0xff757a83, 0xff878274, 0xff6e8895,
+    ]
+    for i in 0..15u64 { assert std.bytes.load_u32_le(resized, i * 4) == expected[i] }
+}
