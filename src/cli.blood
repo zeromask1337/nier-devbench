@@ -848,7 +848,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     start: (mut SessionManager, str, StartOptions) -> Result<SessionInfo, DevError>,
     collect: (SessionInfo, Option<str>, Option<TimingReservation>, mut RunSummary) -> Result<(), DevError>,
     stop: (mut SessionManager) -> Result<(), DevError>,
-    release_steam: (bool) -> Result<(), DevError>)
+    release_steam: (bool) -> Result<(), DevError>, reserved: Option<view Option<TimingReservation>> = .None)
     -> (str, Option<CompareReport>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, HostBridge } fails { DevError } {
     for id in plan.locations {
         validate_benchmark_location(id, catalog)?
@@ -859,18 +859,23 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
         if plan.command != "sweep" || !plan.profile { fail value_err("Expected a profiled sweep") }
         summary.fps_comparable = .Some(false)
     }
+    // A caller can already own the reservation. Time only work done here.
+    let preflight_start = std.sys.Clock.now()
     // Reserve once before checking load. All sessions borrow the same lock,
     // including across launches and teardown between ABBA arms.
-    let timing: Option<TimingReservation> = if plan.command == "vvl" {
+    let owned: Option<TimingReservation> = if plan.command == "vvl" || reserved.is_some() {
         .None
     } else {
-        summary.phase_timing.begin("reservation")
         let gate = GpuGate.new()?.reserve()?
-        summary.phase_timing.end()
+        summary.phase_timing.record("reservation", preflight_start, std.sys.Clock.now())
+        preflight_start = std.sys.Clock.now()
         .Some(gate)
     }
-    defer close_timing_reservation(move timing)
-    if timing.is_some() { summary.phase_timing.during("preflight") { => preflight()? }? }
+    defer close_timing_reservation(move owned)
+    let timing: view Option<TimingReservation> = if reserved is .Some(lease) { lease } else { owned }
+    if timing.is_none() && plan.command != "vvl" { fail runtime_err("Missing benchmark reservation") }
+    if timing.is_some() { preflight()? }
+    if timing.is_some() { summary.phase_timing.record("preflight", preflight_start, std.sys.Clock.now()) }
     std.sys.Fs.make_dir_all(plan.out) catch { e => fail io_to_dev(e) }
     errdefer {
         summary.phase_timing.finish("failed")

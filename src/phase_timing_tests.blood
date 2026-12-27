@@ -124,6 +124,33 @@ test "phase timing checkpoints before collection and keeps the primary failure t
     }
 }
 
+test "phase timing accounts for preflight without reacquiring a caller's reservation" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let lock = tmp.join("lock")?
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
+            let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [], out: "/run" }
+            {
+                let timing: Option<TimingReservation> = .Some(GpuGate.new()?.reserve()?)
+                defer close_timing_reservation(move timing)
+                let (path, _) = run_benchmark(plan, Map.new<str, LocationSpec>(), RunnerPaths {},
+                    { => std.sys.Clock.sleep(std.time.millis(75)); .Ok(()) },
+                    { mut _m, _build, _opts => .Ok(SessionInfo { id: "mock", build: "stock", log_dir: "/logs" }) },
+                    { _session, _arm, gate, mut _summary => assert gate.is_some() && !can_bench(lock, true); .Ok(()) },
+                    { mut _manager => .Ok(()) }, { _keep => .Ok(()) }, .Some(timing))?
+                assert !can_bench(lock, true)
+                let trace = std.json.decode<RunSummary>(std.sys.Fs.read_text(path)?)?.phase_timing
+                assert_reconciled(trace)?
+                assert !trace.exclusive_ns.contains("reservation")
+                assert trace.exclusive_ns.get("preflight")? == 75000000
+            }
+            assert can_bench(lock, true)
+        }
+    }
+}
+
 test "phase timing uses the actual presentation window and separates a late log flush" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
