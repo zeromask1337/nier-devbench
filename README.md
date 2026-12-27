@@ -1,4 +1,8 @@
-# NieR DevBench
+<p align="center">
+  <img src="assets/nier-devbench.png" width="160" height="160" alt="DevBench robot holding a red Supreme pipe wrench">
+</p>
+
+<h1 align="center">NieR DevBench</h1>
 
 Persistent multi-location switching, deterministic camera & scripted motion control, zero-residual Vulkan GPU profiling, multi-zone shader-coverage discovery, locked-camera visual diffs, and isolated benchmarking workbench for **NieR:Automata** and **NieR Vulkan Renderer (NVR)**.
 
