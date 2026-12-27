@@ -988,6 +988,8 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 .Status => std.json.encode(manager.status()?),
             }
         },
+        .Queue { name, plan, resume, dry_run } => run_queue(name, plan, resume, dry_run, cli_paths(),
+            { block, catalog, paths, timing => try run_live_benchmark(block, catalog, paths, .Some(timing)) })?,
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } => {
             let catalog = load_locations()?
             let paths = cli_paths()
@@ -998,8 +1000,6 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             }
             run_live_benchmark(plan, catalog, paths)?
         },
-        .Queue { name, plan, resume, dry_run } => run_queue(name, plan, resume, dry_run, cli_paths(),
-            { block, catalog, paths, timing => try run_live_benchmark(block, catalog, paths, .Some(timing)) })?,
         .Compare { run_a, run_b, json } => compare_runs(run_a, run_b, json)?,
         .BuildNvr { src, name, dxvk, dxvk_cache, no_ccache } => {
             let tag = name.clone() ?? ""
