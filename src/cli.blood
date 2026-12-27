@@ -180,6 +180,8 @@ priv enum DevCommand {
         src: Option<str>
         build: Option<str>
     }
+    /// Search local command receipts and compare compatible sweeps offline
+    History { query: HistoryQuery }
     /// Generate an offline HTML report
     Report { @cli.Command(positional: true) run_dir: str, out: Option<str> }
     /// Compare screenshots and render 2× crops
@@ -996,6 +998,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
         .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths())?,
+        .History { query } => history(query, cli_paths())?,
         .Report { run_dir, out } => generate_html_report(run_dir, out)?,
         .Diff { png_a, png_b, out, label_a, label_b, crop_size, num_crops, metrics_only } =>
             comparison_to_json(compare_images(png_a, png_b, out, ComparisonOptions {
