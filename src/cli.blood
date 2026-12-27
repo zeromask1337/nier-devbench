@@ -45,6 +45,13 @@ priv enum SessionAction { Start, Stop, Status }
 
 @derive(cli.Command)
 priv enum AnalysisCommand {
+    /// Qualify location and motion stability from verified same-build controls
+    Qualify {
+        @cli.Command(value_name: "sweep|abba") command: str
+        @cli.Command(positional: true, value_name: "EVIDENCE_ID") controls: Vec<str>
+        policy: QualificationPolicy
+        @cli.Command(help: "Exit unsuccessfully unless every requested scenario qualifies") strict: bool
+    }
     /// Check saved observer windows and optionally resample A/B pairs
     Paired {
         src: str
@@ -252,6 +259,7 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
             }
             for mode in timing.motion.split(",") { check_motion(mode)? }
         },
+        .Analyze(.Qualify { command, controls, policy, .. }) => validate_qualification(command, controls, policy)?,
         .Analyze(.Discover { profiles, prof_dir, .. }) => {
             if profiles.is_empty() && prof_dir.is_none() { fail value_err("Expected LOCATION=PATH or --prof-dir DIR") }
             for item in profiles {
@@ -288,8 +296,18 @@ priv fn legacy_reader(src: str, tool: str, args: Vec<str>) -> str
 }
 
 priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, HostBridge }
+    fails { DevError } {
     match cmd {
+        .Qualify { command, controls, policy, strict } => {
+            let report = qualify_controls(command, controls, policy, RunnerPaths { state_root: state_root.clone() })?
+            let json = std.json.encode_pretty(report)
+            if strict && !report.eligible {
+                std.sys.Stdio.write_out("$json\n") catch { e => fail io_to_dev(e) }
+                fail runtime_err("Qualification denied. See the reasons for each ineligible scenario.")
+            }
+            json
+        },
         .Paired { src, directory, before, after, start, stop } => {
             let args: Vec<str> = [host_realpath(directory)?]
             if before.is_some() != after.is_some() { fail value_err("Supply both --before and --after") }

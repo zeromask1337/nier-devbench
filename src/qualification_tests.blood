@@ -1,0 +1,286 @@
+namespace devbench
+
+// All build, command and summary data lives in the test's private directory.
+priv fn qualification_stage(root: str) -> RunnerPaths needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let paths = RunnerPaths { state_root: "$root/state" }
+    let stage = "$root/state/builds/control"
+    fixture_file("$stage/payload", "fixture")?
+    let record = CommandRecord { argv: ["build-nvr", "--src", "fixture", "--name", "control"],
+        cwd: root.clone(), started_ns: 1, finished_ns: 2, exit_code: 0,
+        source: .Some(SourceRecord { root: "$root/fixture", revision: "synthetic", changes: "", sha256: text_digest("fixture") }),
+        stage_path: stage.clone(), stage_sha256: tree_digest(stage, false)?, output_sha256: text_digest(stage) }
+    let _ = save_record(record, stage, paths)?
+    paths
+}
+
+priv const QUALIFY_SWEEP: str = "sweep --build control --locations desert_center"
+priv const QUALIFY_ABBA: str = "abba --a control --b control --warmup 0 --locations desert_center"
+
+priv fn qualification_fixture(seed: u64, blocks: u64 = 0, grid: bool = false) -> RunSummary {
+    let summary = RunSummary { command: if blocks > 0 { "abba" } else { "sweep" } }
+    let gate = validate_sample(good_gpu())
+    let pre = GatePre { ok: true, reasons: [], sample: gate.sample, competitors: [], compilers: [],
+        retryable: false, history: [gate.clone()] }
+    let arms = ["a", "b", "b", "a"]
+    let locations: Vec<str> = if grid { ["desert_center", "forest_kingdom"] } else { ["desert_center"] }
+    let motions: Vec<str> = if grid { ["still", "orbit360"] } else { ["still"] }
+    let launches = if blocks > 0 { blocks * 4 } else { 1u64 }
+    for i in 0..launches {
+        let session = text_digest("session-$seed-$i")[0..32].clone()
+        let prefix = if i < 10 { "0$i" } else { "$i" }
+        summary.integrity.push(IntegrityCheck { session: session.clone() })
+        let arm: Option<str> = if blocks > 0 { .Some(arms[i % 4].clone()) } else { .None }
+        let start = 1i64
+        for location in locations {
+            for motion in motions {
+                let tag = "${prefix}_${location}_$motion"
+                let stats = Measurement { fps: 100.0, seconds: 10.0, frames: 1000, p99_ms: 11.0,
+                    first_frame: 10, last_frame: 1010, start_mono_ns: start, end_mono_ns: start + 10000000000 }
+                start += 11000000000
+                summary.results.push(BenchmarkRow { stats, location: location.clone(), motion: motion.clone(),
+                    build: "control", tag: tag.clone(), session: session.clone(), arm: arm.clone() })
+                summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: [
+                    GateAttempt { ok: false, pre: GatePre { ok: false, ..pre.clone() }, retryable: .Some(true) },
+                    GateAttempt { ok: true, pre: pre.clone(), samples: [gate.clone()], post: .Some(gate.clone()) },
+                ] })
+            }
+        }
+    }
+    summary
+}
+
+priv fn save_control(paths: RunnerPaths, directory: str, line: str, json: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostBridge } fails { DevError } {
+    let argv = "$line --out $directory".split(" ")
+    let cmd = parse_command(argv) catch { _ => fail value_err("Bad fixture command") }
+    let record = begin_record(cmd, argv, paths)?
+    let output = "$directory/summary.json"
+    let path = "${paths.state_root}/$output"
+    record.cwd = paths.state_root.clone()
+    fixture_file(path, json)?
+    record_artifact(mut record, path)?
+    record.output_sha256 = text_digest(output)
+    record.exit_code = 0
+    record.finished_ns = std.time.wall_ns()
+    save_record(record, output, paths)?
+}
+
+priv fn run_qualification(paths: RunnerPaths, args: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, HostBridge }
+    fails { DevError } {
+    let cmd = parse_command("analyze qualify $args".split(" ")) catch { _ => fail value_err("Invalid qualification request") }
+    let .Analyze(action) = cmd else { fail value_err("Expected analysis") }
+    analyze_saved(action, paths.state_root)?
+}
+
+test "qualification requires unique evidence, known timing command and finite thresholds" {
+    let id = "a".repeat(64)
+    for args in ["--command sweep", "--command sweep summary.json", "--command vvl $id",
+        "--command sweep $id $id", "--command sweep --min-repeats 1 $id",
+        "--command sweep --max-fps-spread-pct=nan $id", "--command abba --max-p99-spread-ms=-1 $id",
+        "--command sweep --budget-ms 0 $id", "--command sweep --budget-ms=inf $id"] {
+        let cmd: Option<DevCommand> = try parse_command("analyze qualify $args".split(" "))
+        assert cmd.is_none()
+    }
+}
+
+test "qualification counts sweeps once, applies inclusive noise and budget limits, and gates promotion" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = qualification_stage(tmp.path())?
+        let first = save_control(paths, "one", "$QUALIFY_SWEEP --opt NIER_A=2 --opt NIER_B=3",
+            std.json.encode(qualification_fixture(1)))?
+        let second = qualification_fixture(2)
+        second.results[0].stats.fps = 103.0
+        second.results[0].stats.frames = 1030
+        second.results[0].stats.last_frame = 1040
+        second.results[0].stats.p99_ms = 12.0
+        let other = save_control(paths, "two", "$QUALIFY_SWEEP --opt NIER_B=3 --opt NIER_A=1 --opt NIER_A=2",
+            std.json.encode(second))?
+        let sparse = std.json.decode<QualificationReport>(run_qualification(paths, "--command sweep $first")?)?
+        assert !sparse.eligible && sparse.policy.min_repeats == 3 && sparse.scenarios[0].repeats == 1
+        assert sparse.scenarios[0].status == "insufficient" && sparse.scenarios[0].reasons == ["too_few_repeats"]
+        let args = "--command sweep --min-repeats 2 $first $other"
+        let report = std.json.decode<QualificationReport>(run_qualification(paths, "$args --budget-ms 12 --strict")?)?
+        assert report.eligible && report.configuration.options.get("NIER_A")? == "2"
+        assert report.controls == [first.clone(), other.clone()] && report.scenarios.len() == 1
+        let cell = report.scenarios[0]
+        assert cell.status == "reliable" && cell.eligible && cell.reasons.is_empty()
+        assert cell.fps_spread_pct == 3.0 && cell.p99_spread_ms == 1.0 && cell.budget_met == .Some(true)
+        assert cell.repeats == 2 && cell.sessions == 2 && cell.scene_checks == 0
+        let legacy = std.json.decode<QualificationReport>(run_qualification(paths, "$args --require-scene")?)?
+        assert !legacy.eligible && legacy.scenarios[0].reasons == ["scene_checks_required"]
+        assert (try run_qualification(paths, "$args --budget-ms 11.99 --strict")).is_err()
+        let denial = std.json.decode<QualificationReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !denial.eligible && denial.scenarios[0].status == "reliable"
+        assert !denial.scenarios[0].eligible && denial.scenarios[0].reasons == ["p99_budget_exceeded"]
+        for limit in ["--max-fps-spread-pct 2.99", "--max-p99-spread-ms 0.99"] {
+            let unstable = std.json.decode<QualificationReport>(run_qualification(paths, "$args $limit")?)?
+            assert !unstable.eligible && unstable.scenarios[0].status == "unreliable"
+        }
+    } }
+}
+
+test "qualification separates motion, excludes combat and counts only complete A/A blocks" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = qualification_stage(tmp.path())?
+        let line = "$QUALIFY_ABBA,forest_kingdom --motion still,orbit360 --blocks 2 --opt NIER_BASE=1 --opt-a NIER_BASE=2 --opt-b NIER_BASE=2"
+        let data = qualification_fixture(1, 2, true)
+        data.results[13].stats.p99_ms = 25.0
+        let json = std.json.encode(data).replace("\"location\":", "\"scene\":{\"comparable\":true},\"location\":")
+        let id = save_control(paths, "grid", line, json)?
+        let args = "--command abba --min-repeats 2 $id"
+        let report = std.json.decode<QualificationReport>(run_qualification(paths, args)?)?
+        assert !report.eligible && report.scenarios.len() == 4
+        let still = report.scenarios[0]
+        assert still.location == "desert_center" && still.motion == "still" && still.eligible
+        assert still.repeats == 2 && still.sessions == 8 && still.scene_checks == 8
+        let orbit = report.scenarios[1]
+        assert orbit.motion == "orbit360" && orbit.status == "unreliable"
+        assert orbit.max_p99_ms == 25.0 && orbit.reasons == ["p99_spread_exceeded"]
+        for i in 2..4u64 {
+            let forest = report.scenarios[i]
+            assert forest.location == "forest_kingdom" && forest.status == "stress-only"
+            assert !forest.eligible && forest.reasons == ["combat_free_false"]
+        }
+    }
+}
+
+test "qualification keeps scene exclusions and flags incomplete observation" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = qualification_stage(tmp.path())?
+        let json = std.json.encode(qualification_fixture(1))
+        let peer = std.json.encode(qualification_fixture(2))
+        let key = "\"location\":"
+        let observed = save_control(paths, "ok", QUALIFY_SWEEP, json.replace(key, "\"scene\":{\"comparable\":true},$key"))?
+        for (fields, reason) in [
+            ("", "partial_scene_checks"), ("\"scene\":{},", "scene_unknown"),
+            ("\"scene\":{\"comparable\":false,\"reasons\":[\"camera_drift\"]},", "camera_drift"),
+        ] {
+            let other = save_control(paths, "peer", QUALIFY_SWEEP, peer.replace(key, "$fields$key"))?
+            let args = "--command sweep --min-repeats 2 $observed $other"
+            let report = std.json.decode<QualificationReport>(run_qualification(paths, args)?)?
+            let cell = report.scenarios[0]
+            assert !report.eligible && cell.status == "inconclusive" && cell.reasons.contains(reason)
+        }
+    }
+}
+
+test "qualification checks diagnostic modes and warm-up without counting them as repeats" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = qualification_stage(tmp.path())?
+        let data = qualification_fixture(1)
+        let tag = data.results[0].tag.clone()
+        data.results[0].capture = .Some("$tag.png")
+        provide { std.sys.MemFs } {
+            park_fixture()?
+            data.results[0].profile = .Some(analyze_profile(load_profile("/captures", .Some("park"))?)?)
+        }
+        data.warmup.push(WarmupReport { requested_s: 5.0, elapsed_s: 5.01, samples: 11, stabilized: true })
+        let attempts = data.gpu_guard[0].attempts.clone()
+        data.gpu_guard.push(GateEvidence { profile: .Some(tag), attempts })
+        let line = "$QUALIFY_SWEEP --warmup 5 --capture-once --profile-draws"
+        let id = save_control(paths, "timing", line, std.json.encode(data))?
+        let report = std.json.decode<QualificationReport>(run_qualification(paths, "--command sweep $id")?)?
+        assert report.configuration.profile && report.configuration.profile_draws
+        assert report.configuration.capture && report.configuration.capture_once
+        assert report.scenarios[0].repeats == 1 && report.scenarios[0].status == "insufficient"
+        data.gpu_guard[1].profile = .None
+        let wrong = save_control(paths, "missing", line, std.json.encode(data))?
+        assert (try run_qualification(paths, "--command sweep $wrong")).is_err()
+    }
+}
+
+test "qualification rejects invalid receipts, changed stages and duplicate sessions across distinct IDs" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = qualification_stage(tmp.path())?
+        let json = std.json.encode(qualification_fixture(1))
+        let a = save_control(paths, "first", QUALIFY_SWEEP, json)?
+        let b = save_control(paths, "copy", QUALIFY_SWEEP, json)?
+        assert a != b && (try run_qualification(paths, "--command sweep $a $b")).is_err()
+        assert (try run_qualification(paths, "--command abba $a")).is_err()
+        let record = load_record(a, "sweep", paths)?
+        let out = "first/summary.json"
+        record.exit_code = 1
+        let failed = save_record(record, out, paths)?
+        assert (try run_qualification(paths, "--command sweep $failed")).is_err()
+        record.exit_code = 0
+        record.stages[0].evidence = text_digest("unknown build")
+        let wrong = save_record(record, out, paths)?
+        assert (try run_qualification(paths, "--command sweep $wrong")).is_err()
+        let unbound = load_record(a, "sweep", paths)?
+        unbound.artifacts = Map.new()
+        let missing = save_record(unbound, out, paths)?
+        assert (try run_qualification(paths, "--command sweep $missing")).is_err()
+        fixture_file("${paths.state_root}/copy/summary.json", "{}")?
+        assert (try run_qualification(paths, "--command sweep $b")).is_err()
+        fixture_file("${paths.state_root}/builds/control/payload", "modified")?
+        assert (try run_qualification(paths, "--command sweep $a")).is_err()
+    }
+}
+
+test "qualification rejects mixed plans, mutable aliases, previews and A/B toggles" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = qualification_stage(tmp.path())?
+        let a = save_control(paths, "first", QUALIFY_SWEEP, std.json.encode(qualification_fixture(1)))?
+        let json = std.json.encode(qualification_fixture(2))
+        for flag in ["--opt NIER_A=2", "--warmup 1", "--seconds 5", "--profile-draws", "--capture-once",
+                     "--no-stabilize", "--keep-steam", "--dry-run", "--motion still,still"] {
+            let b = save_control(paths, "other", "$QUALIFY_SWEEP $flag", json)?
+            assert (try run_qualification(paths, "--command sweep $a $b")).is_err()
+        }
+        for build in ["stock", "live-v31"] {
+            let b = save_control(paths, "alias", QUALIFY_SWEEP.replace("control", build), json.replace("control", build))?
+            assert (try run_qualification(paths, "--command sweep $b")).is_err()
+        }
+        let mixed = "$QUALIFY_ABBA --blocks 1 --opt NIER_A=0 --opt-b NIER_A=1"
+        let id = save_control(paths, "mixed", mixed, std.json.encode(qualification_fixture(3, 1)))?
+        assert (try run_qualification(paths, "--command abba $id")).is_err()
+    }
+}
+
+test "qualification rejects incomplete A/A sessions, malformed windows and missing integrity or guard evidence" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = qualification_stage(tmp.path())?
+        let line = "$QUALIFY_ABBA --blocks 1"
+        let data = qualification_fixture(1, 1)
+        let json = std.json.encode(data)
+        let good = save_control(paths, "good", line, json)?
+        let report = std.json.decode<QualificationReport>(run_qualification(paths, "--command abba $good")?)?
+        assert !report.eligible && report.scenarios[0].repeats == 1 && report.scenarios[0].sessions == 4
+        for problem in ["partial", "duplicate", "arm", "guard", "summary", "vvl", "integrity", "p99", "fps", "duration"] {
+            let bad = data.clone()
+            match problem {
+                "partial" => { let _ = bad.results.pop()? },
+                "duplicate" => bad.results[2] = bad.results[1].clone(),
+                "arm" => bad.results[2].arm = .Some("a"),
+                "guard" => bad.gpu_guard[1].attempts[1].ok = false,
+                "summary" => bad.command = "vvl",
+                "vvl" => bad.vvl_errors = .Some(0),
+                "integrity" => bad.integrity[2].protected_paths = "unknown",
+                "p99" => bad.results[0].stats.p99_ms = 0.0,
+                "fps" => bad.results[0].stats.fps = 0.5,
+                _ => bad.results[0].stats.end_mono_ns = 100,
+            }
+            let id = save_control(paths, problem, line, std.json.encode(bad))?
+            assert (try run_qualification(paths, "--command abba $id")).is_err()
+        }
+        for required in ["protected_paths", "session", "p99_ms", "gpu_guard", "frames"] {
+            let id = save_control(paths, "missing", line, json.replace("\"$required\"", "\"lost\""))?
+            assert (try run_qualification(paths, "--command abba $id")).is_err()
+        }
+    }
+}
