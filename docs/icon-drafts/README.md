@@ -4,7 +4,7 @@
 
 [<img src="../../assets/nier-devbench.png" width="160" alt="A small machine scratching its tilted head and holding an open-ended wrench">](../../assets/nier-devbench.png)
 
-The machine keeps the head-scratching pose from the supplied photo and holds a steel wrench in its lowered hand.
+The machine scratches its head with one hand. A steel wrench fits through the original curled claw just above its foot.
 
 - [512 × 512 launcher PNG](../../assets/nier-devbench.png) with transparent padding
 - [Multi-size ICO](../../assets/nier-devbench.ico) with 16, 24, 32, 48, 64, 128 and 256 pixel images
@@ -27,13 +27,13 @@ The built-in image generation tool used the supplied photograph for the first pa
 
 ### Wrench edit
 
-> Use case: precise-object-edit. Edit the supplied transparent NieR DevBench robot app icon. Retain the exact same robot design and rendering. Make just two changes.
+> Use case: precise-object-edit. Make only two local edits to this exact transparent app icon. Treat the entire robot as a locked photograph. It is crucial that his existing LOWER HAND remain exactly where it is in exactly this curled pose, almost touching the top of the foot on the right of the image. Keep the exact original diagonal forearm, visible round wrist hinge, claw, and angular segmented pincer fingers. Keep every joint in place. The gap in that pincer is already the correct size for the tool. There is NO need to redraw, lift, turn or close the hand.
 >
-> 1. Remove the entire black rectangular display and all four ascending green bars on his belly, including the bezel and glow. Seamlessly restore the original plain, uninterrupted curved warm ivory enamel between the two existing rows of rivets. Keep both rows of rivets and the horizontal seams. Leave the torso completely unmarked.
+> First, erase the little black screen with the four green bars. Continue the surrounding plain warm ivory enamel across the belly, retaining both rows of rivets and the horizontal seams.
 >
-> 2. Put one clearly recognizable, chunky forged-steel open-ended wrench in the LOW, hanging hand on the RIGHT side of the picture. Keep his elbow low and his forearm relaxed beside his hip. Adjust just that lower wrist and pincer as needed for a convincing hold. Show the segmented fingers actually wrapped around the narrow metal handle, with the tool passing through the grip. The wrench extends out to the viewer's right at a slight upward angle, with a large, simple, open U-shaped spanner jaw fully visible in silhouette in the empty space to the right of his lower arm. Use a single solid wrench with a thick straight shaft, beveled edges, contrasting cool gunmetal steel and bright silvery highlights matching the lighting. Keep the tool easy to read at icon size, clear of the belly and feet. The hand above his head stays empty in the exact original scratching pose.
+> Second, thread the narrow shaft of ONE steel open-ended mechanic's wrench through the existing small dark gap between those curled pincer fingers just above the foot. The wrench must adapt to the existing pose. Angle the wrench across his front like a backslash: its open U-shaped jaw points diagonally UP and LEFT towards the lower-left side of his belly, the handle slopes down to the RIGHT through the pincer, ending a little beyond the claw over the right boot. The handle sits behind the near ivory fingers, which stay clearly visible in front of it. Keep the visible round wrist bolt and curled segmented pincer identical to the photo. The wrench is cool gunmetal steel with light silvery beveled edges, a slim straight shank that fits the gap, a broad, simple open jaw and a short rounded handle end. A real separate tool with believable depth. No human fist, no parallel row of knuckles, no replacement hand.
 >
-> Preserve his tilted round head, two glowing yellow-green lenses, raised arm on the left, both feet, proportions, angle of view, surface wear, warm light and lavender rim light. No other changes. Preserve the crisp polished 3D icon style. Center the complete silhouette including the wrench in a square 1:1 transparent PNG. Allow a small clear margin on all four sides so both feet, every finger and the whole wrench are fully in frame. Keep true alpha transparency around the silhouette and between the limbs. No text, no marks, no background, floor, shadow, sticker outline or other objects.
+> Everything else unchanged, especially the eye color, raised scratching gesture, blank torso, legs, lighting, viewpoint, size, silhouette and framing. Same 1:1 square PNG with true alpha transparency around the figure and through the gaps between limbs. No text, logo, ground, background or extra objects.
 
 </details>
 
