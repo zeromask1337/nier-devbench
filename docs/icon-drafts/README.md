@@ -50,3 +50,39 @@ One centered icon only, large and optically centered, about 88% of the square ca
 ```
 
 </details>
+
+## Machine Head benchmark variants
+
+These edits use [the original Machine Head](02-machine-head.png) as their reference. All three use the report’s mint accent for performance data.
+
+| 02A · Gauge Eye | 02B · Benchmark Bars | 02C · Frame Timer |
+| :---: | :---: | :---: |
+| [![Gauge Eye](02a-gauge-eye.png)](02a-gauge-eye.png) | [![Benchmark Bars](02b-benchmark-bars.png)](02b-benchmark-bars.png) | [![Frame Timer](02c-frame-timer.png)](02c-frame-timer.png) |
+| A speedometer around the right pupil | A benchmark chart in the mouth grille | A stopwatch with a frame-time graph |
+
+<details>
+<summary>Machine Head edit prompts</summary>
+
+The built-in image generation tool used the original transparent PNG as the edit target. Each brief goes between the shared opening and closing lines.
+
+#### Opening
+
+Use case: precise-object-edit. Image 1 is the actual NieR DevBench Machine Head app icon to edit. Create one refined alternate icon for computer graphics benchmarking. Preserve this exact recognizable machine, its warm ivory chipped metal shell, single diagonal charcoal stripe over the viewer's right temple, little dark metal ear bolts, quiet expression, front view, head proportions, graphic painterly shading and crisp dark silhouette. The new element should look like functional hardware built into the machine.
+
+#### 02A · Gauge Eye
+
+Change ONLY the right eye as viewed by us, the eye on the side with the dark stripe. Turn that socket into a conspicuous oversized analog performance speedometer, about 1.55 times the left eye diameter, with a matching worn graphite bezel. The black dial has a THICK arc of five or six broad mint green segments #61e3c2 sweeping over its upper perimeter from 8 to 4 o'clock, ending with one vermilion redline segment. A single vivid vermilion needle, a big sharply tapered wedge pointing diagonally up to 2 o'clock from the original glowing red pupil as its central pivot. Instantly readable classic speedometer pictogram. Extremely simple dial, no tiny ticks, no additional hands. Keep the left recessed black eye and its glowing red pupil and the original ivory four-bar mouth grille exactly intact. No other design changes.
+
+#### 02B · Benchmark Bars
+
+Preserve both of the original black eye sockets with glowing round red pupils exactly. Change ONLY the little mouth grille. Its teeth should now form a VERY CLEAR benchmark bar chart on a wider, taller matte-black inset display with rounded corners cut into the mouth area. Use a width about 42 percent of the head, and height about 20 percent. Inside, four VERY BOLD separated solid seafoam mint #61e3c2 illuminated vertical rectangular bars sit on one common baseline and increase distinctly in height from left to right, like four ascending stairs, from short to tall, 25%, 50%, 75%, 100%. The bars themselves are the mouth grille. Flat continuous bars, crisp square ends, no stripes, no grid, no lines, no axes, no tiny details. Give the inset a subtle bevel and just a hint of mint light spill to match the eyes. No other changes.
+
+#### 02C · Frame Timer
+
+Turn the whole head into a handheld benchmarking stopwatch. Keep the ivory face, the original two glowing round red pupils and separate black eye sockets, dark diagonal stripe and small side bolts. Give the head a round charcoal stopwatch rim with a few chunky warm-ivory timing indices along its upper arc. Add a prominent knurled metal stopwatch crown with a vermilion push button at 12 o'clock and a smaller angled steel reset pusher at 2 o'clock to make the silhouette instantly read as a stopwatch. Omit the neck so the shell is circular. In place of the teeth, give the mouth a wide horizontal black instrument window with ONE bold bright seafoam mint #61e3c2 frame-time line chart across it. A thick continuous polyline going left to right with a few irregular angular peaks and brief plateaus, like a real GPU profiler. No chart grid, no clock hands. Keep hardware restrained, just the two buttons, rim, eyes and graph. The entire stopwatch with both buttons must fit within the image.
+
+#### Closing
+
+Design for instant recognition at just 32px. Bold simple forms and generous separation. No letters, numbers, labels, logos or watermark. One entire standalone icon centered on a square 1:1 transparent canvas with real alpha, about 90% of the width, even clear margin, no clipping anywhere, no tile, background, floor or floating objects.
+
+</details>
