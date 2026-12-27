@@ -199,20 +199,54 @@ priv fn append_use(mut out: std.bytes.Bytes, u: BurstUse, columns: [u8] = []) fa
     out.push_byte('\n')
 }
 
+@derive(Copy, std.Json)
+priv struct AuditLayout {
+    raster_samples: u32
+    color_samples: u32
+    depth_samples: u32
+    observed_draws: u64 = 0
+    eligible_draws: u64 = 0
+    measured_draws: u64 = 0
+    unknown_draws: u64 = 0
+    violating_draws: u64 = 0
+}
+
 priv struct MsaaAudit {
+    // Keep the original fields scoped to draws touching 8x for older readers.
     draws: u64 = 0
     shaded: u64 = 0
     unknown: u64 = 0
     offenders: Set<str> = Set.new<str>()
+    layouts: Vec<AuditLayout> = []
 }
 
 priv fn audit_record(mut a: MsaaAudit, u: BurstUse) fails { std.sys.IoError } {
     // A detailed draw also appears in its parent pass. Count only the parent.
-    if u.parent != 0 || u.draws == 0 || (u.color_samples != 8 && u.depth_samples != 8 && u.samples != 8) { return }
-    a.draws += u.draws.to_u64()
-    if u.pipeline == 0 { a.unknown += u.draws.to_u64() }
+    if u.parent != 0 || u.draws == 0 { return }
+    // There are usually only a handful of layouts. Keep mixed attachments
+    // together, without allocating a key or splitting a draw across counts.
+    let i = a.layouts.find_index({ row => row.raster_samples == u.samples &&
+        row.color_samples == u.color_samples && row.depth_samples == u.depth_samples }) ?? a.layouts.len()
+    if i == a.layouts.len() {
+        a.layouts.push(AuditLayout { raster_samples: u.samples, color_samples: u.color_samples,
+                                     depth_samples: u.depth_samples })
+    }
+    let n = u.draws.to_u64()
+    a.layouts[i].observed_draws += n
+    let eligible = u.samples > 1 || u.color_samples > 1 || u.depth_samples > 1
+    if eligible { a.layouts[i].eligible_draws += n }
+    if u.pipeline == 0 || u.samples == 0 {
+        // Even eligibility is unknown without raster or MSAA attachment data.
+        a.layouts[i].unknown_draws += n
+    } else if eligible {
+        a.layouts[i].measured_draws += n
+        if u.shading != 0 || u.sample != 0 { a.layouts[i].violating_draws += n }
+    }
+    if u.color_samples != 8 && u.depth_samples != 8 && u.samples != 8 { return }
+    a.draws += n
+    if u.pipeline == 0 { a.unknown += n }
     if u.shading == 0 && u.sample == 0 { return }
-    a.shaded += u.draws.to_u64()
+    a.shaded += n
     let sha: [u8] = if u.fs.sha[0] != 0 { burst_text(u.fs.sha) } else { burst_text(u.vs.sha) }
     if !sha.is_empty() && !a.offenders.contains_bytes(sha) {
         let name = std.text.from_utf8_slice(sha) catch { _ => fail burst_error() }
@@ -229,6 +263,7 @@ priv fn audit_json(a: MsaaAudit) -> str {
     w.field_u64("sample_shading_draws", a.shaded)
     w.field_u64("unknown_draws", a.unknown)
     w.field("offenders", names)
+    w.field("sample_layouts", a.layouts)
     w.end_object()
     w.newline()
     w.finish()

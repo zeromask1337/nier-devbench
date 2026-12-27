@@ -51,7 +51,43 @@ test "burst shader CSV and audit retain offenders only once and exclude detailed
     audit_record(mut audit, u)?
     audit_record(mut audit, BurstUse { draws: 4, color_samples: 8 })?
     audit_record(mut audit, BurstUse { draws: 4, samples: 4 })?
-    assert audit_json(audit) == "{\"draws_8x\":13,\"sample_shading_draws\":9,\"unknown_draws\":4,\"offenders\":[\"$a\",\"$b\"]}\n"
+    let json = std.json.Value.parse(audit_json(audit))?
+    assert json.get("draws_8x")?.as_u64() == .Some(13)
+    assert json.get("sample_shading_draws")?.as_u64() == .Some(9)
+    assert json.get("unknown_draws")?.as_u64() == .Some(4)
+    assert std.json.encode(json.get("offenders")?) == "[\"$a\",\"$b\"]"
+    assert json.get("sample_layouts")?.len() == 4
+}
+
+test "sample layouts count parent draws once across 4x, 8x, mixed and unknown pipelines" {
+    let audit = MsaaAudit {}
+    let u = BurstUse { pipeline: 17, draws: 3, samples: 4, color_samples: 4, depth_samples: 4,
+                       shading: 1, sample: 1 }
+    audit_record(mut audit, u)?
+    u.parent = 1
+    audit_record(mut audit, u)?
+    u.parent = 0
+    u.shading = 0
+    u.sample = 0
+    audit_record(mut audit, u)?
+    audit_record(mut audit, BurstUse { pipeline: 2, samples: 8, draws: 2, depth_samples: 8 })?
+    audit_record(mut audit, BurstUse { pipeline: 3, samples: 4, color_samples: 1, depth_samples: 8,
+                                       draws: 7, sample: 1 })?
+    audit_record(mut audit, BurstUse { color_samples: 4, draws: 5 })?
+    audit_record(mut audit, BurstUse { pipeline: 4, samples: 1, draws: 2 })?
+    audit_record(mut audit, BurstUse { pipeline: 4, samples: 1, color_samples: 4, draws: 1, shading: 1 })?
+    audit_record(mut audit, BurstUse { pipeline: 4, samples: 2, dispatches: 1 })?
+    let rows = audit.layouts
+    assert rows.len() == 6
+    assert rows[0].observed_draws == 6 && rows[0].eligible_draws == 6 && rows[0].measured_draws == 6
+    assert rows[0].violating_draws == 3 && rows[0].unknown_draws == 0
+    assert rows[1].measured_draws == 2 && rows[1].violating_draws == 0
+    assert rows[2].raster_samples == 4 && rows[2].color_samples == 1 && rows[2].depth_samples == 8
+    assert rows[2].eligible_draws == 7 && rows[2].violating_draws == 7
+    assert rows[3].unknown_draws == 5 && rows[3].eligible_draws == 5 && rows[3].measured_draws == 0
+    assert rows[4].observed_draws == 2 && rows[4].eligible_draws == 0
+    assert rows[5].eligible_draws == 1 && rows[5].violating_draws == 1
+    assert audit.draws == 9 && audit.shaded == 7
 }
 
 test "burst publication can stream many batches with split events and uses" {
@@ -84,7 +120,10 @@ test "burst publication can stream many batches with split events and uses" {
         assert events.starts_with(EVENT_FIELDS) && shaders.starts_with(SHADER_FIELDS)
         assert events.lines().len() == 513 && shaders.lines().len() == 577
         assert events.contains("\n1023,0,dispatch_indirect,0,0,1023,64,1,1.023,")
-        assert std.sys.Fs.read_text(dir.join("zone.audit.json")?)? == "{\"draws_8x\":576,\"sample_shading_draws\":0,\"unknown_draws\":576,\"offenders\":[]}\n"
+        let audit = std.json.Value.parse(std.sys.Fs.read_text(dir.join("zone.audit.json")?)?)?
+        assert audit.get("draws_8x")?.as_u64() == .Some(576)
+        assert audit.get("unknown_draws")?.as_u64() == .Some(576)
+        assert audit.get("sample_layouts")?.at(0)?.get("unknown_draws")?.as_u64() == .Some(576)
         assert std.sys.Fs.read_text(dir.join("zone.meta.json")?)? == "{\"tag\":\"zone\",\"pid\":342,\"first_frame\":8,\"frames\":2,\"requested_frames\":3,\"period_ns\":1,\"queries\":1024,\"missing\":4,\"skipped\":3,\"result\":-1,\"profile_draws\":true}\n"
         assert std.sys.Fs.read_text(dir.join("zone.done")?)? == "ok\n"
         assert std.sys.Fs.list(dir.path())?.len() == 5

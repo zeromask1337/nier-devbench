@@ -66,7 +66,13 @@ priv enum AnalysisCommand {
         @cli.Command(positional: true) directory: str
     }
     /// Analyze a saved profiler burst
-    Profile { @cli.Command(positional: true) path: str, tag: Option<str> }
+    Profile {
+        @cli.Command(positional: true) path: str
+        tag: Option<str>
+        @cli.Command(value_name: "RASTER,COLOR,DEPTH", help: "Require a matching draw and a clean audit for MSAA") require_layout: Option<str>
+        @cli.Command(value_name: "SHA256", help: "Require this fragment shader on the same draw as --require-layout") require_fs: Option<str>
+        @cli.Command(value_name: "W,H", help: "Require this first color image size on the same draw as --require-layout") require_color_extent: Option<str>
+    }
     /// Rank uncovered shaders in saved bursts
     Discover {
         src: str
@@ -209,6 +215,38 @@ priv fn check_duration(seconds: f64) fails { DevError } {
     }
 }
 
+priv fn profile_target(layout: Option<str>, fs: Option<str>, extent: Option<str>) -> Option<SampleTarget> fails { DevError } {
+    let .Some(text) = layout else {
+        if fs.is_some() || extent.is_some() { fail value_err("Profile draw filters require --require-layout") }
+        return .None
+    }
+    let fields = text.split(",")
+    let bad = value_err("Expected --require-layout RASTER,COLOR,DEPTH with Vulkan sample counts")
+    if fields.len() != 3 { fail bad }
+    let target = SampleTarget { layout: SampleLayout {
+        raster_samples: std.num.parse_u64(fields[0]) ?? fail bad,
+        color_samples: std.num.parse_u64(fields[1]) ?? fail bad,
+        depth_samples: std.num.parse_u64(fields[2]) ?? fail bad,
+    } }
+    if !known_sample_layout(target.layout) { fail bad }
+    if fs is .Some(sha) {
+        let invalid = value_err("Expected a complete --require-fs SHA256")
+        if sha.len() != 64 { fail invalid }
+        for i in 0..sha.len() { if !std.text.is_ascii_hexdigit(sha.byte(i)) { fail invalid } }
+        target.fs_sha = .Some(std.text.ascii_lower_str(sha))
+    }
+    if extent is .Some(size) {
+        let pair = size.split(",")
+        let invalid = value_err("Expected --require-color-extent W,H with a color attachment and positive dimensions")
+        if pair.len() != 2 || target.layout.color_samples == 0 { fail invalid }
+        let width = std.num.parse_u64(pair[0]) ?? fail invalid
+        let height = std.num.parse_u64(pair[1]) ?? fail invalid
+        if width == 0 || height == 0 { fail invalid }
+        target.color_extent = .Some(ColorExtent { width, height })
+    }
+    .Some(move target)
+}
+
 priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError } {
     let tokens = Vec.new<str>()
     let i = 0u64
@@ -251,6 +289,9 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
                 fail value_err("Expected a nonnegative finite GPU warm-up duration")
             }
             for mode in timing.motion.split(",") { check_motion(mode)? }
+        },
+        .Analyze(.Profile { require_layout, require_fs, require_color_extent, .. }) => {
+            let _ = profile_target(require_layout, require_fs, require_color_extent)?
         },
         .Analyze(.Discover { profiles, prof_dir, .. }) => {
             if profiles.is_empty() && prof_dir.is_none() { fail value_err("Expected LOCATION=PATH or --prof-dir DIR") }
@@ -316,7 +357,10 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
             }
             legacy_reader(src, "analyze", [dir.clone()])?
         },
-        .Profile { path, tag } => analyze_profile_json(load_profile(path, tag)?)?,
+        .Profile { path, tag, require_layout, require_fs, require_color_extent } => {
+            let target = profile_target(require_layout, require_fs, require_color_extent)?
+            analyze_profile_json(load_profile(path, tag)?, target)?
+        },
         .Counters { dxvk, stderr } => collect_counters_json(dxvk, stderr, Map.new())?,
         .Tail { prof_dir, start_mono_ns, end_mono_ns } => {
             let rows = tail_frames(prof_dir, start_mono_ns, end_mono_ns)?
@@ -620,6 +664,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) comparison: Option<CompareReport> = .None
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
     @std.Json(omit_empty) vvl_errors: Option<u64> = .None
+    @std.Json(omit_empty) vvl_log_status: Option<str> = .None
     @std.Json(omit_empty) discover: Option<CoverageAnalysis> = .None
 }
 
@@ -789,14 +834,18 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
     }
     if summary.command == "vvl" {
         let errors = 0u64
+        let nonempty = false
         for log in [proton, game] {
             if log is .Some(path) {
                 read_log_lines(path, { line =>
-                    if line.contains("V") && (line.contains("Validation Error") || line.contains("VUID-")) { errors += 1 }
+                    if !nonempty && !std.text.trim_view(line).is_empty() { nonempty = true }
+                    if line.contains("Validation Error") || line.contains("VUID-") || line.contains("SYNC-HAZARD") { errors += 1 }
                 }) catch { e => fail io_to_dev(e) }
             }
         }
-        summary.vvl_errors = .Some(errors)
+        // A log scan cannot prove that validation or synchronization checks ran.
+        summary.vvl_errors = if nonempty { .Some(errors) } else { .None }
+        summary.vvl_log_status = .Some(if !nonempty { "no_log_data" } else if errors > 0 { "diagnostics" } else { "no_diagnostics" })
     }
 }
 

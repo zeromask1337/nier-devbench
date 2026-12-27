@@ -95,7 +95,10 @@ test "profile rejects incomplete timing and checks sample shading audit" {
         }
         let data = load_profile("/captures", .Some("park"))?
         data.audit.insert("sample_shading_draws", std.json.decode<std.json.Value>("0")?)
-        assert analyze_profile(data)?.sample_shading_ok
+        // This export lacks the raster and sample-shading columns.
+        let legacy = analyze_profile(data)?
+        assert !legacy.sample_shading_ok && legacy.sample_coverage.totals.status == "unknown"
+        assert legacy.sample_coverage.totals.unknown_draws == 23
         data.audit.insert("unknown_draws", std.json.decode<std.json.Value>("1")?)
         assert !analyze_profile(data)?.sample_shading_ok
         data.events[0].available = 0

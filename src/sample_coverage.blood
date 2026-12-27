@@ -1,0 +1,183 @@
+namespace devbench
+
+// Keep the three sample counts together. A 4/1/8 draw belongs to exactly
+// one layout, even though it also contributed to the old 8x-only audit.
+@derive(Copy, std.Eq, std.Json)
+pub struct SampleLayout {
+    pub raster_samples: u64
+    pub color_samples: u64
+    pub depth_samples: u64
+}
+
+priv fn sample_count(n: u64) -> bool {
+    n > 0 && n <= 64 && (n & (n - 1)) == 0
+}
+
+priv fn known_sample_layout(layout: SampleLayout) -> bool {
+    sample_count(layout.raster_samples) &&
+        (layout.color_samples == 0 || sample_count(layout.color_samples)) &&
+        (layout.depth_samples == 0 || sample_count(layout.depth_samples))
+}
+
+priv fn SampleLayout.multisampled(layout: SampleLayout) -> bool {
+    layout.raster_samples > 1 || layout.color_samples > 1 || layout.depth_samples > 1
+}
+
+@derive(Copy, std.Json)
+pub struct ColorExtent {
+    pub width: u64
+    pub height: u64
+}
+
+@derive(std.Json)
+pub struct SampleTarget {
+    pub layout: SampleLayout
+    @std.Json(omit_empty) pub fs_sha: Option<str> = .None
+    @std.Json(omit_empty) pub color_extent: Option<ColorExtent> = .None
+}
+
+@derive(std.Json)
+pub struct SampleActivation {
+    pub target: SampleTarget
+    pub matched_draws: u64
+}
+
+@derive(std.Json, std.Eq)
+pub struct SampleCounts {
+    pub observed_draws: u64 = 0
+    pub eligible_draws: u64 = 0
+    pub measured_draws: u64 = 0
+    pub unknown_draws: u64 = 0
+    pub violating_draws: u64 = 0
+    pub status: str = "unknown"
+}
+
+@derive(std.Json)
+pub struct LayoutCoverage {
+    @std.Json(flatten) pub layout: SampleLayout
+    @std.Json(flatten) pub counts: SampleCounts
+}
+
+@derive(std.Json)
+pub struct SampleCoverage {
+    @std.Json(flatten) pub totals: SampleCounts
+    pub layouts: Vec<LayoutCoverage> = []
+    pub consistent: bool = true
+    @std.Json(omit_empty) pub activation: Option<SampleActivation> = .None
+}
+
+priv fn SampleCounts.verdict(c: SampleCounts, complete: bool) -> str {
+    if c.violating_draws > 0 { return "fail" }
+    if !complete || c.unknown_draws > 0 { return "unknown" }
+    if c.eligible_draws == 0 { return "not_applicable" }
+    "pass"
+}
+
+priv fn sample_violation(layout: SampleLayout, s: ShaderUse) -> Option<bool> {
+    // Either positive flag suffices to prove a violation. Proving that
+    // shading was off requires both flags to have been recorded as zero.
+    if !layout.multisampled() { return .Some(false) }
+    if s.sample_shading == .Some(1) || s.has_sample_rate_spirv == .Some(1) { return .Some(true) }
+    if s.sample_shading == .Some(0) && s.has_sample_rate_spirv == .Some(0) { return .Some(false) }
+    .None
+}
+
+priv fn SampleCoverage.record(mut coverage: SampleCoverage, layout: SampleLayout, n: u64, violation: Option<bool>) {
+    let i = coverage.layouts.find_index({ row => row.layout == layout }) ?? coverage.layouts.len()
+    if i == coverage.layouts.len() { coverage.layouts.push(LayoutCoverage { layout, counts: SampleCounts {} }) }
+    coverage.layouts[i].counts.observed_draws += n
+    let eligible = layout.multisampled()
+    if eligible { coverage.layouts[i].counts.eligible_draws += n }
+    if violation.is_none() {
+        coverage.layouts[i].counts.unknown_draws += n
+    } else if eligible {
+        coverage.layouts[i].counts.measured_draws += n
+        if violation == .Some(true) { coverage.layouts[i].counts.violating_draws += n }
+    }
+}
+
+// Reconcile new layer audits by exact tuple. Older versions only audited
+// draws touching 8x. Their zero counters say nothing about other layouts.
+priv fn matching_sample_audit(audit: Map<str, std.json.Value>, layouts: [LayoutCoverage]) -> bool {
+    if audit.get_view("sample_layouts") is .Some(raw) {
+        if !raw.is_array() || raw.len() != layouts.len() { return false }
+        let .Ok(rows) = try std.json.decode<Vec<LayoutCoverage>>(raw.encode()) else { return false }
+        for row in layouts {
+            let i = rows.find_index({ other => other.layout == row.layout }) ?? return false
+            if rows[i].counts != row.counts { return false }
+        }
+        return true
+    }
+    let draws = 0u64
+    let violating = 0u64
+    let unknown = 0u64
+    for row in layouts {
+        let l = row.layout
+        if l.raster_samples == 8 || l.color_samples == 8 || l.depth_samples == 8 {
+            draws += row.counts.observed_draws
+            violating += row.counts.violating_draws
+            unknown += row.counts.unknown_draws
+        }
+    }
+    (profile_field(audit, "draws_8x") ?? draws) == draws &&
+        (profile_field(audit, "sample_shading_draws") ?? violating) == violating &&
+        // The old layer counted only untracked pipelines as unknown.
+        (profile_field(audit, "unknown_draws") ?? 0) <= unknown
+}
+
+priv fn SampleTarget.matches(t: SampleTarget, layout: SampleLayout, e: ProfileEvent, s: ShaderUse) -> bool {
+    if t.layout != layout || (t.fs_sha.is_some() && t.fs_sha != s.fs_sha) { return false }
+    if t.color_extent is .Some(size) { return size.width == e.color_w && size.height == e.color_h }
+    true
+}
+
+// Use parent pipeline counts before Programs.add merges events and drops
+// attachment information. Timed child draws and zero-draw binds add no work.
+priv fn sample_coverage(data: ProfileData, index: ProfileIndex, first: u64, count: u64, valid: bool,
+    target: Option<SampleTarget>) -> SampleCoverage fails { DevError } {
+    let coverage = SampleCoverage { totals: SampleCounts {} }
+    let matched = 0u64
+    let seen = Set.new<u64>()
+    for e in data.events {
+        if e.parent != 0 || e.op != "render" || e.frame < first || e.frame - first >= count { continue }
+        if !seen.insert(e.event) { coverage.consistent = false; continue }
+        let uses = profile_event_uses(index, e.event)
+        let remaining = e.draws
+        for s in uses {
+            if s.draws == 0 { continue }
+            if s.draws > remaining || s.frame != .Some(e.frame) || e.event == 0 {
+                coverage.consistent = false
+                continue
+            }
+            remaining -= s.draws
+            let layout = SampleLayout { raster_samples: s.raster_samples ?? 0, color_samples: e.samples,
+                                        depth_samples: e.depth_samples }
+            let known = known_sample_layout(layout) && s.pipeline != 0 && !e.incomplete_layout
+            coverage.record(layout, s.draws, if known { sample_violation(layout, s) } else { .None })
+            if known && target is .Some(t) && t.matches(layout, e, s) { matched += s.draws }
+        }
+        if remaining > 0 {
+            coverage.record(SampleLayout { raster_samples: 0, color_samples: e.samples, depth_samples: e.depth_samples },
+                            remaining, .None)
+        }
+    }
+    coverage.consistent = coverage.consistent && matching_sample_audit(data.audit, coverage.layouts)
+    for row in mut coverage.layouts {
+        row.counts.status = row.counts.verdict(valid && coverage.consistent)
+        coverage.totals.observed_draws += row.counts.observed_draws
+        coverage.totals.eligible_draws += row.counts.eligible_draws
+        coverage.totals.measured_draws += row.counts.measured_draws
+        coverage.totals.unknown_draws += row.counts.unknown_draws
+        coverage.totals.violating_draws += row.counts.violating_draws
+    }
+    coverage.totals.status = coverage.totals.verdict(valid && coverage.consistent)
+    if target is .Some(t) {
+        let c = coverage.totals
+        if !valid || !coverage.consistent || matched == 0 || (t.layout.multisampled() && c.status != "pass") {
+            let reason = "matched=$matched, valid=$valid, consistent=${coverage.consistent}"
+            fail runtime_err("Required profile activation failed for ${std.json.encode(t)} ($reason), sample coverage ${std.json.encode(c)}")
+        }
+        coverage.activation = .Some(SampleActivation { target: t.clone(), matched_draws: matched })
+    }
+    coverage
+}
