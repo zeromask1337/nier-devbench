@@ -116,7 +116,8 @@ test "ipc profiler publication, capture and timeout cleanup" {
     }
 }
 
-priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 = 0) -> Vec<std.json.Value>
+priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 = 0, pin_reply: str = "")
+    -> Vec<std.json.Value>
     needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let requests = Vec.new<std.json.Value>()
     let states = 0i64
@@ -140,6 +141,10 @@ priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 =
         let req = std.json.Value.parse_bytes(line.view_of()) catch { e => fail json_to_dev(e) }
         let cmd = (req.get("cmd") ?? .Null).as_str() ?? fail value_err("Missing command")
         requests.push(move req)
+        if cmd == "stabilize" && !pin_reply.is_empty() {
+            std.os.send_all(conn, "$pin_reply\n") catch { e => fail io_err("send ${e.code}") }
+            return requests
+        }
         let response = match cmd {
             "state" => {
                 states += 1

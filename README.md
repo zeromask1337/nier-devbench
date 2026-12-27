@@ -149,6 +149,11 @@ After a warp, DevBench retries a player pin only when the companion explicitly
 reports `arrival pending`. Up to four pauses of 125, 250, 500 and 1,000 ms
 share the original IPC deadline. Disconnects and timeouts are never replayed.
 
+Each timing row records [scene quality](docs/scene-quality.md), including
+observed player pinning, enemy AI state and camera drift. Keep Forest Kingdom
+as a separate stress run. Use `--strict-scene` on `sweep` or `abba` to reject
+unverified scenes. The shipped catalog has no confirmed quiet locations yet.
+
 ## Agent workflow and evidence
 
 Use the [local agent policy](agents/policy.md) and [installation instructions](agents/README.md).

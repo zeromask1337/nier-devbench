@@ -1,6 +1,8 @@
 namespace devbench
 
 pub const MOTIONS: [str; 4] = ["still", "orbit360", "pan_lr", "run_forward"]
+priv const MOTION_RADIUS: f64 = 4.0
+priv const MOTION_AMPLITUDE: f64 = 1.0
 
 priv fn checked_port(port: i64) -> u16 fails { DevError } {
     if port < 1 || port > 65535 { fail value_err("Invalid IPC port") }
@@ -218,17 +220,25 @@ pub fn CompanionClient.stabilize(c: CompanionClient, enabled: bool, pin_player: 
     }
 }
 
+// Only an explicit legacy command rejection means unsupported. A successful
+// request can still leave one or both actors uncontrolled.
+priv fn stabilize_if_supported(c: CompanionClient, enabled: bool, pin_player: bool = true,
+    freeze_enemies: bool = true, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
+    -> Option<std.json.Value> needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let reply = c.stabilize(enabled, pin_player, freeze_enemies, pos, rot_y) catch {
+        e => {
+            if e == runtime_err("stabilize: unknown command") { return .None }
+            fail e
+        },
+    }
+    .Some(move reply)
+}
+
 // Reports command support. Consult the reply or state for actual actor flags.
 pub fn CompanionClient.try_stabilize(c: CompanionClient, enabled: bool, pin_player: bool = true,
     freeze_enemies: bool = true, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
     -> bool needs { std.os.Libc, std.sys.Clock } fails { DevError } {
-    let _ = c.stabilize(enabled, pin_player, freeze_enemies, pos, rot_y) catch {
-        e => {
-            if e == runtime_err("stabilize: unknown command") { return false }
-            fail e
-        },
-    }
-    true
+    stabilize_if_supported(c, enabled, pin_player, freeze_enemies, pos, rot_y)?.is_some()
 }
 
 pub fn CompanionClient.camera_set(c: CompanionClient, eye: Vec3, target: Vec3,
@@ -244,7 +254,7 @@ pub fn CompanionClient.camera_set(c: CompanionClient, eye: Vec3, target: Vec3,
 }
 
 pub fn CompanionClient.camera_motion(c: CompanionClient, mode: str, duration_s: f64 = 8.0,
-    radius: f64 = 4.0, speed: f64 = 1.0, amplitude: f64 = 1.0)
+    radius: f64 = MOTION_RADIUS, speed: f64 = 1.0, amplitude: f64 = MOTION_AMPLITUDE)
     -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     if std.slice.find_index(MOTIONS, { m => m == mode }).is_none() { fail value_err("Unknown motion '$mode'") }
     let w = ipc_command("camera_motion")

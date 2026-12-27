@@ -1,0 +1,279 @@
+namespace devbench
+
+// Keep the request, acknowledgement and two independent state reads separate.
+// In particular, accepting "freeze_enemies" says nothing about enemy AI.
+@derive(Copy, std.Json)
+priv struct Stabilization {
+    command_supported: Option<bool> = .None
+    stabilized: Option<bool> = .None
+    enemy_ai_frozen: Option<bool> = .None
+}
+
+priv fn stabilization_reply(reply: Option<std.json.Value>) -> Stabilization {
+    let .Some(s) = reply else { return Stabilization { command_supported: .Some(false) } }
+    Stabilization {
+        command_supported: .Some(true),
+        stabilized: (s.get("stabilized") ?? .Null).as_bool(),
+        enemy_ai_frozen: (s.get("enemy_ai_frozen") ?? .Null).as_bool(),
+    }
+}
+
+@derive(std.Json)
+priv struct ScenePose {
+    phase_group: Option<i64>
+    subphase: Option<str>
+    player_pos: Option<Vec3>
+    player_rot_y: Option<f64>
+    camera_eye: Option<Vec3>
+    camera_target: Option<Vec3>
+    camera_up: Option<Vec3>
+    camera_fov_deg: Option<f64>
+    camera_locked: Option<bool>
+    camera_motion: Option<str>
+}
+
+@derive(std.Json)
+priv struct SceneRequest {
+    @std.Json(flatten) pose: ScenePose
+    pin_player: bool
+    freeze_enemies: bool
+    duration_s: f64
+}
+
+@derive(std.Json)
+priv struct SceneSnapshot {
+    @std.Json(omit_empty) read_error: Option<str> = .None
+    @std.Json(flatten) pose: ScenePose
+    frame: Option<u64>
+    camera_commits: Option<u64>
+    scene_state: Option<i64>
+    phase_state: Option<i64>
+    in_gameplay: Option<bool>
+    is_loading: Option<bool>
+    is_fading: Option<bool>
+    has_player: Option<bool>
+    stabilized: Option<bool>
+    enemy_ai_frozen: Option<bool>
+}
+
+priv fn scene_snapshot(s: std.json.Value) -> SceneSnapshot {
+    let pose = ScenePose {
+        phase_group: (s.get("phase_group") ?? .Null).as_i64(),
+        subphase: (s.get("subphase") ?? .Null).as_str(),
+        player_pos: location_vector(s, "player_pos") ?? .None,
+        player_rot_y: (s.get("player_rot_y") ?? .Null).as_f64(),
+        camera_eye: location_vector(s, "camera_eye") ?? .None,
+        camera_target: location_vector(s, "camera_target") ?? .None,
+        camera_up: location_vector(s, "camera_up") ?? .None,
+        camera_fov_deg: (s.get("camera_fov_deg") ?? .Null).as_f64(),
+        camera_locked: (s.get("camera_locked") ?? .Null).as_bool(),
+        camera_motion: (s.get("camera_motion") ?? .Null).as_str(),
+    }
+    SceneSnapshot {
+        pose, frame: (s.get("frame") ?? .Null).as_u64(),
+        camera_commits: (s.get("camera_commits") ?? .Null).as_u64(),
+        scene_state: (s.get("scene_state") ?? .Null).as_i64(),
+        phase_state: (s.get("phase_state") ?? .Null).as_i64(),
+        in_gameplay: (s.get("in_gameplay") ?? .Null).as_bool(),
+        is_loading: (s.get("is_loading") ?? .Null).as_bool(),
+        is_fading: (s.get("is_fading") ?? .Null).as_bool(),
+        has_player: (s.get("has_player") ?? .Null).as_bool(),
+        stabilized: (s.get("stabilized") ?? .Null).as_bool(),
+        enemy_ai_frozen: (s.get("enemy_ai_frozen") ?? .Null).as_bool(),
+    }
+}
+
+// Read-only telemetry can be unavailable on older companions. Retain the
+// sample as unverified. Errors from commands that mutate the scene still fail.
+priv fn observe_scene(state: Result<std.json.Value, DevError>) -> SceneSnapshot {
+    match state {
+        .Ok(s) => scene_snapshot(s),
+        .Err(e) => {
+            let missing = scene_snapshot(.Null)
+            missing.read_error = .Some(e.kind.clone())
+            missing
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct SceneQuality {
+    comparable: bool
+    reasons: Vec<str>
+    combat_free: Option<bool>
+    requested: SceneRequest
+    stabilize: Stabilization
+    motion_locked: Option<bool>
+    motion_mode: Option<str>
+    before: SceneSnapshot
+    after: SceneSnapshot
+}
+
+priv const CAMERA_EPS: f64 = 0.01
+
+// Moving paths keep running after one cycle. Compare their geometric
+// invariants at the last commit, independent of IPC latency and frame phase.
+// See evaluate() in companion/core/src/motion.blood.
+priv fn camera_matches(mode: str, eye: Vec3, target: Vec3, base_eye: Vec3, base_target: Vec3) -> bool {
+    if mode == "still" {
+        return vec3_dist(eye, base_eye) <= CAMERA_EPS && vec3_dist(target, base_target) <= CAMERA_EPS
+    }
+    if std.f64.abs(eye.y - base_eye.y) > CAMERA_EPS || std.f64.abs(target.y - base_target.y) > CAMERA_EPS {
+        return false
+    }
+    let x = base_target.x - base_eye.x
+    let z = base_target.z - base_eye.z
+    let length = std.f64.hypot(x, z)
+    if length <= 1e-6 { return false }
+    let dx = target.x - eye.x
+    let dz = target.z - eye.z
+    match mode {
+        "orbit360" => vec3_dist(target, base_target) <= CAMERA_EPS &&
+            std.f64.abs(std.f64.hypot(dx, dz) - MOTION_RADIUS) <= CAMERA_EPS,
+        "pan_lr" => vec3_dist(eye, base_eye) <= CAMERA_EPS &&
+            std.f64.abs(std.f64.hypot(dx, dz) - length) <= CAMERA_EPS &&
+            (x * dx + z * dz) / length >= length * std.f64.cos(MOTION_AMPLITUDE) - CAMERA_EPS,
+        "run_forward" => {
+            let tx = eye.x - base_eye.x
+            let tz = eye.z - base_eye.z
+            std.f64.hypot(dx - x, dz - z) <= CAMERA_EPS &&
+                std.f64.abs(tx * z - tz * x) / length <= CAMERA_EPS &&
+                std.f64.hypot(tx, tz) <= 6.0 * MOTION_AMPLITUDE + CAMERA_EPS
+        },
+        _ => false,
+    }
+}
+
+priv fn check_pose(mut reasons: Vec<str>, side: str, p: ScenePose, spec: LocationSpec, mode: str) {
+    // Test available fields even if another field in the same group is absent.
+    if p.player_pos.is_none() || p.player_rot_y.is_none() { reasons.push("${side}_player_unknown") }
+    if p.player_pos is .Some(pos) && spec.player_pos is .Some(expected) && vec3_dist(pos, expected) > 0.05 {
+        reasons.push("${side}_player_position")
+    }
+    if p.player_rot_y is .Some(yaw) && spec.player_rot_y is .Some(rot) {
+        // Match the companion's pin jitter thresholds, including wrapped yaw.
+        let delta = yaw - rot
+        if std.f64.abs(delta - std.f64.round(delta / std.f64.TAU) * std.f64.TAU) > 0.02 {
+            reasons.push("${side}_player_yaw")
+        }
+    }
+    if p.camera_locked.is_none() || p.camera_motion.is_none() {
+        reasons.push("${side}_camera_control_unknown")
+    }
+    if p.camera_locked == .Some(false) || (p.camera_motion.is_some() && p.camera_motion != .Some(mode.clone())) {
+        reasons.push("${side}_camera_control_mismatch")
+    }
+    if p.camera_eye.is_none() || p.camera_target.is_none() || p.camera_up.is_none() || p.camera_fov_deg.is_none() {
+        reasons.push("${side}_camera_pose_unknown")
+    }
+    if p.camera_eye is .Some(eye) && p.camera_target is .Some(target) &&
+       spec.camera_eye is .Some(base_eye) && spec.camera_target is .Some(base_target) &&
+       !camera_matches(mode, eye, target, base_eye, base_target) {
+        reasons.push("${side}_camera_path")
+    }
+    if p.camera_up is .Some(up) && spec.camera_up is .Some(base_up) && vec3_dist(up, base_up) > CAMERA_EPS {
+        reasons.push("${side}_camera_up")
+    }
+    if p.camera_fov_deg is .Some(fov) && spec.camera_fov is .Some(base_fov) && std.f64.abs(fov - base_fov) > 0.05 {
+        reasons.push("${side}_camera_fov")
+    }
+}
+
+priv fn check_snapshot(mut reasons: Vec<str>, side: str, s: SceneSnapshot, spec: LocationSpec, mode: str) {
+    if s.read_error.is_some() { reasons.push("${side}_unavailable"); return }
+    let p = s.pose
+    if p.phase_group.is_none() || p.subphase.is_none() || s.scene_state.is_none() || s.phase_state.is_none() {
+        reasons.push("${side}_scene_unknown")
+    }
+    // Stable gameplay uses scene_state 1 and phase_state 2 in phase_status().
+    if (p.phase_group.is_some() && p.phase_group != spec.phase_group) ||
+       (p.subphase.is_some() && p.subphase != spec.subphase) ||
+       (s.scene_state ?? 1) != 1 || (s.phase_state ?? 2) != 2 {
+        reasons.push("${side}_scene_mismatch")
+    }
+    if s.in_gameplay.is_none() || s.is_loading.is_none() || s.is_fading.is_none() || s.has_player.is_none() {
+        reasons.push("${side}_gameplay_unknown")
+    }
+    if s.in_gameplay == .Some(false) || s.is_loading == .Some(true) ||
+       s.is_fading == .Some(true) || s.has_player == .Some(false) {
+        reasons.push("${side}_gameplay_unstable")
+    }
+    if s.stabilized.is_none() { reasons.push("${side}_pin_unknown") }
+    else if s.stabilized == .Some(false) { reasons.push("${side}_unpinned") }
+    check_pose(mut reasons, side, p, spec, mode)
+}
+
+priv fn scene_quality(spec: LocationSpec, mode: str, seconds: f64, pin: Stabilization, motion: std.json.Value,
+    move before: SceneSnapshot, move after: SceneSnapshot) -> SceneQuality {
+    let requested = pin.command_supported.is_some()
+    let pose = ScenePose {
+        phase_group: spec.phase_group, subphase: spec.subphase.clone(), player_pos: spec.player_pos,
+        player_rot_y: spec.player_rot_y, camera_eye: spec.camera_eye, camera_target: spec.camera_target,
+        camera_up: spec.camera_up, camera_fov_deg: spec.camera_fov, camera_locked: .Some(true),
+        camera_motion: .Some(mode.clone()),
+    }
+    let reasons = Vec.new<str>()
+    if spec.combat_free == .Some(false) { reasons.push("catalog_combat_risk") }
+    if !requested { reasons.push("stabilize_not_requested") }
+    else if pin.command_supported == .Some(false) { reasons.push("stabilize_unsupported") }
+    else if pin.stabilized.is_none() { reasons.push("pin_reply_unknown") }
+    else if pin.stabilized == .Some(false) { reasons.push("pin_rejected") }
+    let motion_locked = (motion.get("locked") ?? .Null).as_bool()
+    let motion_mode = (motion.get("motion") ?? .Null).as_str()
+    if motion_locked.is_none() || motion_mode.is_none() { reasons.push("motion_reply_unknown") }
+    else if motion_locked != .Some(true) || motion_mode != .Some(mode.clone()) { reasons.push("motion_reply_mismatch") }
+    check_snapshot(mut reasons, "before", before, spec, "still")
+    check_snapshot(mut reasons, "after", after, spec, mode)
+    let frozen = false
+    if before.read_error.is_none() && after.read_error.is_none() {
+        if before.frame.is_none() || after.frame.is_none() || before.camera_commits.is_none() || after.camera_commits.is_none() {
+            reasons.push("progress_unknown")
+        }
+        if before.frame is .Some(start) && after.frame is .Some(end) && end <= start { reasons.push("simulation_stale") }
+        if before.camera_commits is .Some(start) && after.camera_commits is .Some(end) && end <= start {
+            reasons.push("camera_stale")
+        }
+        if before.enemy_ai_frozen.is_none() || after.enemy_ai_frozen.is_none() ||
+           (pin.command_supported == .Some(true) && pin.enemy_ai_frozen.is_none()) {
+            reasons.push("enemy_ai_unknown")
+        } else if before.enemy_ai_frozen != after.enemy_ai_frozen ||
+                  (pin.enemy_ai_frozen.is_some() && pin.enemy_ai_frozen != before.enemy_ai_frozen) {
+            reasons.push("enemy_ai_mismatch")
+        } else {
+            frozen = before.enemy_ai_frozen == .Some(true)
+            if !frozen && spec.combat_free != .Some(true) { reasons.push("enemy_ai_unfrozen") }
+        }
+    }
+    // A known ambush always disqualifies the view, even with a future
+    // positive AI-freeze reply.
+    if spec.combat_free.is_none() && !frozen { reasons.push("combat_unknown") }
+    SceneQuality {
+        comparable: reasons.is_empty(), reasons, combat_free: spec.combat_free,
+        requested: SceneRequest { pose, pin_player: requested, freeze_enemies: requested, duration_s: seconds },
+        stabilize: pin, motion_locked, motion_mode, before, after,
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct SceneVerdict {
+    strict: bool = false
+    comparable: bool = false
+    flagged_rows: u64 = 0
+}
+
+priv fn scene_verdict(rows: Vec<BenchmarkRow>, strict: bool) -> SceneVerdict {
+    let flagged = 0u64
+    for row in rows {
+        if row.scene is .Some(s) && s.comparable { continue }
+        flagged += 1
+    }
+    SceneVerdict { strict, comparable: !rows.is_empty() && flagged == 0, flagged_rows: flagged }
+}
+
+priv fn scene_warning(row: BenchmarkRow) -> Option<str> {
+    let reasons = if row.scene is .Some(s) {
+        if s.comparable { return .None }
+        std.text.join(s.reasons, ", ")
+    } else { "unobserved" }
+    .Some("Scene warning for ${row.tag} ($reasons). Treat this run and its comparisons as exploratory.")
+}

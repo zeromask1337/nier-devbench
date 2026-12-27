@@ -1,0 +1,271 @@
+namespace devbench
+
+priv const SCENE_STATE: str = r#"{
+    "ok":true,"frame":17,"camera_commits":42,
+    "phase_group":1,"subphase":"a","phase_state":2,"scene_state":1,
+    "in_gameplay":true,"is_loading":false,"is_fading":false,"has_player":true,
+    "player_pos":[1,2,3],"player_rot_y":0,"stabilized":true,"enemy_ai_frozen":false,
+    "camera_locked":true,"camera_motion":"still","camera_eye":[0,1,-2],
+    "camera_target":[0,1,0],"camera_up":[0,1,0],"camera_fov_deg":60
+}"#
+
+priv fn scene_quality_fixture() -> (LocationSpec, SceneSnapshot, SceneSnapshot) fails { DevError, std.json.Bad } {
+    let spec = LocationSpec.from_dict(std.json.Value.parse(LOCATION_FIXTURE)?)?
+    spec.combat_free = .Some(true)
+    spec.camera_eye = .Some(Vec3 { x: 0.0, y: 1.0, z: -2.0 })
+    spec.camera_target = .Some(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let a = scene_snapshot(std.json.Value.parse(SCENE_STATE)?)
+    let b = a.clone()
+    b.frame = .Some(617)
+    b.camera_commits = .Some(642)
+    (spec, a, b)
+}
+
+priv fn fixture_scene_quality(spec: LocationSpec, a: SceneSnapshot, b: SceneSnapshot, mode: str = "still",
+    pin: Stabilization = Stabilization { command_supported: .Some(true), stabilized: .Some(true), enemy_ai_frozen: .Some(false) })
+    -> SceneQuality fails { std.json.Bad } {
+    let motion = std.json.Value.parse("{\"ok\":true,\"locked\":true,\"motion\":\"$mode\"}")?
+    scene_quality(spec, mode, 10.0, pin, motion, a.clone(), b.clone())
+}
+
+priv fn scene_flagged(q: SceneQuality, reason: str) -> bool {
+    !q.comparable && q.reasons.find_index { code => code == reason }.is_some()
+}
+
+test "scene separates command support, actor flags, unknown combat and known ambush" {
+    let (spec, a, b) = scene_quality_fixture()?
+    let pin = stabilization_reply(.Some(std.json.Value.parse(r#"{"ok":true,"stabilized":true,"enemy_ai_frozen":false}"#)?))
+    assert pin.command_supported == .Some(true) && pin.stabilized == .Some(true) && pin.enemy_ai_frozen == .Some(false)
+    let quiet = fixture_scene_quality(spec, a, b)?
+    assert quiet.comparable && quiet.reasons.is_empty()
+    let disabled = fixture_scene_quality(spec, a, b, "still", Stabilization {})?
+    assert scene_flagged(disabled, "stabilize_not_requested") && !disabled.requested.pin_player
+    assert !disabled.requested.freeze_enemies && disabled.stabilize.command_supported.is_none()
+    let legacy = fixture_scene_quality(spec, a, b, "still", stabilization_reply(.None))?
+    assert scene_flagged(legacy, "stabilize_unsupported") && legacy.requested.pin_player
+    assert legacy.stabilize.command_supported == .Some(false) && legacy.stabilize.stabilized.is_none()
+    let partial = stabilization_reply(.Some(std.json.Value.parse(r#"{"stabilized":"true","enemy_ai_frozen":0}"#)?))
+    let incomplete = fixture_scene_quality(spec, a, b, "still", partial)?
+    assert scene_flagged(incomplete, "pin_reply_unknown") && scene_flagged(incomplete, "enemy_ai_unknown")
+    spec.combat_free = .None
+    let unknown = fixture_scene_quality(spec, a, b)?
+    assert scene_flagged(unknown, "combat_unknown") && scene_flagged(unknown, "enemy_ai_unfrozen")
+    let doc = std.json.Value.parse(std.json.encode(unknown))?
+    assert doc.get("combat_free")?.is_null() && doc.get("comparable")?.as_bool() == .Some(false)
+    assert doc.get("requested")?.get("freeze_enemies")?.as_bool() == .Some(true)
+    assert doc.get("stabilize")?.get("enemy_ai_frozen")?.as_bool() == .Some(false)
+    assert doc.get("before")?.get("camera_motion")?.as_str() == .Some("still")
+    assert doc.get("after")?.get("player_pos")?.get("z")?.as_f64() == .Some(3.0)
+    pin.enemy_ai_frozen = .Some(true)
+    assert scene_flagged(fixture_scene_quality(spec, a, b, "still", pin)?, "enemy_ai_mismatch")
+    a.enemy_ai_frozen = .Some(true)
+    b.enemy_ai_frozen = .Some(true)
+    assert fixture_scene_quality(spec, a, b, "still", pin)?.comparable
+    provide { std.sys.Host } {
+        spec.combat_free = get_location("forest_kingdom")?.combat_free
+        let ambush = fixture_scene_quality(spec, a, b, "still", pin)?
+        assert ambush.reasons == ["catalog_combat_risk"] && !ambush.comparable
+    }
+}
+
+test "scene rejects missing, stale or mismatched state independently of performance" {
+    let (spec, a, b) = scene_quality_fixture()?
+    let absent = scene_quality(spec, "still", 1.0, Stabilization {}, .Null,
+        observe_scene(.Err(timeout_err("state"))), observe_scene(.Err(io_err("connection"))))
+    assert absent.before.read_error == .Some("TimeoutError") && absent.after.read_error == .Some("IoError")
+    assert scene_flagged(absent, "before_unavailable") && scene_flagged(absent, "after_unavailable")
+    assert scene_flagged(absent, "motion_reply_unknown")
+    let partial = scene_snapshot(std.json.Value.parse(r#"{"player_pos":[0,1],"camera_locked":"true","stabilized":1}"#)?)
+    let missing = fixture_scene_quality(spec, partial, b)?
+    for code in ["before_scene_unknown", "before_gameplay_unknown", "before_player_unknown", "before_pin_unknown",
+                 "before_camera_control_unknown", "before_camera_pose_unknown", "progress_unknown"] {
+        assert scene_flagged(missing, code)
+    }
+    b.pose.player_rot_y = .Some(std.f64.TAU - 0.01)
+    b.pose.player_pos = .Some(Vec3 { x: 1.04, y: 2.0, z: 3.0 })
+    assert fixture_scene_quality(spec, a, b)?.comparable
+    a.pose.phase_group = .Some(2)
+    a.pose.camera_locked = .Some(false)
+    b.pose.subphase = .Some("changed")
+    b.is_fading = .Some(true)
+    b.stabilized = .Some(false)
+    b.pose.player_rot_y = .Some(0.03)
+    b.pose.player_pos = .Some(Vec3 { x: 1.1, y: 2.0, z: 3.0 })
+    b.pose.camera_motion = .Some("off")
+    b.pose.camera_eye = .Some(Vec3 { x: 0.0, y: 1.0, z: -2.1 })
+    b.pose.camera_fov_deg = .Some(61.0)
+    b.pose.camera_up = .Some(Vec3 { x: 0.0, y: -1.0, z: 0.0 })
+    b.frame = a.frame
+    b.camera_commits = .Some(0)
+    let bad = fixture_scene_quality(spec, a, b)?
+    for code in ["before_scene_mismatch", "before_camera_control_mismatch", "after_scene_mismatch",
+                 "after_gameplay_unstable", "after_unpinned", "after_player_position", "after_player_yaw",
+                 "after_camera_control_mismatch", "after_camera_path", "after_camera_fov", "after_camera_up",
+                 "simulation_stale", "camera_stale"] {
+        assert scene_flagged(bad, code)
+    }
+}
+
+test "scene validates moving paths without assuming an exact end phase or moving player" {
+    let (spec, a, b) = scene_quality_fixture()?
+    // Orbit radius four differs from the still pose's horizontal radius two.
+    b.pose.camera_motion = .Some("orbit360")
+    b.pose.camera_eye = .Some(Vec3 { x: 4.0, y: 1.0, z: 0.0 })
+    assert fixture_scene_quality(spec, a, b, "orbit360")?.comparable
+    b.pose.camera_target = .Some(Vec3 { x: 8.0, y: 1.0, z: 0.0 })
+    assert scene_flagged(fixture_scene_quality(spec, a, b, "orbit360")?, "after_camera_path")
+    b.pose.camera_motion = .Some("pan_lr")
+    b.pose.camera_eye = a.pose.camera_eye
+    b.pose.camera_target = .Some(Vec3 { x: 1.2, y: 1.0, z: -0.4 })
+    assert fixture_scene_quality(spec, a, b, "pan_lr")?.comparable
+    b.pose.camera_target = .Some(Vec3 { x: 0.0, y: 1.0, z: -4.0 })
+    assert scene_flagged(fixture_scene_quality(spec, a, b, "pan_lr")?, "after_camera_path")
+    b.pose.camera_motion = .Some("run_forward")
+    b.pose.camera_eye = .Some(Vec3 { x: 0.0, y: 1.0, z: 3.0 })
+    b.pose.camera_target = .Some(Vec3 { x: 0.0, y: 1.0, z: 5.0 })
+    assert fixture_scene_quality(spec, a, b, "run_forward")?.comparable
+    b.pose.player_pos = .Some(Vec3 { x: 1.0, y: 2.0, z: 8.0 })
+    b.pose.camera_eye = .Some(Vec3 { x: 1.0, y: 1.0, z: 3.0 })
+    b.pose.camera_target = .Some(Vec3 { x: 1.0, y: 1.0, z: 5.0 })
+    let run = fixture_scene_quality(spec, a, b, "run_forward")?
+    assert scene_flagged(run, "after_camera_path") && scene_flagged(run, "after_player_position")
+}
+
+test "scene dry run distinguishes catalog risk from unknown and enforces strict preflight" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let args = "sweep --build stock --locations forest_kingdom,desert_center --dry-run"
+        let doc = std.json.Value.parse(dispatch(parse_command(args.split(" "))?)?)?
+        let catalog = doc.get("catalog_combat_free")?
+        assert catalog.get("forest_kingdom")?.as_bool() == .Some(false)
+        assert catalog.get("desert_center")?.is_null()
+        assert doc.get("strict_scene")?.as_bool() == .Some(false)
+        let result = try dispatch(parse_command("$args --strict-scene".split(" "))?)
+        assert (result.err() ?? fail runtime_err("Expected strict rejection")).message.contains("forest_kingdom")
+        let abba = "abba --a stock --b stock --locations bunker --dry-run --strict-scene"
+        let preview = std.json.Value.parse(dispatch(parse_command(abba.split(" "))?)?)?
+        assert preview.get("strict_scene")?.as_bool() == .Some(true)
+        assert (try dispatch(parse_command("$abba --no-stabilize".split(" "))?)).is_err()
+    } }
+}
+
+test "scene preparation retains the actual IPC pin reply and explicit legacy rejection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        let (spec, _, _) = scene_quality_fixture()?
+        for reply in [r#"{"ok":true,"stabilized":true,"enemy_ai_frozen":false}"#,
+                      r#"{"ok":false,"error":"unknown command"}"#] {
+            scope {
+                let server = fork { serve_companion(listener, 0, 0, reply)? }
+                let result = {
+                    provide { std.sys.Clock.Test } { try prepare_sample(client, spec, true) }
+                }
+                let seen = std.tasks.Task.join(move server)?
+                let pin = result?
+                let request = seen[seen.len() - 1]
+                assert request.get("pin_player")?.as_bool() == .Some(true)
+                assert request.get("freeze_enemies")?.as_bool() == .Some(true)
+                assert location_vector(request, "pos")? == spec.player_pos
+                if reply.contains("unknown command") {
+                    assert pin.command_supported == .Some(false)
+                    assert pin.stabilized.is_none() && pin.enemy_ai_frozen.is_none()
+                } else {
+                    assert pin.command_supported == .Some(true)
+                    assert pin.stabilized == .Some(true) && pin.enemy_ai_frozen == .Some(false)
+                }
+            }
+        }
+    }
+}
+
+test "scene observations bracket the motion command outside the FPS interval" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        let (spec, _, _) = scene_quality_fixture()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/prof")?
+            std.sys.write_text("/prof/frames-1.csv",
+                "frame,mono_ns,dt_ms,swap_w,swap_h\n1,0,1,2560,1440\n2,20000000,20,2560,1440\n3,1000000001,30,2560,1440\n")?
+            let ctl = ProfilerControl { prof_dir: "/prof" }
+            scope {
+                // The legacy fixture has partial state and no motion acknowledgement.
+                let server = fork { serve_companion(listener, 0, 3)? }
+                let result = {
+                    provide { std.sys.Clock.Test } {
+                        try measure_window(client, ctl, "still", 1.0, .None, spec, Stabilization {})
+                    }
+                }
+                let seen = std.tasks.Task.join(move server)?
+                assert seen.len() == 3 && seen[0].get("cmd")?.as_str() == .Some("state")
+                assert seen[1].get("cmd")?.as_str() == .Some("camera_motion")
+                assert seen[2].get("cmd")?.as_str() == .Some("state")
+                let (stats, _, scene) = result?
+                assert stats.start_mono_ns == 0 && stats.end_mono_ns == 1000000000
+                assert stats.frames == 1 && stats.fps == 50.0
+                assert scene.before.is_loading == .Some(true) && scene.after.is_fading == .Some(true)
+                assert scene_flagged(scene, "before_gameplay_unstable")
+                assert scene_flagged(scene, "after_gameplay_unstable")
+                assert scene_flagged(scene, "motion_reply_unknown")
+            }
+        }
+    }
+}
+
+test "scene strict ABBA keeps flagged rows and cleanup but withholds a comparison" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let lock = tmp.join("bench")?
+        let (spec, a, b) = scene_quality_fixture()?
+        let good = fixture_scene_quality(spec, a, b)?
+        b.stabilized = .Some(false)
+        let bad = fixture_scene_quality(spec, a, b)?
+        let stats = Measurement { fps: 30.0, seconds: 1.0, frames: 30, p99_ms: 99.0,
+            start_mono_ns: 0, end_mono_ns: 1000000000, first_frame: 1, last_frame: 31 }
+        let catalog = Map.new<str, LocationSpec>()
+        catalog.insert(spec.id.clone(), spec.clone())
+        for (strict, drift) in [(false, true), (true, true), (true, false)] {
+            provide { std.sys.MemFs, std.sys.Env.Test } {
+                std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
+                let plan = BenchmarkPlan { command: "abba", builds: ["stock", "stock", "stock", "stock"],
+                    arm_tags: ["a", "b", "b", "a"], arm_label_a: "A", arm_label_b: "B",
+                    locations: [spec.id.clone()], strict_scene: strict, out: "/run" }
+                let stops = 0u64
+                let releases = 0u64
+                let result = try run_benchmark(plan, catalog, RunnerPaths {}, { => .Ok(()) },
+                    { mut _manager, build, _opts => .Ok(SessionInfo { id: "mock", build: build.clone(), log_dir: "/logs" }) },
+                    { session, arm, _timing, mut summary =>
+                        let index = summary.results.len()
+                        let scene = if drift && index == 1 { bad.clone() } else { good.clone() }
+                        let row = BenchmarkRow { stats, location: spec.id.clone(), motion: "still", tag: "mock_$index",
+                            build: session.build.clone(), session: session.id.clone(), arm: arm.clone(),
+                            scene: .Some(move scene) }
+                        assert scene_warning(row).is_some() == (drift && index == 1)
+                        summary.results.push(move row)
+                        .Ok(())
+                    },
+                    { mut _manager => stops += 1; .Ok(()) },
+                    { _keep => releases += 1; .Ok(()) })
+                assert can_bench(lock, true) && stops == 4 && releases == 1
+                let rejected = strict && drift
+                assert result.is_err() == rejected
+                if rejected {
+                    let error = result.err() ?? fail runtime_err("Expected strict rejection")
+                    assert error.message.contains("/run/summary.json")
+                }
+                let summary = std.json.Value.parse(std.sys.Fs.read_text("/run/summary.json")?)?
+                let verdict = summary.get("scene_quality")?
+                assert verdict.get("strict")?.as_bool() == .Some(strict)
+                assert verdict.get("flagged_rows")?.as_u64() == .Some(if drift { 1u64 } else { 0u64 })
+                assert verdict.get("comparable")?.as_bool() == .Some(!drift)
+                assert summary.get_view("comparison").is_none() == rejected
+                let rows = summary.get("results")?
+                assert rows.len() == 4 && rows.at(1)?.get("fps")?.as_f64() == .Some(30.0)
+                if drift { assert rows.at(1)?.get("scene")?.get("reasons")?.at(0)?.as_str() == .Some("after_unpinned") }
+            }
+        }
+    }
+}
