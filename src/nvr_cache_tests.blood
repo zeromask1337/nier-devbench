@@ -1,0 +1,326 @@
+namespace devbench
+
+priv fn fixture_cache_tools(bin: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    fixture_file("$bin/driver", r#"#!/bin/sh
+set -eu
+name=${0##*/}
+[ "$name" != driver ] || exit 89
+[ "$NVR_CCACHE" = 0 ] && [ "$NVR_BRIDGE_CCACHE" = 0 ] || exit 88
+[ "$(command -v "$name")" = "$0" ] || exit 87
+if [ "$1" = --version ]; then echo "fixture $name"; exit; fi
+if [ "$1" = -dumpmachine ]; then echo fixture-triple; exit; fi
+printf '%s %s' "${CACHED:-direct}" "$name" >> "$TRACE"
+printf ' <%s>' "$@" >> "$TRACE"
+printf '\n' >> "$TRACE"
+if [ "$1" = -c ] && [ "$2" = error.cpp ]; then exit 31; fi
+"#)?
+    host_chmod("$bin/driver", 0o755)?
+    for tool in ["g++", "clang++", "x86_64-w64-mingw32-g++", "x86_64-w64-mingw32-gcc"] {
+        host_symlink("$bin/driver", "$bin/$tool")?
+    }
+    fixture_file("$bin/ccache", r#"#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo "ccache version 4.fixture"; exit; fi
+[ -z "${CCACHE_DISABLE+x}" ] && [ -z "${CACHED+x}" ] || exit 90
+[ "$CCACHE_PATH" = "$BIN:/usr/bin:/bin" ]
+[ "$1" = "$BIN/${1##*/}" ]
+[ -f "$CCACHE_CONFIGPATH" ] && [ "$CCACHE_COMPILERCHECK" = content ]
+[ "$CCACHE_STATSLOG" = "$TMPDIR/ccache.stats" ]
+[ -z "${CCACHE_REMOTE_STORAGE:-}" ] && [ -z "${CCACHE_SLOPPINESS:-}" ]
+case "$1" in
+    *mingw*) printf 'direct_cache_miss\npreprocessed_cache_hit\n' ;;
+    *) printf 'cache_miss\nlocal_storage_miss\n' ;;
+esac >> "$CCACHE_STATSLOG"
+export CACHED=once
+exec "$@"
+"#)?
+    host_chmod("$bin/ccache", 0o755)?
+}
+
+test "nvr hookless launchers isolate native and MinGW compiles across builds and tests" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let src = "$root/checkout"
+        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/driver's tools", archive: "$root/archive" }
+        let bin = "${paths.lab}/dev/usr/bin"
+        fixture_cache_tools(bin)?
+        fixture_runtime(src, paths)?
+        fixture_routes(paths.archive)?
+        fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
+        fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
+        fixture_file("$src/.gitignore", "bridge/bin/\n")?
+        let _ = checked_run(runner_command(["git", "init", "-q"], src, Map.new()))?
+        fixture_file("$src/build.sh", r#"#!/bin/sh
+set -eu
+[ "$(g++ --version)" = "fixture g++" ]
+[ "$(g++ -dumpmachine)" = fixture-triple ]
+g++ -c 'two words.cpp' '-DVALUE=$v *' -o 'two words.o'
+g++ -E -c probe.cpp
+g++ -c --version probe.cpp
+g++ -shared 'two words.o' -o layer.so
+g++ single.cpp -o single
+mkdir build
+touch build/nvr.so build/nvr.json
+"#)?
+        fixture_file("$src/bridge/build-layer.sh", r#"#!/bin/sh
+set -eu
+"$CXX" -fPIC -c shading.cpp
+mkdir -p bridge/shading/build
+touch bridge/shading/build/nier.so bridge/shading/build/nier.json
+"#)?
+        fixture_file("$src/bridge/sync-source.py", "# fixture\n")?
+        fixture_file("$src/bridge/build.sh", r#"#!/bin/sh
+set -eu
+[ "$SOURCE_DATE_EPOCH" = 0 ]
+[ -z "${CPLUS_INCLUDE_PATH:-}" ]
+# Simulate a build system remembering the absolute compiler from setup.
+if [ ! -e "$BUILD_DIR/compiler" ]; then
+    command -v x86_64-w64-mingw32-g++ > "$BUILD_DIR/compiler"
+fi
+driver=$(cat "$BUILD_DIR/compiler")
+"$driver" -c bridge.cpp
+x86_64-w64-mingw32-gcc -c unit.c
+"$driver" -shared bridge.o unit.o
+mkdir -p "$1" "$BUILD_DIR/nvr-dxvk"
+touch "$1/d3d11.dll" "$1/dxgi.dll" "$1/screen.bin"
+"#)?
+        fixture_file("$src/tests/run.sh", r#"#!/bin/sh
+set -eu
+g++ -c test.cpp
+echo "PASS authored shaders and available AO tap rewrites vulkan1.2"
+echo "PASS authored shaders and available AO tap rewrites vulkan1.3"
+"#)?
+        let original = tree_digest(src, true)?
+        let report = NvrCacheReport {}
+        let named = NvrCacheOptions { dxvk_cache: .Some("dev") }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("CXX", "clang++")
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+            std.sys.Env.Test.set("BIN", bin)
+            std.sys.Env.Test.set("TRACE", "$root/trace")
+            std.sys.Env.Test.set("CCACHE_PATH", "$root/external")
+            std.sys.Env.Test.set("DEVBENCH_CCACHE", "$root/untrusted")
+            let _ = build_nvr_cached(src, "first", true, paths, named, mut report)?
+            let dir = report.dxvk_cache.clone()
+            assert report.native && report.bridge && !report.native_hook && !report.bridge_hook
+            assert report.native_mode == "launcher" && report.bridge_mode == "launcher"
+            assert report.native_compiler.contains("fixture clang++")
+            assert cache_preflight(report).contains("native=launcher (renderer hook unavailable)")
+            assert cache_preflight(report).contains("DXVK Ninja workspace=named dev")
+            assert report.hits == .Some(2) && report.misses == .Some(2)
+            let saved_report = std.json.decode<NvrCacheReport>(std.json.encode(report))?
+            assert cache_preflight(saved_report) == cache_preflight(report)
+            assert cache_outcomes(saved_report) == cache_outcomes(report)
+            assert std.sys.Fs.read_text("$root/trace")? == r#"once g++ <-c> <two words.cpp> <-DVALUE=$v *> <-o> <two words.o>
+direct g++ <-E> <-c> <probe.cpp>
+direct g++ <-c> <--version> <probe.cpp>
+direct g++ <-shared> <two words.o> <-o> <layer.so>
+direct g++ <single.cpp> <-o> <single>
+once clang++ <-fPIC> <-c> <shading.cpp>
+once x86_64-w64-mingw32-g++ <-c> <bridge.cpp>
+once x86_64-w64-mingw32-gcc <-c> <unit.c>
+direct x86_64-w64-mingw32-g++ <-shared> <bridge.o> <unit.o>
+"#
+            let saved = std.sys.Fs.read_text("$dir/compiler")?.trim()
+            assert saved.starts_with("$dir/") && (std.sys.Fs.stat(saved)?.mode & 0o777) == 0o700
+            let original_launcher = host_stat(saved)?
+            let _ = test_nvr_cached(src, paths, TestOptions { dxvk: true }, named, mut report)?
+            assert report.dxvk_cache == dir && report.hits == .Some(2) && report.misses == .Some(3)
+            assert host_stat(saved)?.mtime_ns == original_launcher.mtime_ns
+            assert std.sys.Fs.read_text("$root/trace")?.ends_with("once g++ <-c> <test.cpp>\n")
+
+            fixture_file("$root/trace", "")?
+            let bypass = NvrCacheOptions { dxvk_cache: .Some("dev"), no_ccache: true }
+            let _ = build_nvr_cached(src, "bypass", true, paths, bypass, mut report)?
+            assert report.dxvk_cache == dir && !report.native && !report.bridge
+            assert report.hits.is_none() && report.misses.is_none()
+            assert !std.sys.Fs.read_text("$root/trace")?.contains("once ")
+            assert cache_preflight(report).contains("native=off (--no-ccache)")
+            assert cache_outcomes(report).contains("hits=unknown misses=unknown")
+
+            std.sys.Env.Test.set("NVR_CCACHE", "0")
+            let _ = build_nvr_cached(src, "bridge", true, paths, named, mut report)?
+            assert !report.native && report.bridge && report.hits == .Some(2) && report.misses == .Some(0)
+            std.sys.Env.Test.set("NVR_CCACHE", "1")
+            std.sys.Env.Test.set("NVR_BRIDGE_CCACHE", "0")
+            let _ = build_nvr_cached(src, "native", true, paths, named, mut report)?
+            assert report.native && !report.bridge && report.hits == .Some(0) && report.misses == .Some(2)
+            assert report.dxvk_cache == dir && report.bridge_reason == "NVR_BRIDGE_CCACHE=0"
+            std.sys.Env.Test.set("NVR_BRIDGE_CCACHE", "1")
+            host_symlink("$bin/driver", "$dir/bridge-cc/ld")?
+            let redirected = try build_nvr_cached(src, "redirected", true, paths, named, mut report)
+            assert redirected.is_err() && !std.sys.Fs.exists("$root/state/builds/redirected")?
+            std.sys.Env.Test.set("CXXFLAGS", "-O3")
+            let _ = build_nvr_cached(src, "flags", true, paths, named, mut report)?
+            assert report.dxvk_cache != dir
+            assert tree_digest(src, true)? == original && !std.sys.Fs.exists("$src/build")?
+            for entry in std.sys.Fs.list("$root/state/cache")? { assert !entry.name.starts_with("source-") }
+        }
+    }
+}
+
+test "nvr compiler cache reports unknown outcomes and preserves old receipts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let report = std.json.decode<NvrCacheReport>(r#"{"native":true,"bridge":false,"ccache":"ccache","version":"4","ccache_dir":"local","native_compiler":"g++","bridge_compiler":"","bridge_cc":"","hits":null,"misses":null,"dxvk_cache":"","reason":""}"#)?
+        assert report.native && report.native_mode == "unknown"
+        collect_ccache_stats(root, mut report)
+        assert report.hits.is_none() && report.misses.is_none()
+        fixture_file("$root/ccache.stats", "# input\ndirect_cache_miss\nlocal_storage_hit\ncalled_for_link\n")?
+        collect_ccache_stats(root, mut report)
+        assert report.hits.is_none() && report.misses.is_none()
+        fixture_file("$root/ccache.stats", "preprocessed_cache_hit\ncache_miss\ndirect_cache_hit\n")?
+        collect_ccache_stats(root, mut report)
+        assert cache_outcomes(report) == "DevBench ccache hits=2 misses=1"
+    }
+}
+
+test "nvr hookless native ccache compiles cold, warm and one-file edits reproducibly when installed" {
+    provide { std.sys.Host, HostBridge } {
+        let ccache = std.sys.which("ccache", .BinaryOnly) ?? return
+        let cpp = std.sys.which("g++", .BinaryOnly) ?? return
+        let cache_bin = std.path.parent(ccache)?
+        let cpp_bin = std.path.parent(cpp)?
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let src = "$root/checkout"
+        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/lab" }
+        fixture_runtime(src, paths)?
+        for name in ["dxgi.dll", "d3d11.dll", "screen.bin"] { fixture_file("${paths.live}/bridge/bin/$name", "fixture")? }
+        fixture_file("$src/first.cpp", "int first() { return 11; }\n")?
+        fixture_file("$src/second.cpp", "int second() { return 22; }\n")?
+        fixture_file("$src/build.sh", r#"#!/bin/sh
+set -eu
+mkdir build
+if [ -n "${EXPLICIT_CACHE:-}" ]; then
+    ccache g++ -O2 -fPIC -c first.cpp -o build/first.o
+else
+    g++ -O2 -fPIC -c first.cpp -o build/first.o
+fi
+g++ -O2 -fPIC -c second.cpp -o build/second.o
+g++ -shared build/first.o build/second.o -o build/nvr.so
+touch build/nvr.json
+"#)?
+        fixture_file("$src/bridge/build-layer.sh", r#"#!/bin/sh
+set -eu
+mkdir -p bridge/shading/build
+touch bridge/shading/build/nier.so bridge/shading/build/nier.json
+"#)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$cache_bin:$cpp_bin:/usr/bin:/bin")
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+            let report = NvrCacheReport {}
+            let auto = NvrCacheOptions {}
+            let cold = build_nvr_cached(src, "cold", false, paths, auto, mut report)?
+            assert report.native_mode == "launcher"
+            assert report.hits == .Some(0) && report.misses == .Some(2)
+            let warm = build_nvr_cached(src, "warm", false, paths, auto, mut report)?
+            assert report.hits == .Some(2) && report.misses == .Some(0)
+            assert digest_file("$cold/build/nvr.so")? == digest_file("$warm/build/nvr.so")?
+            fixture_file("$src/first.cpp", "int first() { return 33; }\n")?
+            let edit = build_nvr_cached(src, "edit", false, paths, auto, mut report)?
+            assert report.hits == .Some(1) && report.misses == .Some(1)
+            assert digest_file("$edit/build/nvr.so")? != digest_file("$warm/build/nvr.so")?
+            let clean = build_nvr_cached(src, "clean", false, paths, NvrCacheOptions { no_ccache: true }, mut report)?
+            assert !report.native && report.hits.is_none() && report.misses.is_none()
+            assert digest_file("$edit/build/nvr.so")? == digest_file("$clean/build/nvr.so")?
+            std.sys.Env.Test.set("EXPLICIT_CACHE", "1")
+            let explicit = build_nvr_cached(src, "explicit", false, paths, auto, mut report)?
+            assert report.hits == .Some(2) && report.misses == .Some(0)
+            assert digest_file("$explicit/build/nvr.so")? == digest_file("$clean/build/nvr.so")?
+        }
+    }
+}
+
+test "nvr hookless preflight avoids recursive, ambiguous and unavailable tools" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let bin = "$root/bin"
+        let work = "$root/work"
+        fixture_cache_tools(bin)?
+        fixture_checkout(work)?
+        let base = Map.new<str, str>()
+        base.insert("PATH", "$bin:/usr/bin:/bin")
+        base.insert("BIN", bin.clone())
+        base.insert("TRACE", "$root/trace")
+        base.insert("TMPDIR", root.clone())
+
+        let env = base.clone()
+        let report = NvrCacheReport {}
+        configure_ccache(root, root, work, false, false, mut env, mut report)?
+        configure_cache_stage(root, false, mut env, mut report)?
+        let out = std.sys.Process.run_status(runner_command(["/bin/sh", "-c", "g++ -c error.cpp"], work, env))?
+        assert out.status == std.sys.Exit.Code(31)
+        assert std.sys.Fs.read_text("$root/trace")? == "once g++ <-c> <error.cpp>\n"
+
+        std.sys.Fs.remove("$bin/g++")?
+        host_symlink("$bin/ccache", "$bin/g++")?
+        std.sys.Fs.remove("$bin/x86_64-w64-mingw32-gcc")?
+        base.insert("PATH", bin.clone())
+        for (key, value, reason) in [("CXX", "ccache g++", "unsupported CXX override"),
+                                     ("CXX", "g++", "already wrapped"),
+                                     ("PATH", ".:$bin", "relative build PATH"),
+                                     ("CCACHE_DISABLE", "1", "CCACHE_DISABLE")] {
+            report = NvrCacheReport {}
+            env = base.clone()
+            env.insert(key.clone(), value.clone())
+            let path = env.get("PATH")?
+            configure_ccache(root, root, work, true, false, mut env, mut report)?
+            let bridge = env.clone()
+            configure_cache_stage(root, false, mut env, mut report)?
+            configure_cache_stage(root, true, mut bridge, mut report)?
+            assert !report.native && report.native_reason.contains(reason)
+            assert env.get("PATH")? == path && env.get("CCACHE_DISABLE")? == "1"
+            assert !report.bridge && bridge.get("CCACHE_DISABLE")? == "1"
+            if key == "CXX" { assert report.bridge_reason.contains("gcc unavailable") }
+        }
+        env = base.clone()
+        std.sys.Fs.remove("$bin/ccache")?
+        report = NvrCacheReport {}
+        configure_ccache(root, root, work, true, false, mut env, mut report)?
+        assert report.native_reason == "ccache unavailable" && report.bridge_reason == "ccache unavailable"
+    }
+}
+
+test "nvr compiler cache selects renderer hooks and launchers independently" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        fixture_cache_tools("$root/bin")?
+        for native_hook in [false, true] {
+            let work = "$root/work-$native_hook"
+            fixture_checkout(work)?
+            if native_hook {
+                fixture_file("$work/tools/ccache.sh", "# helper")?
+                fixture_file("$work/build.sh", "echo $$NVR_CCACHE")?
+                fixture_file("$work/bridge/build-layer.sh", "echo $$NVR_CCACHE")?
+            } else {
+                fixture_file("$work/bridge/build.sh", "echo $$NVR_BRIDGE_CCACHE")?
+            }
+            let native = Map.new<str, str>()
+            native.insert("PATH", "$root/bin")
+            let report = NvrCacheReport {}
+            configure_ccache(root, root, work, true, false, mut native, mut report)?
+            let bridge = native.clone()
+            configure_cache_stage(root, false, mut native, mut report)?
+            configure_cache_stage(root, true, mut bridge, mut report)?
+            assert report.native && report.bridge
+            assert report.native_hook == native_hook && report.bridge_hook != native_hook
+            assert (native.get("NVR_CCACHE")? == "1") == native_hook
+            assert (bridge.get("NVR_BRIDGE_CCACHE")? == "1") != native_hook
+            assert native.contains("DEVBENCH_CCACHE") != native_hook
+            assert bridge.contains("DEVBENCH_CCACHE") == native_hook
+            assert (report.native_mode == "renderer") == native_hook
+            assert (report.bridge_mode == "launcher") == native_hook
+        }
+    }
+}

@@ -1,13 +1,13 @@
 namespace devbench
 
 priv fn build_nvr(src_dir: str, stage_name: str, rebuild_dxvk: bool, paths: RunnerPaths) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, HostBridge } fails { DevError } {
     let report = NvrCacheReport {}
     build_nvr_cached(src_dir, stage_name, rebuild_dxvk, paths, NvrCacheOptions {}, mut report)?
 }
 
 priv fn test_nvr(src_dir: str, paths: RunnerPaths, options: TestOptions = TestOptions {}) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, HostBridge } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, HostBridge } fails { DevError } {
     let report = NvrCacheReport {}
     test_nvr_cached(src_dir, paths, options, NvrCacheOptions {}, mut report)?
 }
@@ -230,6 +230,7 @@ fi
             std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
             std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
             std.sys.Env.Test.set("BUILD_DIR", "$root/untrusted")
+            std.sys.Env.Test.set("CCACHE_DISABLE", "1")
             let clean = build_nvr(src, "clean", true, paths)?
             assert std.sys.Fs.read_text("$clean/bridge/bin/dxgi.dll")? == "clean"
             assert !std.sys.Fs.exists("$root/state/cache/dxvk-objects")?
