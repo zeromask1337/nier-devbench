@@ -18,6 +18,7 @@ priv struct Shader {
 
 priv struct Program {
     id: u64 = 0
+    probe: bool = false
     vs: BurstStage = BurstStage {}
     fs: BurstStage = BurstStage {}
     cs: BurstStage = BurstStage {}
@@ -56,6 +57,38 @@ priv fn resource_extension(chain: u64, kind: u32) -> u64 needs { std.Unsafe } {
     0
 }
 
+// Only exact, opt-in digests are eligible. Use a digest constructed by the
+// layer for the filename, never a path supplied in a renderer option.
+priv fn requested_module(selection: str, digest: str) -> bool {
+    if digest.len() != 64 || selection.len() > 8 * 65 - 1 { return false }
+    let found = false
+    for token in selection.split(",") {
+        if token.len() != 64 { return false }
+        for i in 0..64u64 {
+            let c = token.byte(i)
+            if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+        }
+        if token == digest { found = true }
+    }
+    found
+}
+
+priv fn save_selected_module(bytes: [u8], sha: [u8]) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let selection = std.sys.Env.var("NIER_DEVBENCH_SPIRV") ?? return
+    let name = std.text.from_utf8_slice(sha) ?? return
+    if !requested_module(selection, name) { return }
+    let dir = profile_directory()
+    if dir.is_empty() { return }
+    let path = "${dir}$name.spv"
+    if std.sys.Fs.exists(path)? { return }
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(bytes)?
+    }
+    file.commit()?
+}
+
 // The caller owns the words for the duration of this call. Re-enter through
 // Blood's checked C ABI to borrow exactly codeSize bytes without copying
 // them or retaining a pointer into the caller's create record.
@@ -68,6 +101,11 @@ priv fn shader_record(bytes: [u8], mut stage: BurstStage) -> u32 {
     for i in 0..64u64 { stage.sha[i] = hashes[i] }
     for i in 0..16u64 { stage.fnv[i] = hashes[64 + i] }
     if flags & 4 != 0 {
+        provide { std.sys.Host } {
+            save_selected_module(bytes, hashes[0..64]) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("DevBench could not export the selected shader"),
+            }
+        }
         let name = shader_match(bytes)
         if name.len() <= stage.matcher.len() {
             for i in 0..name.len() { stage.matcher[i] = name.byte(i) }
@@ -159,6 +197,10 @@ priv fn resource_after(mut v: Device, op: u32, args: [u64], status: i32) needs {
             }
             v.res.serial += 1
             p.id = v.res.serial
+            if !v.rec.selection.is_empty() && p.fs.bytes > 0 {
+                let digest = std.text.from_utf8_slice(p.fs.sha) ?? ""
+                p.probe = requested_module(v.rec.selection, digest)
+            }
             v.res.programs.insert(h, move p)
             v.rec.pipelines += 1
         }

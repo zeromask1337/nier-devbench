@@ -15,6 +15,7 @@ test "cli log streaming preserves split text, empty lines and a final partial ro
         let summary = RunSummary { command: "vvl" }
         session_logs(SessionInfo { id: "vvl", build: "stock", log_dir: "/" }, 0, mut summary)?
         assert summary.vvl_errors == .Some(4)
+        assert summary.vvl_examples.len() == 4 && summary.vvl_examples[0] == "VUID-3 VUID-4"
         assert summary.vvl_log_status == .Some("diagnostics")
     }
 }
@@ -26,6 +27,7 @@ test "cli validation log coverage distinguishes missing data from zero diagnosti
         for text in ["", "  \n\t\n"] {
             session_logs(session, 0, mut summary)?
             assert summary.vvl_errors.is_none() && summary.vvl_log_status == .Some("no_log_data")
+            assert summary.vvl_examples.is_empty()
             assert !std.json.encode(summary).contains("vvl_errors")
             std.sys.write_text("/game.log", text)?
         }
@@ -37,6 +39,10 @@ test "cli validation log coverage distinguishes missing data from zero diagnosti
         std.sys.write_text("/steam-524220.log", "SYNC-HAZARD-WRITE-AFTER-READ\n")?
         session_logs(session, 0, mut summary)?
         assert summary.vvl_errors == .Some(1) && summary.vvl_log_status == .Some("diagnostics")
+        assert summary.vvl_examples == ["SYNC-HAZARD-WRITE-AFTER-READ"]
+        std.sys.write_text("/steam-524220.log", "")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_errors == .Some(0) && summary.vvl_examples.is_empty()
     }
 }
 
@@ -127,6 +133,13 @@ test "cli previews timed work without starting a session or creating output" {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let out = tmp.join("unused")?
+        for flag in ["", " --profile-draws"] {
+            let probe = parse_command("vvl --locations flooded_city$flag".split(" "))?
+            let check = benchmark_plan(probe, load_locations()?, cli_paths())?
+            assert check.profile_draws == !flag.is_empty() && check.profile == check.profile_draws
+            let work = std.json.Value.parse(benchmark_workload(check)?)?
+            assert work.get("profile_bursts")?.as_u64() == .Some(if check.profile_draws { 1u64 } else { 0u64 })
+        }
         let args = "abba --a A --b B --locations abandoned_factory,flooded_city --motion still,orbit360 --seconds 6 --warmup 12 --profile --dry-run --out $out"
         let argv = "$args --blocks 2 --max-sessions 8 --capture-once".split(" ")
         let cmd = parse_command(argv)?
@@ -554,5 +567,18 @@ test "historical analysis uses the selected checkout and preserves input dataset
         fixture_file("$src/tools/analyze.py", simulate)?
         assert analyze_saved(.Windows { src: src.clone(), directory: trial.clone() }, "$root/state")?.trim() == "ok"
         assert std.sys.Fs.read_text("$trial/nvml.csv")? == "input"
+    }
+}
+
+test "cli validation logging preserves example limits without hiding synchronization hazards" {
+    provide { std.sys.MemFs } {
+        let line = "SYNC-HAZARD-WRITE-AFTER-READ"
+        let long = "x".repeat(4100)
+        let repeated = "$line\n".repeat(10)
+        std.sys.write_text("/game.log", "VUID-$long\n$repeated")?
+        let summary = RunSummary { command: "vvl" }
+        session_logs(SessionInfo { id: "vvl", build: "stock", log_dir: "/" }, 0, mut summary)?
+        assert summary.vvl_errors == .Some(11) && summary.vvl_log_status == .Some("diagnostics")
+        assert summary.vvl_examples.len() == 8 && summary.vvl_examples[0] == line
     }
 }

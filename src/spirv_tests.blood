@@ -1,0 +1,156 @@
+namespace devbench
+
+// Handwritten one-thread compute entry point with an empty body.
+priv fn fixture_spirv() -> Vec<u8> {
+    let words: Vec<u32> = [
+        0x07230203, 0x00010000, 0, 5, 0,
+        0x00020011, 1,                          // Shader
+        0x0003000e, 0, 1,                       // Logical GLSL450
+        0x0005000f, 5, 3, 0x6e69616d, 0,        // GLCompute %3 "main"
+        0x00060010, 3, 17, 1, 1, 1,             // LocalSize
+        0x00020013, 1, 0x00030021, 2, 1,       // void, void()
+        0x00050036, 1, 3, 0, 2, 0x000200f8, 4, // function, label
+        0x000100fd, 0x00010038,                 // return, end
+    ]
+    let data = Vec.filled<u8>(words.len() * 4, 0)
+    let dst = data.view_of_mut()
+    for i in 0..words.len() { std.bytes.store_u32_le_slice(mut dst, i * 4, words[i]) }
+    data
+}
+
+test "SPIR-V analysis validates the capture and binds raw-ID disassembly to the module" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let dir = state_dir(paths.state_root, ["runs", "session", "prof"])?
+        let data = fixture_spirv()
+        let digest = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        let path = "$dir/$digest.spv"
+        std.sys.Fs.write(path, data)?
+        let args: Vec<str> = ["analyze", "spirv", path.clone(), "--sha256", digest.clone()]
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let .Analyze(action) = cmd else { fail value_err("Expected analyze spirv") }
+        let output = analyze_saved(action, paths.state_root)?
+        assert output.contains("OpEntryPoint GLCompute %3") && output.contains("OpReturn")
+        record.output_sha256 = text_digest(output)
+        record_result(cmd, mut record, output)?
+        let id = save_record(record, output, paths)?
+        assert verify_evidence(id, "analyze", .None, .None, paths)?.contains(digest)
+        assert load_record(id, "analyze", paths)?.artifacts.get(path)? == digest
+        fixture_file(path, "changed")?
+        assert (try record_result(cmd, mut record, output)).is_err()
+        assert (try verify_evidence(id, "analyze", .None, .None, paths)).is_err()
+    }
+}
+
+test "SPIR-V analysis rejects escaped paths, bad digests, malformed sizes and invalid instructions" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let dir = state_dir(root, ["runs", "session", "prof"])?
+        let path = "$dir/module.spv"
+        let data = fixture_spirv()
+        std.sys.Fs.write(path, data)?
+        let digest = digest_file(path)?
+        assert (try disassemble_capture(path, "1234", root)).is_err()
+        assert (try disassemble_capture(path, text_digest("wrong"), root)).is_err()
+        std.sys.Fs.write("$root/module.spv", data)?
+        assert (try disassemble_capture("$root/module.spv", digest, root)).is_err()
+        host_symlink("$root/module.spv", "$dir/link.spv")?
+        assert (try disassemble_capture("$dir/link.spv", digest, root)).is_err()
+        assert (try disassemble_capture("$dir/../prof/module.spv", digest, root)).is_err()
+        for size in [16u64, 21u64, MAX_CAPTURE_BYTES + 4] {
+            std.sys.Fs.write(path, Vec.filled<u8>(size, 0))?
+            let bad_size = try disassemble_capture(path, digest, root)
+            assert (bad_size.err() ?? runtime_err("")).message.contains("size")
+        }
+        data[0] = 0
+        std.sys.Fs.write(path, data)?
+        let bad_magic = try disassemble_capture(path, digest_file(path)?, root)
+        assert (bad_magic.err() ?? runtime_err("")).message.contains("magic")
+        data[0] = 3
+        std.sys.Fs.write(path, data.slice(0, data.len() - 4))?
+        let no_end = try disassemble_capture(path, digest_file(path)?, root)
+        assert (no_end.err() ?? runtime_err("")).message.contains("spirv-val")
+    }
+}
+
+test "SPIR-V replay requires a session ID and one to eight distinct lowercase digests" {
+    let sid = "a".repeat(32)
+    let hash = text_digest("one")
+    let hashes = Vec.new<str>()
+    for i in 0..8u64 { hashes.push(text_digest("$i")) }
+    let eight = std.text.join(hashes, ",")
+    let _ = parse_command(["test-nvr", "--src", ".", "--spirv-replay", "$sid/$hash"])?
+    let _ = parse_command(["test-nvr", "--src", ".", "--dxvk", "--gpu", "--spirv-replay", "$sid/$eight"])?
+    for spec in ["", "$sid", "$sid/", "../$hash", "$sid/../$hash", "$sid/$hash/", "x$sid/$hash",
+                 "${"A".repeat(32)}/$hash", "${"0".repeat(31)}/$hash", "$sid/${"F".repeat(64)}", "$sid/f",
+                 "$sid/$hash,$hash", "$sid/$hash,", "$sid/,$hash", "$sid/$eight,$hash"] {
+        let parsed: Option<DevCommand> = try parse_command(["test-nvr", "--src", ".", "--spirv-replay", spec.clone()])
+        assert parsed.is_none()
+    }
+}
+
+test "SPIR-V replay scrubs inherited variables, checks every input and pass line and verifies both artifacts" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { state_root: "$root/state", lab: "$root/lab", archive: "$root/archive" }
+        let src = "$root/fixture"
+        fixture_source(src)?
+        fixture_routes(paths.archive)?
+        fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
+        fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
+        let sid = "b".repeat(32)
+        let dir = state_dir(paths.state_root, ["runs", sid.clone(), "prof"])?
+        let data = fixture_spirv()
+        let a = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        std.sys.Fs.write("$dir/$a.spv", data)?
+        data[8] = 1 // change the generator's version without changing the instructions
+        let b = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        let second = "$dir/$b.spv"
+        let spec = "$sid/$a,$b"
+        let opts = TestOptions { spirv_replay: .Some(spec.clone()) }
+        let pass = "PASS authored shaders and available AO tap rewrites"
+        let suite = "#!/bin/sh\nset -eu\necho '$pass vulkan1.2'\necho '$pass vulkan1.3'\n"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+            std.sys.Env.Test.set("NVR_TEST_SPIRV_REPLAY", "inherited")
+            std.sys.Env.Test.set("NVR_TEST_SPIRV_REPLAY_SHA256", "inherited")
+            let script = "$src/tests/run.sh"
+            fixture_file(script, "$suite\n[ -z \"$${NVR_TEST_SPIRV_REPLAY:-}\" ]\n[ -z \"$${NVR_TEST_SPIRV_REPLAY_SHA256:-}\" ]\n")?
+            let _ = test_nvr(src, paths)?
+            assert ((try test_nvr(src, paths, opts)).err() ?? runtime_err("")).message.contains("regular")
+            std.sys.Fs.write("$root/external.spv", data)?
+            host_symlink("$root/external.spv", second)?
+            assert ((try test_nvr(src, paths, opts)).err() ?? runtime_err("")).message.contains("absolute")
+            std.sys.Fs.remove(second)?
+            std.sys.Fs.write(second, fixture_spirv())?
+            assert ((try test_nvr(src, paths, opts)).err() ?? runtime_err("")).message.contains("mismatch")
+            std.sys.Fs.write(second, data)?
+            let check = "[ \"$$NVR_TEST_SPIRV_REPLAY\" = '$dir' ]\n[ \"$$NVR_TEST_SPIRV_REPLAY_SHA256\" = '$a,$b' ]\n"
+            let first = "$suite$check\necho 'PASS SPIR-V replay $a'\n"
+            fixture_file(script, first)?
+            assert ((try test_nvr(src, paths, opts)).err() ?? runtime_err("")).message.contains("evidence for $b")
+            fixture_file(script, "$first\necho 'PASS SPIR-V replay $b'\n")?
+            let args: Vec<str> = ["test-nvr", "--src", src.clone(), "--spirv-replay", spec.clone()]
+            let cmd = parse_command(args)?
+            let record = begin_record(cmd, args, paths)?
+            let output = test_nvr(src, paths, opts)?
+            record.output_sha256 = text_digest(output)
+            record_result(cmd, mut record, output)?
+            let id = save_record(record, output, paths)?
+            assert verify_evidence(id, "test-nvr", .Some(src.clone()), .None, paths)?.contains(spec)
+            assert record.artifacts.len() == 2 && record.artifacts.get(second)? == b
+            std.sys.Fs.write(second, fixture_spirv())?
+            assert (try record_result(cmd, mut record, output)).is_err()
+            assert (try verify_evidence(id, "test-nvr", .Some(src.clone()), .None, paths)).is_err()
+        }
+    }
+}

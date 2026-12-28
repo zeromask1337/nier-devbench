@@ -14,6 +14,7 @@ pub struct BurstInfo {
     pub skipped: u32 = 0
     pub result: i32 = 0
     pub profile_draws: u32 = 0
+    pub overdraw: u32 = 0
 }
 
 @repr(C)
@@ -47,6 +48,9 @@ pub struct BurstEvent {
     pub color_w: u32 = 0
     pub color_h: u32 = 0
     pub clears: u32 = 0
+    pub fs_invocations: u64 = 0
+    pub passed_samples: u64 = 0
+    pub coverage_status: u32 = 0
 }
 
 @repr(C)
@@ -125,7 +129,7 @@ priv fn burst_decimal(mut out: std.bytes.Bytes, value: f64, precision: u64) fail
     if sci { out.push_bytes(b[at..]) }
 }
 
-priv fn append_event(mut out: std.bytes.Bytes, e: BurstEvent, period_ns: f64) fails { std.sys.IoError } {
+priv fn append_event(mut out: std.bytes.Bytes, e: BurstEvent, period_ns: f64, overdraw: bool = false) fails { std.sys.IoError } {
     if e.bits == 0 || e.bits > 64 { fail burst_error() }
     // A counter may wrap even inside one draw. Unavailable timestamps are
     // preserved in the raw columns, with zero duration as in the old log.
@@ -161,6 +165,12 @@ priv fn append_event(mut out: std.bytes.Bytes, e: BurstEvent, period_ns: f64) fa
     let tail: [u32; 6] = [e.x, e.y, e.z, e.barriers, e.color_w, e.color_h]
     for value in tail { csv_num(mut out, value.to_u64()) }
     out.push_u64(e.clears.to_u64())
+    if overdraw {
+        out.push_byte(',')
+        csv_num(mut out, e.fs_invocations)
+        csv_num(mut out, e.passed_samples)
+        out.push_u64(e.coverage_status.to_u64())
+    }
     out.push_byte('\n')
 }
 
@@ -286,6 +296,7 @@ priv fn burst_metadata(tag: str, info: BurstInfo) -> str fails { std.sys.IoError
     w.field_u64("skipped", info.skipped.to_u64())
     w.field_i64("result", info.result.to_i64())
     w.field_bool("profile_draws", info.profile_draws != 0)
+    if info.overdraw != 0 { w.field_bool("overdraw", true) }
     w.end_object()
     w.newline()
     w.finish()
@@ -313,7 +324,11 @@ priv fn publish_burst(directory: str, tag: str, info: BurstInfo, next: (mut Burs
     // A failed retry must not leave the previous completion marker visible.
     clear_marker("${base}done")?
     let out = BurstOutput {}
-    out.events.push_str(EVENT_FIELDS)
+    if info.overdraw == 0 { out.events.push_str(EVENT_FIELDS) }
+    else {
+        out.events.push_str(EVENT_FIELDS[..EVENT_FIELDS.len() - 1])
+        out.events.push_str(",fs_invocations,passed_samples,coverage_status\n")
+    }
     out.shaders.push_str(SHADER_FIELDS)
     let e_file = std.sys.AtomicFile.create("${base}events.csv", 0o644)?
     let s_file = std.sys.AtomicFile.create("${base}shaders.csv", 0o644) catch {

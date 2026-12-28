@@ -80,6 +80,11 @@ priv enum AnalysisCommand {
         @cli.Command(value_name: "SHA256", help: "Require this fragment shader on the same draw as --require-layout") require_fs: Option<str>
         @cli.Command(value_name: "W,H", help: "Require this first color image size on the same draw as --require-layout") require_color_extent: Option<str>
     }
+    /// Validate and disassemble a captured SPIR-V module with its full SHA-256
+    Spirv {
+        @cli.Command(positional: true) path: str
+        sha256: str
+    }
     /// Rank uncovered shaders in saved bursts
     Discover {
         src: str
@@ -190,7 +195,11 @@ priv enum DevCommand {
     /// Rank shaders missing NVR coverage
     Discover { @cli.Command(default: "stock") build: str, src: str, run: BenchmarkArgs }
     /// Run with Vulkan validation enabled
-    Vvl { @cli.Command(default: "live-v31") build: str, run: BenchmarkArgs }
+    Vvl {
+        @cli.Command(default: "live-v31") build: str
+        run: BenchmarkArgs
+        @cli.Command(help: "Collect a per-draw profile after each validation window") profile_draws: bool
+    }
     /// Build and stage a renderer
     BuildNvr {
         src: str
@@ -204,6 +213,8 @@ priv enum DevCommand {
         src: str
         @cli.Command(help: "Also run synthetic Vulkan GPU tests") gpu: bool
         @cli.Command(help: "Rebuild DXVK and test its patched sources") dxvk: bool
+        @cli.Command(value_name: "SESSION/SHA256[,SHA256...]", help: "Replay up to eight pinned private SPIR-V captures")
+        spirv_replay: Option<str>
         @cli.Command(help: "Reuse a named development Ninja tree with --dxvk") dxvk_cache: Option<str>
         @cli.Command(help: "Disable native and DXVK compiler caching for this run") no_ccache: bool
     }
@@ -299,6 +310,9 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
         }
     }
     let cmd = cli.parse<DevCommand>(tokens)?
+    if cmd is .TestNvr { spirv_replay: .Some(spec), .. } {
+        let _ = parse_spirv_replay(spec, STATE_ROOT)?
+    }
     // Reject oversized A/B/B/A runs before evidence collection hashes the
     // staged files for either arm. Each block always launches four sessions.
     if cmd is .Abba { pairs, max_sessions, .. } {
@@ -410,6 +424,7 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
             let target = profile_target(require_layout, require_fs, require_color_extent)?
             analyze_profile_json(load_profile(path, tag)?, target)?
         },
+        .Spirv { path, sha256 } => disassemble_capture(path, sha256, state_root)?,
         .Counters { dxvk, stderr } => collect_counters_json(dxvk, stderr, Map.new())?,
         .Tail { prof_dir, start_mono_ns, end_mono_ns } => {
             let rows = tail_frames(prof_dir, start_mono_ns, end_mono_ns)?
@@ -752,6 +767,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
     @std.Json(omit_empty) vvl_errors: Option<u64> = .None
     @std.Json(omit_empty) vvl_log_status: Option<str> = .None
+    @std.Json(omit_empty) vvl_examples: Vec<str> = []
     @std.Json(omit_empty) discover: Option<CoverageAnalysis> = .None
 }
 
@@ -791,6 +807,17 @@ priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: b
     Stabilization {}
 }
 
+priv fn read_live_profile(path: str, tag: str, plan: BenchmarkPlan) -> ProfileAnalysis
+    needs { std.sys.Fs } fails { DevError } {
+    let data = load_profile(path, .None)?
+    if plan.profile_only || plan.command == "vvl" {
+        validate_screen_burst(data, tag, plan.profile_draws)?
+    }
+    let analysis = analyze_profile(data)?
+    if !analysis.valid { fail runtime_err("Incomplete GPU profile $tag at $path") }
+    analysis
+}
+
 priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkPlan, spec: LocationSpec, mode: str,
                    mut summary: RunSummary)
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
@@ -817,11 +844,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
         let path = burst.result ?? fail runtime_err("Missing profile path for $tag")
         summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
         profile = .Some(summary.phase_timing.during("profile_analysis", tag) { =>
-            let data = load_profile(path, .None)?
-            if plan.profile_only { validate_screen_burst(data, tag, plan.profile_draws)? }
-            let analysis = analyze_profile(data)?
-            if !analysis.valid { fail runtime_err("Incomplete GPU profile $tag in ${ctx.ctl.prof_dir}") }
-            analysis
+            read_live_profile(path, tag, plan)?
         }?)
     }
     let capture: Option<str> = .None
@@ -909,8 +932,19 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
             summary.phase_timing.checkpoint(plan.out, "sample $id")?
             let (stats, cpu, scene) = measure_window(ctx.client, ctx.ctl, "still", plan.seconds, ctx.game_pid,
                 spec, Stabilization {}, mut summary.phase_timing)?
-            summary.results.push(BenchmarkRow { stats, cpu, scene: .Some(move scene), location: id.clone(), motion: "still",
-                tag: "${ctx.prefix}_${id}_vvl", build: ctx.build.clone(), session: ctx.session.clone() })
+            let tag = "${ctx.prefix}_${id}_vvl"
+            let row = BenchmarkRow { stats, cpu, scene: .Some(move scene), location: id.clone(), motion: "still",
+                tag: tag.clone(), build: ctx.build.clone(), session: ctx.session.clone() }
+            if plan.profile_draws {
+                summary.phase_timing.checkpoint(plan.out, "profile $tag")?
+                let path = summary.phase_timing.during("profile", tag) { =>
+                    ctx.ctl.trigger_profile(tag, BURST_FRAMES, 60.0, true)?
+                }?
+                row.profile = .Some(summary.phase_timing.during("profile_analysis", tag) { =>
+                    read_live_profile(path, tag, plan)?
+                }?)
+            }
+            summary.results.push(move row)
         }
     }
     for i in first..summary.results.len() {
@@ -948,11 +982,17 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
     if summary.command == "vvl" {
         let errors = 0u64
         let nonempty = false
+        summary.vvl_examples.clear()
         for log in [proton, game] {
             if log is .Some(path) {
                 read_log_lines(path, { line =>
                     if !nonempty && !std.text.trim_view(line).is_empty() { nonempty = true }
-                    if line.contains("Validation Error") || line.contains("VUID-") || line.contains("SYNC-HAZARD") { errors += 1 }
+                    if line.contains("Validation Error") || line.contains("VUID-") || line.contains("SYNC-HAZARD") {
+                        errors += 1
+                        if summary.vvl_examples.len() < 8 && line.len() <= 4096 {
+                            summary.vvl_examples.push(line.to_owned())
+                        }
+                    }
                 }) catch { e => fail io_to_dev(e) }
             }
         }
@@ -1105,7 +1145,7 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             ("abba", run.clone(), [a.clone(), b.clone(), b.clone(), a.clone()], [oa.clone(), ob.clone(), ob, oa])
         },
         .Discover { run, build, .. } => ("discover", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
-        .Vvl { run, build } => ("vvl", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
+        .Vvl { run, build, .. } => ("vvl", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
         _ => fail value_err("Expected a benchmark command"),
     }
     let ids = if args.locations == "all" { catalog.keys() } else { args.locations.split(",") }
@@ -1144,7 +1184,11 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.capture_once = timing.capture_once
             plan.warmup = warmup
         },
-        .Vvl { .. } => plan.seconds = 4.0,
+        .Vvl { profile_draws, .. } => {
+            plan.seconds = 4.0
+            plan.profile = profile_draws
+            plan.profile_draws = profile_draws
+        },
         _ => (),
     }
     plan
@@ -1219,10 +1263,10 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             paths.expected_source = expected_source.clone()
             build_nvr_cached(src, tag, dxvk, paths, NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
-        .TestNvr { src, gpu, dxvk, dxvk_cache, no_ccache } => {
+        .TestNvr { src, gpu, dxvk, spirv_replay, dxvk_cache, no_ccache } => {
             let paths = cli_paths()
             paths.expected_source = expected_source.clone()
-            test_nvr_cached(src, paths, TestOptions { gpu, dxvk },
+            test_nvr_cached(src, paths, TestOptions { gpu, dxvk, spirv_replay: spirv_replay.clone() },
                 NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
         .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths())?,

@@ -46,6 +46,23 @@ priv fn screen_fixture(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } 
         r#"{"tag":"00_desert_center_still","pid":1,"first_frame":1,"frames":24,"requested_frames":24,"profile_draws":true,"queries":48,"missing":0,"result":0,"skipped":0}"#)?
 }
 
+test "validation profiles must match the requested burst and include per-draw data" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prof")?
+        screen_fixture("/prof")?
+        let tag = "00_desert_center_still"
+        let stem = "/prof/$tag"
+        let plan = BenchmarkPlan { command: "vvl", builds: ["stock"], locations: ["desert_center"],
+            profile: true, profile_draws: true, out: "/prof" }
+        assert read_live_profile(stem, tag, plan)?.valid
+        assert (try read_live_profile(stem, "other", plan)).is_err()
+        let meta = profile_object("$stem.meta.json")?
+        meta.insert("profile_draws", std.json.Value.Bool { value: false })
+        std.sys.write_text("$stem.meta.json", std.json.encode(meta))?
+        assert (try read_live_profile(stem, tag, plan)).is_err()
+    }
+}
+
 test "profile only requires a complete matching presentation range and requested draw mode" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/prof")?

@@ -364,7 +364,7 @@ priv fn dxvk_object_dir(cache: str, name: str, env: Map<str, str>, src: str, wor
 
 // The shared lock covers the whole workspace lifetime, including publication.
 priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: RunnerPaths,
-                      gpu: bool, options: NvrCacheOptions, mut report: NvrCacheReport) -> str
+                      gpu: bool, options: NvrCacheOptions, mut report: NvrCacheReport, replay: Option<SpirvReplay> = .None) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, HostBridge } fails { DevError } {
     let cache = state_dir(paths.state_root, ["cache"])?
     if is_relative_to(cache, src) { fail value_err("NVR source must not contain the build cache") }
@@ -429,7 +429,19 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
         bridge = work.clone()
     }
     let .Some(dest) = target else {
+        if replay is .Some(selection) {
+            env.insert("NVR_TEST_SPIRV_REPLAY", selection.dir.clone())
+            env.insert("NVR_TEST_SPIRV_REPLAY_SHA256", std.text.join(selection.hashes, ","))
+        }
         let result = nvr_suite(src, work, mut env, paths)?
+        if replay is .Some(selection) {
+            let lines = result.split("\n")
+            for hash in selection.hashes {
+                if !lines.contains("PASS SPIR-V replay $hash") {
+                    fail runtime_err("Missing SPIR-V replay evidence for $hash")
+                }
+            }
+        }
         if gpu {
             result.push(checked_run(runner_command(["./tests/gpu.sh"], work, env))?)
             result.push("\nPASS synthetic Vulkan GPU tests")
@@ -457,8 +469,11 @@ pub fn build_nvr_cached(src_dir: str, stage_name: str, rebuild_dxvk: bool, paths
     nvr_workspace(src, .Some(move target), rebuild_dxvk, paths, false, options, mut report)?
 }
 
-@derive(Copy)
-pub struct TestOptions { pub gpu: bool = false, pub dxvk: bool = false }
+pub struct TestOptions {
+    pub gpu: bool = false
+    pub dxvk: bool = false
+    pub spirv_replay: Option<str> = .None
+}
 
 pub fn test_nvr_cached(src_dir: str, paths: RunnerPaths, options: TestOptions, cache: NvrCacheOptions,
                         mut report: NvrCacheReport) -> str
@@ -468,7 +483,15 @@ pub fn test_nvr_cached(src_dir: str, paths: RunnerPaths, options: TestOptions, c
     let src = validate_source(src_dir, paths)?
     scan_leaks(src)?
     defer scan_leaks(src)?
-    nvr_workspace(src, .None, options.dxvk, paths, options.gpu, cache, mut report)?
+    let replay: Option<SpirvReplay> = .None
+    if options.spirv_replay is .Some(spec) {
+        let selection = parse_spirv_replay(spec, paths.state_root)?
+        for hash in selection.hashes {
+            let _ = check_spirv_capture("${selection.dir}/$hash.spv", hash, paths.state_root, false)?
+        }
+        replay = .Some(move selection)
+    }
+    nvr_workspace(src, .None, options.dxvk, paths, options.gpu, cache, mut report, replay)?
 }
 
 priv fn runner_has(values: [str], value: str) -> bool {

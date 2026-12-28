@@ -113,7 +113,9 @@ priv fn set_recording(mut v: Device, node: u64, recording: bool) needs { std.Uns
     if rd64(mutex, FAST_NODE) == node {
         let key = rd64(node, KEY)
         wr64(node + BATCH, DETAIL, if recording && v.rec.detailed { 1u64 } else { 0u64 })
-        VK.key_store(mutex + PROFILE_KEY, if recording { key } else { 0u64 }, RELEASE)
+        // Per-draw queries must enclose the real draw, before any batching.
+        let fast = recording && (!v.rec.detailed || v.rec.selection.is_empty())
+        VK.key_store(mutex + PROFILE_KEY, if fast { key } else { 0u64 }, RELEASE)
         VK.key_store(mutex + FAST_KEY, if recording { 0u64 } else { key }, RELEASE)
     }
     let _ = VK.unlock(mutex)
@@ -152,6 +154,14 @@ priv fn control(mut v: Device, node: u64, family: u32) -> Option<ResetPlan>
     v.rec.count = plan.frames
     v.rec.capacity = plan.queries
     v.rec.detailed = plan.detailed != 0
+    if v.rec.detailed && !v.rec.selection.is_empty() {
+        if v.host_reset && v.rec.coverage_features {
+            v.rec.coverage = create_coverage(v.vk)
+        }
+        if v.rec.coverage.fs == 0 {
+            std.sys.Stdio.eprintln("DevBench overdraw unavailable. Check enabled device features and query pools.")
+        }
+    }
     if v.host_reset {
         VK.v4(v.vk.ResetQueryPool, v.vk.handle, v.rec.pool, 0, plan.queries.to_u64())
         v.rec.pre_reset = true

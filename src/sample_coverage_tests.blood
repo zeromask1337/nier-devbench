@@ -15,6 +15,8 @@ test "sample coverage checks 4x parent rows even under a zero legacy audit" {
         let data = load_profile("/test", .None)?
         let result = analyze_profile(data)?
         assert result.valid && !result.sample_shading_ok
+        assert result.shaders.len() == 1 && result.shaders[0].raster_samples == .Some(4)
+        assert result.shaders[0].color_samples == .Some(4) && result.shaders[0].depth_samples == .Some(4)
         let c = result.sample_coverage.totals
         assert c.status == "fail" && c.observed_draws == 1 && c.eligible_draws == 1
         assert c.measured_draws == 1 && c.violating_draws == 1 && c.unknown_draws == 0
@@ -134,5 +136,38 @@ test "sample coverage checks legacy 8x counters and reconciles new layer layouts
         assert mismatch.valid && !mismatch.sample_shading_ok && !mismatch.sample_coverage.consistent
         assert mismatch.sample_coverage.totals.status == "unknown"
         assert mismatch.sample_coverage.layouts[0].counts.status == "unknown"
+    }
+}
+
+test "sample activation and overdraw count the same draw once each" {
+    provide { std.sys.MemFs } {
+        let fs = "f".repeat(64)
+        std.sys.write_text("/test.meta.json", r#"{"first_frame":11,"frames":1,"missing":0,"queries":4,"overdraw":true}"#)?
+        std.sys.write_text("/test.audit.json", r#"{"draws_8x":0,"sample_shading_draws":0,"unknown_draws":0}"#)?
+        std.sys.write_text("/test.events.csv", r#"event,frame,op,parent,gpu_us,w,h,samples,depth_samples,draws,color_w,color_h,fs_invocations,passed_samples,coverage_status
+1,11,render,0,10,10,5,1,4,1,10,5,0,0,0
+3,11,draw,1,9,0,0,0,0,1,0,0,200,40,1
+"#)?
+        let header = "event,frame,pipeline,fs_sha,raster_samples,sample_shading,has_sample_rate_spirv,draws"
+        std.sys.write_text("/test.shaders.csv", "$header\n1,11,42,$fs,4,0,0,1\n3,11,42,$fs,4,0,0,1\n")?
+        let data = load_profile("/test", .None)?
+        let target = profile_target(.Some("4,1,4"), .Some(fs.clone()), .Some("10,5"))?
+        let result = std.json.decode<ProfileAnalysis>(analyze_profile_json(data, target)?)?
+        assert result.valid && result.sample_shading_ok && result.sample_coverage.totals.observed_draws == 1
+        let hit = result.sample_coverage.activation ?? fail value_err("Missing activation")
+        assert hit.matched_draws == 1
+        assert result.shaders.len() == 1 && result.shaders[0].draws == 1
+        assert result.shaders[0].color_samples == .Some(1) && result.shaders[0].depth_samples == .Some(4)
+        assert result.particle_coverage.len() == 1 && result.particle_coverage[0].complete
+        assert result.particle_coverage[0].draws_measured == 1 && result.particle_coverage[0].fs_invocations == 200
+        assert result.particle_coverage[0].passed_samples == 40
+        let wrong = profile_target(.Some("4,4,4"), .Some(fs), .Some("10,5"))?
+        assert (try analyze_profile(data, wrong)).is_err()
+        data.events[1].coverage_status = 2
+        let partial = analyze_profile(data, target)?
+        assert partial.sample_shading_ok && !partial.particle_coverage[0].complete
+        assert partial.particle_coverage[0].draws_missing == 1
+        data.shaders[0].sample_shading = .Some(1)
+        assert (try analyze_profile(data, target)).is_err()
     }
 }

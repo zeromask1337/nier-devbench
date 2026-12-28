@@ -1,0 +1,105 @@
+namespace telemetry
+
+// Per-draw diagnostic for named FS digests. Draw timing in these bursts is
+// perturbed by two sets of queries. Use a separate unprobed session for FPS.
+@derive(Copy)
+priv struct CoveragePools {
+    fs: u64 = 0
+    passed: u64 = 0
+}
+
+priv const COVERAGE_LIMIT: u32 = 32768
+priv const NO_COVERAGE: u32 = 4294967295
+
+// Inspect the *enabled* feature set. Never request extra device features.
+// LP64 VkDeviceCreateInfo::pEnabledFeatures, or VkPhysicalDeviceFeatures2.
+priv fn coverage_features(info: u64, chain: u64) -> bool needs { std.Unsafe } {
+    let core = find_info(chain, 1000059000)
+    let features = if core != 0 { core + 16 } else { rd64(info, 64) }
+    features != 0 && rd32(features, 92) != 0 && rd32(features, 96) != 0
+}
+
+priv fn covered_program(res: Resources, handle: u64) -> bool {
+    let p = res.programs.get_view(handle) ?? return false
+    p.probe
+}
+
+priv fn destroy_coverage(vk: Dispatch, pair: CoveragePools) needs { VK } {
+    if pair.fs != 0 { VK.v3(vk.DestroyQueryPool, vk.handle, pair.fs, 0) }
+    if pair.passed != 0 { VK.v3(vk.DestroyQueryPool, vk.handle, pair.passed, 0) }
+}
+
+priv fn create_coverage(vk: Dispatch) -> CoveragePools needs { std.Unsafe, VK } {
+    if vk.CmdBeginQuery == 0 || vk.CmdEndQuery == 0 || vk.ResetQueryPool == 0 ||
+        vk.GetQueryPoolResults == 0 || vk.CreateQueryPool == 0 || vk.DestroyQueryPool == 0 {
+        return CoveragePools {}
+    }
+    // VkQueryPoolCreateInfo. PIPELINE_STATISTICS, one 64-bit counter
+    // (FRAGMENT_SHADER_INVOCATIONS), then OCCLUSION with precise results.
+    let count = COVERAGE_LIMIT.to_u64()
+    let info = [11u64, 0, 1u64 << 32, count | (128u64 << 32)]
+    let pools = [0u64; 2]
+    let dest = address(mut pools)
+    if VK.i4(vk.CreateQueryPool, vk.handle, address(mut info), 0, dest) != 0 {
+        return CoveragePools {}
+    }
+    info[2] = 0
+    info[3] = count
+    if VK.i4(vk.CreateQueryPool, vk.handle, address(mut info), 0, dest + 8) != 0 {
+        VK.v3(vk.DestroyQueryPool, vk.handle, pools[0], 0)
+        return CoveragePools {}
+    }
+    VK.v4(vk.ResetQueryPool, vk.handle, pools[0], 0, count)
+    VK.v4(vk.ResetQueryPool, vk.handle, pools[1], 0, count)
+    CoveragePools { fs: pools[0], passed: pools[1] }
+}
+
+// Reserve only in the same one-shot primary, single-view scope as the draw
+// timestamp. Exclude any nesting with application queries of any kind.
+priv fn begin_coverage(mut r: Recorder, vk: Dispatch, cmd: u64, b: RecordedCommand) -> u32 needs { VK } {
+    if r.coverage.fs == 0 || r.coverage.passed == 0 || r.coverage_count >= COVERAGE_LIMIT ||
+       b.game_queries != 0 || !b.primary || !b.one_shot || b.multi || !b.inside || b.pool != r.pool {
+        return NO_COVERAGE
+    }
+    let i = r.coverage_count.to_u64()
+    VK.v4(vk.CmdBeginQuery, cmd, r.coverage.fs, i, 0)
+    VK.v4(vk.CmdBeginQuery, cmd, r.coverage.passed, i, 1)
+    r.coverage_count += 1
+    r.coverage_count
+}
+
+priv fn end_coverage(pair: CoveragePools, vk: Dispatch, cmd: u64, id: u32) needs { VK } {
+    if id == 0 || id == NO_COVERAGE { return }
+    let i = id.to_u64() - 1
+    VK.v3(vk.CmdEndQuery, cmd, pair.passed, i)
+    VK.v3(vk.CmdEndQuery, cmd, pair.fs, i)
+}
+
+// The same drain limit used by timestamps applies to both pools. No waits,
+// no device idle and never interpret unavailable data as a zero-invocation draw.
+priv fn coverage_results(vk: Dispatch, pool: u64, count: u64, mut data: Vec<u64>) -> bool needs { std.Unsafe, VK } {
+    if count == 0 { return true }
+    if data.len() != count * 2 { data = Vec.filled<u64>(count * 2, 0) }
+    else { for n in mut data { n = 0 } }
+    let result = VK.i8(vk.GetQueryPoolResults, vk.handle, pool, 0, count, count * 16, address(mut data), 16, 5)
+    if result != 0 && result != 1 {
+        for n in mut data { n = 0 }
+        return false
+    }
+    for i in 0..count {
+        if data[2 * i + 1] == 0 { return false }
+    }
+    true
+}
+
+priv fn attach_coverage(mut row: BurstEvent, data: Recording, id: u32) {
+    if id == 0 { return }
+    row.coverage_status = 2
+    if id == NO_COVERAGE { return }
+    let i = (id.to_u64() - 1) * 2
+    if i + 1 >= data.invocations.len() || i + 1 >= data.samples.len() ||
+       data.invocations[i + 1] == 0 || data.samples[i + 1] == 0 { return }
+    row.fs_invocations = data.invocations[i]
+    row.passed_samples = data.samples[i]
+    row.coverage_status = 1
+}

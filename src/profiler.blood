@@ -74,7 +74,8 @@ priv enum ProfileColumn {
     Event, Op, Parent, StartTick, EndTick, Bits, Available, GpuUs, W, H, Format, Samples, Resolve, Colors,
     DepthFormat, DepthSamples, Load, Store, Vertices, Indices, X, Y, Z, Barriers, ColorW, ColorH, Clears,
     Pipeline, VsSha, FsSha, CsSha, VsBytes, FsBytes, CsBytes, VsFnv, FsFnv, CsFnv, VsMatch, FsMatch, CsMatch,
-    RasterSamples, SampleShading, MinSampleShading, HasSampleRateSpirv, FirstDraw, Unknown,
+    RasterSamples, SampleShading, MinSampleShading, HasSampleRateSpirv, FirstDraw,
+    FsInvocations, PassedSamples, CoverageStatus, Unknown,
 }
 
 priv fn profile_columns(header: view str) -> Vec<ProfileColumn> {
@@ -156,6 +157,9 @@ pub struct ProfileEvent {
     pub color_w: u64 = 0
     pub color_h: u64 = 0
     pub clears: u64 = 0
+    @std.Json(omit_empty) pub fs_invocations: Option<u64> = .None
+    @std.Json(omit_empty) pub passed_samples: Option<u64> = .None
+    pub coverage_status: u64 = 0
 }
 
 priv fn ProfileEvent.parse(keys: [ProfileColumn], cells: [view str]) -> ProfileEvent fails { DevError } {
@@ -195,6 +199,9 @@ priv fn ProfileEvent.parse(keys: [ProfileColumn], cells: [view str]) -> ProfileE
             .ColorW => row.color_w = profile_uint(value)?,
             .ColorH => row.color_h = profile_uint(value)?,
             .Clears => row.clears = profile_uint(value)?,
+            .FsInvocations => if !value.is_empty() { row.fs_invocations = .Some(profile_uint(value)?) },
+            .PassedSamples => if !value.is_empty() { row.passed_samples = .Some(profile_uint(value)?) },
+            .CoverageStatus => row.coverage_status = profile_uint(value)?,
             _ => { let _ = profile_uint(value)? },
         }
     }
@@ -220,6 +227,10 @@ pub struct ShaderUse {
     @std.Json(omit_empty) pub fs_match: Option<str> = .None
     @std.Json(omit_empty) pub cs_match: Option<str> = .None
     @std.Json(omit_empty) pub raster_samples: Option<u64> = .None
+    // Observed first color and depth views from the containing render scope.
+    // An absent or untracked view cannot be inferred from rasterization state.
+    @std.Json(omit_empty) pub color_samples: Option<u64> = .None
+    @std.Json(omit_empty) pub depth_samples: Option<u64> = .None
     @std.Json(omit_empty) pub sample_shading: Option<u64> = .None
     @std.Json(omit_empty) pub min_sample_shading: Option<f64> = .None
     @std.Json(omit_empty) pub has_sample_rate_spirv: Option<u64> = .None
@@ -560,6 +571,53 @@ pub struct PassShaderHotspot {
     pub pct_of_pass: f64 = 0.0
 }
 
+@derive(Copy, std.Json)
+pub struct ParticleSequence {
+    pub ordinal: u64
+    pub runs: u64 = 0
+    pub targeted: u64 = 0
+    pub measured: u64 = 0
+    pub invocations: u64 = 0
+    pub passed_samples: u64 = 0
+}
+
+@derive(std.Json)
+pub struct ParticleCoverage {
+    pub fs_sha: str
+    pub width: u64
+    pub height: u64
+    pub raster_samples: u64
+    pub draws_targeted: u64 = 0
+    pub draws_measured: u64 = 0
+    pub draws_missing: u64 = 0
+    pub complete: bool = false
+    pub fs_invocations: u64 = 0
+    pub passed_samples: u64 = 0
+    pub zero_invocation_draws: u64 = 0
+    pub zero_passed_draws: u64 = 0
+    pub zero_passed_invocations: u64 = 0
+    @std.Json(omit_empty) pub zero_passed_invocation_fraction: Option<f64> = .None
+    pub quarter_screen_draws: u64 = 0
+    pub quarter_screen_invocations: u64 = 0
+    @std.Json(omit_empty) pub quarter_screen_invocation_fraction: Option<f64> = .None
+    pub peak_draw_invocations: u64 = 0
+    @std.Json(omit_empty) pub peak_draw_fraction: Option<f64> = .None
+    @std.Json(omit_empty) pub invocations_per_frame: Option<f64> = .None
+    @std.Json(omit_empty) pub invocations_per_screen: Option<f64> = .None
+    @std.Json(omit_empty) pub passing_screen_equivalents: Option<f64> = .None
+    pub render_scopes: u64 = 0
+    pub draw_sequences: u64 = 0
+    @std.Json(omit_empty) pub by_sequence: Vec<ParticleSequence> = []
+    pub longest_draw_sequence: u64 = 0
+    pub sequences_with_invocations: u64 = 0
+    pub busiest_sequence_invocations: u64 = 0
+    @std.Json(omit_empty) pub busiest_sequence_fraction: Option<f64> = .None
+    pub incomplete_draw_scopes: u64 = 0
+    pub scopes_with_clears: u64 = 0
+    pub scopes_over_one_layer: u64 = 0
+    @std.Json(omit_empty) pub excess_passing_layers_per_frame: Option<f64> = .None
+}
+
 @derive(std.Json)
 pub struct ProfileAnalysis {
     pub meta: Map<str, std.json.Value>
@@ -567,6 +625,7 @@ pub struct ProfileAnalysis {
     pub frames: u64
     pub per_frame: Vec<ProfileSample>
     pub shaders: Vec<ShaderUse>
+    @std.Json(omit_empty) pub particle_coverage: Vec<ParticleCoverage> = []
     pub passes: Map<str, Map<str, f64>>
     @std.Json(omit_empty) pub pass_hotlists: Map<str, Vec<PassShaderHotspot>> = Map.new()
     pub gpu_ms: f64
@@ -694,6 +753,155 @@ priv fn profile_event_uses(index: ProfileIndex, id: u64) -> [view ShaderUse] {
     index.rows[..0]
 }
 
+@derive(Copy)
+priv struct ScopeCoverage {
+    ordinal: u64 = 0
+    passed: u64 = 0
+    busiest: u64 = 0
+}
+
+// Query availability is independent of timestamp availability. Count only
+// paired draw queries. A render scope's aggregate shader rows are not probes.
+priv fn particle_coverage(index: ProfileIndex, events: [ProfileEvent], first: u64, frames: u64, targets: u64)
+    -> Vec<ParticleCoverage> fails { DevError } {
+    if targets == 0 { return [] }
+    let rows = Vec.new<ParticleCoverage>()
+    let groups = Map.new<(str, u64, (u64, u64)), ()>()
+    let scope = Map.new<u64, ScopeCoverage>()
+    let excess = Vec.new<f64>()
+    let seen = 0u64
+    for parent in events {
+        if parent.op != "render" || parent.parent != 0 || parent.frame < first || parent.frame >= first + frames { continue }
+        let .Some(children) = index.children.get_view(parent.event) else { continue }
+        scope.clear()
+        let last = std.u64.MAX
+        let length = 0u64
+        let sequence_invocations = 0u64
+        let draws = 0u64
+        for child in children.view_of() {
+            if child.op == "draw" { draws += 1 }
+            if child.coverage_status == 0 {
+                last = std.u64.MAX
+                continue
+            }
+            let uses = profile_event_uses(index, child.event)
+            if child.coverage_status > 2 || child.op != "draw" || uses.len() != 1 {
+                fail value_err("Invalid coverage draw ${child.event}")
+            }
+            let hash = stage_string(uses[0].fs_sha)
+            if !is_hex64(hash) { fail value_err("Missing fragment shader for coverage draw ${child.event}") }
+            let raster = uses[0].raster_samples ?? 0
+            let i = groups.ensure((hash.to_owned(), raster, (parent.w, parent.h)), ())
+            if i == rows.len() {
+                rows.push(ParticleCoverage { fs_sha: hash.to_owned(), raster_samples: raster,
+                    width: parent.w, height: parent.h })
+                excess.push(0.0)
+            }
+            seen += 1
+            rows[i].draws_targeted += 1
+            let j = scope.ensure(i, ScopeCoverage {})
+            // Recorded draw order only. A matching FS does not imply
+            // identical resources, blend state or permission to reorder.
+            if last != i {
+                rows[i].draw_sequences += 1
+                let per_scope = scope.values_view_mut()
+                let ordinal = per_scope[j].ordinal
+                if ordinal == rows[i].by_sequence.len() {
+                    rows[i].by_sequence.push(ParticleSequence { ordinal: ordinal + 1 })
+                }
+                rows[i].by_sequence[ordinal].runs += 1
+                per_scope[j].ordinal += 1
+                length = 0
+                sequence_invocations = 0
+                last = i
+            }
+            length += 1
+            let sequence = scope.values_view()[j].ordinal - 1
+            rows[i].by_sequence[sequence].targeted += 1
+            rows[i].longest_draw_sequence = std.num.max(rows[i].longest_draw_sequence, length)
+            if child.coverage_status != 1 || child.fs_invocations.is_none() || child.passed_samples.is_none() {
+                rows[i].draws_missing += 1
+                continue
+            }
+            let inv = child.fs_invocations ?? 0
+            let passed = child.passed_samples ?? 0
+            if inv > std.u64.MAX - rows[i].fs_invocations || passed > std.u64.MAX - rows[i].passed_samples {
+                fail value_err("SPIR-V coverage totals overflow")
+            }
+            rows[i].draws_measured += 1
+            rows[i].fs_invocations += inv
+            rows[i].passed_samples += passed
+            rows[i].by_sequence[sequence].measured += 1
+            rows[i].by_sequence[sequence].invocations += inv
+            rows[i].by_sequence[sequence].passed_samples += passed
+            let totals = scope.values_view_mut()
+            totals[j].passed += passed
+            if inv > 0 && sequence_invocations == 0 { rows[i].sequences_with_invocations += 1 }
+            sequence_invocations += inv
+            totals[j].busiest = std.num.max(totals[j].busiest, sequence_invocations)
+            if inv == 0 { rows[i].zero_invocation_draws += 1 }
+            if passed == 0 {
+                rows[i].zero_passed_draws += 1
+                rows[i].zero_passed_invocations += inv
+            }
+            // Count work, not pixels. A single draw can cover one pixel more
+            // than once. Dimensions are the render extent for this draw.
+            if parent.w != 0 && parent.h != 0 && inv.to_f64() >= parent.w.to_f64() * parent.h.to_f64() * 0.25 {
+                rows[i].quarter_screen_draws += 1
+                rows[i].quarter_screen_invocations += inv
+            }
+            rows[i].peak_draw_invocations = std.num.max(rows[i].peak_draw_invocations, inv)
+        }
+        // Give every separate rendering scope its own full layer, even
+        // when they have the same extent and shader. Only excess within a
+        // scope is evidence of overlap on a single-layer target.
+        for j in 0..scope.len() {
+            let i = scope.keys_view()[j]
+            rows[i].render_scopes += 1
+            if draws != parent.draws { rows[i].incomplete_draw_scopes += 1 }
+            if parent.clears != 0 { rows[i].scopes_with_clears += 1 }
+            let capacity = parent.w.to_f64() * parent.h.to_f64() * rows[i].raster_samples.to_f64()
+            let samples = scope.values_view()[j].passed.to_f64()
+            rows[i].busiest_sequence_invocations += scope.values_view()[j].busiest
+            if capacity > 0.0 && samples > capacity {
+                rows[i].scopes_over_one_layer += 1
+                excess[i] += (samples - capacity) / capacity
+            }
+        }
+    }
+    if seen != targets { fail value_err("Unmatched particle coverage draw") }
+    for i in 0..rows.len() {
+        if frames > 0 && rows[i].draws_missing == 0 && rows[i].width > 0 && rows[i].height > 0 && rows[i].raster_samples > 0 {
+            rows[i].excess_passing_layers_per_frame = .Some(excess[i] / frames.to_f64())
+        }
+    }
+    for row in mut rows {
+        row.complete = row.draws_missing == 0
+        if row.draws_measured == 0 { continue }
+        let inv = row.fs_invocations.to_f64()
+        if inv > 0.0 {
+            row.peak_draw_fraction = .Some(row.peak_draw_invocations.to_f64() / inv)
+            if row.complete && row.incomplete_draw_scopes == 0 && row.scopes_with_clears == 0 {
+                row.busiest_sequence_fraction = .Some(row.busiest_sequence_invocations.to_f64() / inv)
+            }
+            row.zero_passed_invocation_fraction = .Some(row.zero_passed_invocations.to_f64() / inv)
+            if row.width != 0 && row.height != 0 {
+                row.quarter_screen_invocation_fraction = .Some(row.quarter_screen_invocations.to_f64() / inv)
+            }
+        }
+        row.invocations_per_frame = .Some(inv / frames.to_f64())
+        if row.width == 0 || row.height == 0 { continue }
+        let pixels = row.width.to_f64() * row.height.to_f64() * frames.to_f64()
+        row.invocations_per_screen = .Some(inv / pixels)
+        // Occlusion counts covered raster samples before mixed-sample color
+        // reduction. Overlap and partial pixels make this an area, not a rate.
+        if row.raster_samples > 0 {
+            row.passing_screen_equivalents = .Some(row.passed_samples.to_f64() / (pixels * row.raster_samples.to_f64()))
+        }
+    }
+    rows
+}
+
 @derive(std.Eq)
 priv struct PassShaderKey {
     tag: str
@@ -721,7 +929,7 @@ priv struct Programs {
     frame_index: u64 = 0
     series: Map<PassShaderKey, ShaderSeries> = Map.new()
     // Both collections are append-only, so the map index is the output row.
-    ids: Map<(str, u64, str), ()> = Map.new()
+    ids: Map<((str, u64, str), (u64, u64, u64)), ()> = Map.new()
     rows: Vec<ShaderUse> = []
 }
 
@@ -779,15 +987,21 @@ priv fn Programs.hotlists(mut programs: Programs, passes: Map<str, Map<str, f64>
     lists
 }
 
-priv fn Programs.add(mut programs: Programs, s: ShaderUse, tag: view str, method: str, us: f64) {
+priv fn Programs.add(mut programs: Programs, s: ShaderUse, scope: ProfileEvent, tag: view str, method: str, us: f64) {
     programs.record_stages(s, tag, method, us)
-    let key = (tag.to_owned(), s.pipeline, method.clone())
+    // Attachment samples belong to the render scope. Keep distinct bindings
+    // separate even when a pipeline is reused within the same pass.
+    let color = if scope.op == "render" { scope.samples } else { 0u64 }
+    let depth = if scope.op == "render" { scope.depth_samples } else { 0u64 }
+    let key = ((tag.to_owned(), s.pipeline, method.clone()), (s.raster_samples ?? 0, color, depth))
     let i = programs.ids.ensure(move key, ())
     if i == programs.rows.len() {
         let row = s.clone()
         row.event = .None
         row.frame = .None
         row.first_draw = .None
+        row.color_samples = if color == 0 { .None } else { .Some(color) }
+        row.depth_samples = if depth == 0 { .None } else { .Some(depth) }
         row.pass_tag = tag.to_owned()
         row.attribution = method.clone()
         row.gpu_us = us
@@ -849,7 +1063,7 @@ priv fn attribute_scope(index: ProfileIndex, e: ProfileEvent, uses: [view Shader
         let method = if m.count == n { "draw" } else if active == 1 { "scope" } else { "estimated" }
         let label: view str = if tag == MOTION && !motion_draw(s) { effects } else { tag }
         pass_add(mut times, label, cost)
-        programs.add(s, label, method, cost)
+        programs.add(s, e, label, method, cost)
     }
 }
 
@@ -913,9 +1127,11 @@ pub fn analyze_profile(data: ProfileData, target: Option<SampleTarget> = .None) 
     }
     index.group_shaders(data.shaders)
     let minimum = std.u64.MAX
+    let coverage_targets = 0u64
     for e in data.events {
         let ev: view ProfileEvent = e
         if e.available == 0 { valid = false }
+        if e.coverage_status != 0 { coverage_targets += 1 }
         if e.parent != 0 {
             index.children.push_entry(e.parent, ev)
         } else if e.available != 0 {
@@ -926,6 +1142,7 @@ pub fn analyze_profile(data: ProfileData, target: Option<SampleTarget> = .None) 
     let first = profile_field(data.meta, "first_frame") ?? (if minimum == std.u64.MAX { 0 } else { minimum })
     let stock = (profile_field(data.meta, "stock_order") ?? 0) != 0
     if first > std.u64.MAX - count { fail value_err("Invalid frame range") }
+    let particles = particle_coverage(index, data.events, first, count, coverage_targets)?
     let period = if data.meta.get_view("period_ns") is .Some(v) && v is .Number(n) {
         profile_float(n.text)?
     } else {
@@ -967,6 +1184,7 @@ pub fn analyze_profile(data: ProfileData, target: Option<SampleTarget> = .None) 
     let sample_shading_ok = coverage.totals.status == "pass"
     ProfileAnalysis {
         meta: data.meta.clone(), audit: data.audit.clone(), frames: count, per_frame: move samples,
+        particle_coverage: move particles,
         shaders: move programs.rows, passes, pass_hotlists, gpu_ms: whole_frame.lookup("mean_ms") ?? 0.0,
         non_r32_gpu_ms: non_r32.lookup("mean_ms") ?? 0.0, whole_frame, non_r32,
         barriers_per_frame: barriers.to_f64() / count.to_f64(), missing,

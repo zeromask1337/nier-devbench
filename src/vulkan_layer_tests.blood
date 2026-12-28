@@ -4,6 +4,7 @@ priv const VULKAN_WORKLOAD_CPP: str = r#"
 #define VK_USE_PLATFORM_XLIB_KHR
 #include <vulkan/vulkan.h>
 #include <cassert>
+#include <cstdlib>
 #include <fstream>
 #include <vector>
 #include <string>
@@ -35,6 +36,11 @@ int main(){
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,&f14};
     f13.dynamicRendering=true;f13.synchronization2=true;
     VkPhysicalDeviceFeatures features{};features.sampleRateShading=VK_TRUE;
+    VkPhysicalDeviceHostQueryResetFeatures reset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+    if(std::getenv("NIER_DEVBENCH_OVERDRAW")){
+        features.occlusionQueryPrecise=features.pipelineStatisticsQuery=VK_TRUE;
+        reset.hostQueryReset=VK_TRUE;f14.pNext=&reset;
+    }
     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&f13,0,1,&qi,0,nullptr,1,&ext,&features};
     VkDevice d;OK(vkCreateDevice(gpu,&dc,nullptr,&d));
     VkQueue q;vkGetDeviceQueue(d,0,0,&q);
@@ -197,8 +203,16 @@ test "vulkan layer persistent 21-burst session capture and SyncVal (opt-in DEVBE
             spv.args = ["-S", sh.1.clone(), "-V", "-o", "${sh.0}.spv", src_path]
             let _ = std.sys.Process.run(spv)?
         }
+        let fs_sha = digest_file(dir.join("fs.spv")?)?
+        let overdraw = (std.sys.Env.var("DEVBENCH_TEST_OVERDRAW") ?? "") == "1"
         let env = Map.new<str, str>()
         for pair in std.sys.Env.vars() { env.insert(pair.0.clone(), pair.1.clone()) }
+        let _ = env.remove("NIER_DEVBENCH_OVERDRAW")
+        let _ = env.remove("NIER_DEVBENCH_SPIRV")
+        if overdraw {
+            env.insert("NIER_DEVBENCH_OVERDRAW", fs_sha.clone())
+            env.insert("NIER_DEVBENCH_SPIRV", fs_sha.clone())
+        }
         env.insert("VK_ADD_LAYER_PATH", "$layers:$base/validate/vvl")
         env.insert("VK_INSTANCE_LAYERS", "VK_LAYER_LOCAL_nier_devbench:VK_LAYER_KHRONOS_validation")
         env.insert("VK_LAYER_VALIDATE_SYNC", "1")
@@ -227,7 +241,10 @@ test "vulkan layer persistent 21-burst session capture and SyncVal (opt-in DEVBE
         for _ in 0..4096u64 { expected_ppm.push_bytes([255u8, 0, 0]) }
         assert ppm == std.bytes.Bytes.into_vec(move expected_ppm)
         let compute_sha = digest_file(dir.join("compute.spv")?)?
-        let fs_sha = digest_file(dir.join("fs.spv")?)?
+        let capture = dir.join("$fs_sha.spv")?
+        assert std.sys.Fs.exists(capture)? == overdraw
+        if overdraw { assert digest_file(capture)? == fs_sha }
+        assert !std.sys.Fs.exists(dir.join("$compute_sha.spv")?)?
         for i in 0..21u64 {
             let done = dir.join("zone$i.done")?
             assert std.sys.Fs.exists(done)?
@@ -247,6 +264,16 @@ test "vulkan layer persistent 21-burst session capture and SyncVal (opt-in DEVBE
             assert offenders.at(0)?.as_str() == .Some(fs_sha.clone())
             assert result.audit.get("draws_8x")?.as_u64() == .Some(2)
             assert result.audit.get("sample_shading_draws")?.as_u64() == .Some(2)
+            assert result.sample_coverage.totals.violating_draws == 2 && !result.sample_shading_ok
+            if overdraw && i % 2 == 1 {
+                assert result.particle_coverage.len() == 1
+                let row = result.particle_coverage[0]
+                assert row.complete && row.fs_sha == fs_sha && row.draws_measured == 2
+                assert row.width == 64 && row.height == 64 && row.raster_samples == 8
+                assert row.fs_invocations > 0 && row.passed_samples == 2 * 64 * 64 * 8
+            } else {
+                assert result.particle_coverage.is_empty()
+            }
         }
     }
 }

@@ -1,0 +1,70 @@
+namespace telemetry
+
+test "overdraw features require both enabled device flags, legacy or chained" {
+    provide { std.Unsafe } { provide { VK } {
+        let header = [0u64; 9]
+        let words = [0u64; 32]
+        let p = address(mut words)
+        let h = address(mut header)
+        assert !coverage_features(h, 0)
+        wr64(h, 64, p)
+        wr32(p, 92, 1)
+        assert !coverage_features(h, 0)
+        wr32(p, 96, 1)
+        assert coverage_features(h, 0)
+        wr32(p, 0, 1000059000)
+        assert !coverage_features(h, p)
+        wr32(p, 108, 1)
+        wr32(p, 112, 1)
+        assert coverage_features(h, p)
+    } }
+}
+
+test "overdraw keeps zero counters distinct from missing and untargeted probes" {
+    let data = Recording { invocations: [0,1,200,1], samples: [0,1,100,0] }
+    for id in [0u32,1u32,2u32,3u32,NO_COVERAGE] {
+        let row = BurstEvent {}
+        attach_coverage(mut row, data, id)
+        assert row.coverage_status == (if id == 0 { 0u32 } else if id == 1 { 1u32 } else { 2u32 })
+        assert row.fs_invocations == 0 && row.passed_samples == 0
+    }
+}
+
+test "overdraw refuses nested queries and defers freeing both pools until reset" {
+    provide { std.Unsafe } { provide { std.sys.Host, VK, RecorderFixture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let calls = [0u64; 7]
+        let c = address(mut calls)
+        let v = fixture_device(c, dir.path())
+        v.rec.selection = "selected"
+        v.rec.coverage = CoveragePools { fs: 55, passed: 56 }
+        v.vk.CmdBeginQuery = RecorderFixture.command().raw()
+        v.vk.CmdEndQuery = RecorderFixture.destroy().raw()
+        v.res.programs.insert(88, Program { id: 5, probe: true, samples: 8 })
+        let info = [0u64; 9]
+        let at = address(mut info)
+        let _ = record_before(mut v, OP_CmdBeginRendering, [c, at])
+        record_bind(mut v, c, 0, 88)
+        let _ = record_before(mut v, OP_CmdBeginQuery, [c, 1, 0, 0])
+        let first = record_draw(mut v, c, true, 4)
+        record_after(mut v, OP_CmdDrawIndexed, [c], 0, first)
+        assert v.rec.data.slots[1].coverage == NO_COVERAGE && v.rec.coverage_count == 0
+        let _ = record_before(mut v, OP_CmdEndQuery, [c, 1, 0])
+        let second = record_draw(mut v, c, true, 4)
+        record_after(mut v, OP_CmdDrawIndexed, [c], 0, second)
+        assert calls[0] == 2 && calls[2] == 2 && calls[3] == 55
+        assert v.rec.data.slots[2].coverage == 1 && v.rec.coverage_count == 1
+        record_after(mut v, OP_CmdEndRendering, [c], 0, 0)
+        v.rec.frame += 2
+        v.rec.recording = false
+        v.rec.drain = 16
+        assert record_flush(mut v, false)
+        assert calls[4] == 3 && v.rec.linked.len() == 1 && calls[2] == 2
+        let csv = std.sys.Fs.read_text(dir.join("zone.events.csv")?)?
+        assert csv.contains("fs_invocations,passed_samples,coverage_status") &&
+            csv.contains(",0,0,2\n") && csv.contains(",1000,1000,1\n")
+        reset_recorded_command(mut v.rec, v.vk, c, false, 0)
+        assert v.rec.linked.is_empty() && calls[2] == 5
+    } }
+}

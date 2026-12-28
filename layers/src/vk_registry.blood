@@ -25,7 +25,9 @@ priv const RELAXED: i32 = 0
 priv const ACQUIRE: i32 = 2
 priv const RELEASE: i32 = 3
 priv const DRIVER_TABLE: u64 = 192
-priv const COUNTERS: u64 = 768
+// Slot zero is reserved. Operation 72 occupies bytes 768 through 775.
+// Keep the first idle counter on the next cache line.
+priv const COUNTERS: u64 = 832
 priv const SHARDS: u64 = 16
 // Following the counter cache lines, a batch keeps one command buffer,
 // four totals, a cursor into its query pool and at most 256 draw records.

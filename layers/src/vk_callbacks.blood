@@ -399,3 +399,34 @@ priv fn layer_CmdEndRenderPass2KHR(command_buffer: u64, p_subpass_end_info: u64)
         let _ = device_call(OP_CmdEndRenderPass2KHR, [command_buffer, p_subpass_end_info])
     } }
 }
+
+// An application query can span the start of a profile. Track both ends
+// through the guarded command path even when draw callbacks are idle.
+@c_fn("db_CmdBeginQuery")
+priv fn layer_CmdBeginQuery(command_buffer: u64, query_pool: u64, query: u32, flags: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBeginQuery, [command_buffer, query_pool, query.to_u64(), flags.to_u64()])
+    } }
+}
+
+@c_fn("db_CmdEndQuery")
+priv fn layer_CmdEndQuery(command_buffer: u64, query_pool: u64, query: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdEndQuery, [command_buffer, query_pool, query.to_u64()])
+    } }
+}
+
+@c_fn("db_CmdBeginQueryIndexedEXT")
+priv fn layer_CmdBeginQueryIndexedEXT(command_buffer: u64, query_pool: u64, query: u32, flags: u32, index: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdBeginQueryIndexedEXT,
+            [command_buffer, query_pool, query.to_u64(), flags.to_u64(), index.to_u64()])
+    } }
+}
+
+@c_fn("db_CmdEndQueryIndexedEXT")
+priv fn layer_CmdEndQueryIndexedEXT(command_buffer: u64, query_pool: u64, query: u32, index: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdEndQueryIndexedEXT, [command_buffer, query_pool, query.to_u64(), index.to_u64()])
+    } }
+}

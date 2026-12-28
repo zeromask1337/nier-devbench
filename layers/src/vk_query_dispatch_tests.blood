@@ -1,0 +1,46 @@
+namespace telemetry
+
+// The fake resolver returns distinct opaque values. Device 1 only exposes
+// the core commands. None of these values is ever called as a function.
+priv extern service QueryDispatchFixture {
+    @c_symbol("db_query_test_resolve") fn resolver() -> std.ffi.CFn<fn(u64, u64) -> u64>
+}
+
+@c_fn("db_query_test_resolve")
+priv fn fixture_query_resolve(device: u64, name: u64) -> u64 {
+    provide { std.Unsafe } { provide { VK } {
+        if VK.compare(name, c"vkCmdBeginQuery") == 0 { return 101 }
+        if VK.compare(name, c"vkCmdEndQuery") == 0 { return 102 }
+        if device == 2 {
+            if VK.compare(name, c"vkCmdBeginQueryIndexedEXT") == 0 { return 103 }
+            if VK.compare(name, c"vkCmdEndQueryIndexedEXT") == 0 { return 104 }
+        }
+        0
+    } }
+}
+
+test "query dispatch keeps indexed commands optional and idle counters separate" {
+    provide { std.Unsafe } { provide { VK, QueryDispatchFixture } {
+        let storage = [0u64; 128]
+        let node = address(mut storage)
+        assert driver_offset(OP_CmdEndQueryIndexedEXT) + 8 <= COUNTERS
+        assert COUNTERS % 64 == 0
+        wr64(node, COUNTERS, 12345)
+        let table = Dispatch { handle: 2 }
+        resolve_dispatch(mut table, QueryDispatchFixture.resolver().raw())
+        store_dispatch(node, table)
+        assert rd64(node, driver_offset(OP_CmdBeginQuery)) == 101
+        assert rd64(node, driver_offset(OP_CmdEndQuery)) == 102
+        assert rd64(node, driver_offset(OP_CmdBeginQueryIndexedEXT)) == 103
+        assert rd64(node, driver_offset(OP_CmdEndQueryIndexedEXT)) == 104
+        assert rd64(node, COUNTERS) == 12345
+        table.handle = 1
+        resolve_dispatch(mut table, QueryDispatchFixture.resolver().raw())
+        store_dispatch(node, table)
+        assert rd64(node, driver_offset(OP_CmdBeginQuery)) == 101
+        assert rd64(node, driver_offset(OP_CmdEndQuery)) == 102
+        assert rd64(node, driver_offset(OP_CmdBeginQueryIndexedEXT)) == 0
+        assert rd64(node, driver_offset(OP_CmdEndQueryIndexedEXT)) == 0
+        assert rd64(node, COUNTERS) == 12345
+    } }
+}

@@ -85,3 +85,9 @@ text, `diagnostics` or `no_diagnostics` accompanies the count of lines
 containing `Validation Error`, `VUID-` or `SYNC-HAZARD`. A count of zero means
 the scan found no matches. It does not establish that the validation layer
 or synchronization validation was active.
+
+`vvl_examples` keeps up to eight matching lines of at most 4096 bytes each.
+Longer lines still count toward `vvl_errors`. Add `--profile-draws` to
+record a 24-frame draw profile after each validation window. The phase
+timings report profiling and analysis separately. See [shader diagnostics](../README.md#shader-diagnostics)
+for opt-in particle counters and SPIR-V capture.

@@ -121,6 +121,10 @@ priv extern service VK {
     @c_symbol("db_CmdBeginRenderPass2KHR") fn addr_CmdBeginRenderPass2KHR() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("db_CmdEndRenderPass2") fn addr_CmdEndRenderPass2() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("db_CmdEndRenderPass2KHR") fn addr_CmdEndRenderPass2KHR() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("db_CmdBeginQuery") fn addr_CmdBeginQuery() -> std.ffi.CFn<fn(u64, u64, u32, u32)>
+    @c_symbol("db_CmdEndQuery") fn addr_CmdEndQuery() -> std.ffi.CFn<fn(u64, u64, u32)>
+    @c_symbol("db_CmdBeginQueryIndexedEXT") fn addr_CmdBeginQueryIndexedEXT() -> std.ffi.CFn<fn(u64, u64, u32, u32, u32)>
+    @c_symbol("db_CmdEndQueryIndexedEXT") fn addr_CmdEndQueryIndexedEXT() -> std.ffi.CFn<fn(u64, u64, u32, u32)>
 }
 
 priv fn hook(name: u64, fallback: u64) -> u64 needs { VK } {
@@ -192,6 +196,10 @@ priv fn hook(name: u64, fallback: u64) -> u64 needs { VK } {
     if VK.compare(name, c"vkCmdBeginRenderPass2KHR") == 0 { return VK.addr_CmdBeginRenderPass2KHR().raw() }
     if VK.compare(name, c"vkCmdEndRenderPass2") == 0 { return VK.addr_CmdEndRenderPass2().raw() }
     if VK.compare(name, c"vkCmdEndRenderPass2KHR") == 0 { return VK.addr_CmdEndRenderPass2KHR().raw() }
+    if VK.compare(name, c"vkCmdBeginQuery") == 0 { return VK.addr_CmdBeginQuery().raw() }
+    if VK.compare(name, c"vkCmdEndQuery") == 0 { return VK.addr_CmdEndQuery().raw() }
+    if VK.compare(name, c"vkCmdBeginQueryIndexedEXT") == 0 { return VK.addr_CmdBeginQueryIndexedEXT().raw() }
+    if VK.compare(name, c"vkCmdEndQueryIndexedEXT") == 0 { return VK.addr_CmdEndQueryIndexedEXT().raw() }
     fallback
 }
 
@@ -265,6 +273,10 @@ priv fn resolve_dispatch(mut table: Dispatch, resolver: u64) needs { VK } {
     table.CmdBeginRenderPass2KHR = VK.resolve(resolver, d, c"vkCmdBeginRenderPass2KHR".as_ptr())
     table.CmdEndRenderPass2 = VK.resolve(resolver, d, c"vkCmdEndRenderPass2".as_ptr())
     table.CmdEndRenderPass2KHR = VK.resolve(resolver, d, c"vkCmdEndRenderPass2KHR".as_ptr())
+    table.CmdBeginQuery = VK.resolve(resolver, d, c"vkCmdBeginQuery".as_ptr())
+    table.CmdEndQuery = VK.resolve(resolver, d, c"vkCmdEndQuery".as_ptr())
+    table.CmdBeginQueryIndexedEXT = VK.resolve(resolver, d, c"vkCmdBeginQueryIndexedEXT".as_ptr())
+    table.CmdEndQueryIndexedEXT = VK.resolve(resolver, d, c"vkCmdEndQueryIndexedEXT".as_ptr())
     table.DestroyDevice = VK.resolve(resolver, d, c"vkDestroyDevice".as_ptr())
     table.CreateQueryPool = VK.resolve(resolver, d, c"vkCreateQueryPool".as_ptr())
     table.DestroyQueryPool = VK.resolve(resolver, d, c"vkDestroyQueryPool".as_ptr())
@@ -361,4 +373,8 @@ priv fn store_dispatch(node: u64, table: Dispatch) needs { std.Unsafe } {
     wr64(node, driver_offset(OP_CmdBeginRenderPass2KHR), table.CmdBeginRenderPass2KHR)
     wr64(node, driver_offset(OP_CmdEndRenderPass2), table.CmdEndRenderPass2)
     wr64(node, driver_offset(OP_CmdEndRenderPass2KHR), table.CmdEndRenderPass2KHR)
+    wr64(node, driver_offset(OP_CmdBeginQuery), table.CmdBeginQuery)
+    wr64(node, driver_offset(OP_CmdEndQuery), table.CmdEndQuery)
+    wr64(node, driver_offset(OP_CmdBeginQueryIndexedEXT), table.CmdBeginQueryIndexedEXT)
+    wr64(node, driver_offset(OP_CmdEndQueryIndexedEXT), table.CmdEndQueryIndexedEXT)
 }

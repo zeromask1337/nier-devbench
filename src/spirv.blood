@@ -1,0 +1,71 @@
+namespace devbench
+
+priv const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024
+
+priv struct SpirvReplay {
+    dir: str
+    hashes: Vec<str>
+}
+
+priv fn parse_spirv_replay(spec: str, state_root: str) -> SpirvReplay fails { DevError } {
+    if spec.len() > 32 + 8 * 65 { fail value_err("Expected at most eight SPIR-V captures") }
+    let parts = spec.split("/")
+    if parts.len() != 2 || parts[0].len() != 32 {
+        fail value_err("Expected --spirv-replay SESSION/SHA256[,SHA256...]")
+    }
+    let sid = parts[0]
+    for i in 0..sid.len() {
+        if !is_ascii_lower_hex(sid.byte(i)) { fail value_err("Expected a lowercase 32-hex session ID") }
+    }
+    let hashes = Vec.new<str>()
+    for hash in parts[1].split(",") {
+        if !is_hex64(hash) || hash != to_lower_ascii(hash) || hashes.contains(hash) {
+            fail value_err("Expected distinct lowercase SHA-256 digests")
+        }
+        hashes.push(hash.clone())
+    }
+    if hashes.is_empty() || spec.len() != 32 + hashes.len() * 65 {
+        fail value_err("Empty SPIR-V digest")
+    }
+    SpirvReplay { dir: "$state_root/runs/$sid/prof", hashes }
+}
+
+priv fn disassemble_capture(input: str, sha256: str, state_root: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    check_spirv_capture(input, sha256, state_root, true)?
+}
+
+// Keep both tools on the same bounded, digest-checked snapshot. A second
+// digest check binds the original capture to the command receipt.
+priv fn check_spirv_capture(input: str, sha256: str, state_root: str, disassemble: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    if !is_hex64(sha256) { fail value_err("Expected a 64-digit SHA-256") }
+    let path = expand_home(input)
+    let prefix = "$state_root/runs/"
+    if !path.starts_with(prefix) || !path.ends_with(".spv") || !safe_absolute(path)? {
+        fail value_err("Expected an absolute .spv path in a DevBench run's prof directory")
+    }
+    let relative = path[prefix.len()..path.len()].clone()
+    let parts = relative.split("/")
+    if parts.len() != 3 || !valid_build_name(parts[0]) || parts[1] != "prof" || host_stat(path)?.is_file == 0 {
+        fail value_err("Expected a regular DevBench profile capture")
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail io_to_dev(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { e => fail io_to_dev(e) }
+    if size < 20 || size > MAX_CAPTURE_BYTES || size % 4 != 0 { fail value_err("Invalid SPIR-V size") }
+    let data = std.sys.Fs.read_exact_at(fd, 0, size) catch { e => fail io_to_dev(e) }
+    if std.enc.hex_32(std.crypto.sha256(data.view_of())) != to_lower_ascii(sha256) {
+        fail value_err("SPIR-V SHA-256 mismatch")
+    }
+    if std.bytes.load_u32_le(data, 0) != 0x07230203 { fail value_err("Invalid SPIR-V magic") }
+    let dir = state_dir(state_root, ["cache", "spirv-${uuid_hex()?}"])?
+    defer remove_runner_tree(dir)?
+    std.sys.Fs.write("$dir/module.spv", data) catch { e => fail io_to_dev(e) }
+    let env = Map.new<str, str>()
+    env.insert("LC_ALL", "C")
+    let _ = checked_run(runner_command(["/usr/bin/spirv-val", "--target-env", "vulkan1.3",
+        "--scalar-block-layout", "module.spv"], dir, env))?
+    if !disassemble { return "" }
+    checked_run(runner_command(["/usr/bin/spirv-dis", "--raw-id", "--no-color", "module.spv"], dir, env))?
+}

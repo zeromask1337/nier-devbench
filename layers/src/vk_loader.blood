@@ -191,6 +191,10 @@ priv fn create_device(gpu: u64, info: u64, allocator: u64, out: u64) -> i32 {
             resolve_dispatch(mut v.vk, gdpa)
             store_dispatch(entry, v.vk)
             physical_properties(mut v, instance, gipa, chain)
+            v.rec.selection = std.sys.Env.var("NIER_DEVBENCH_OVERDRAW") ?? ""
+            if !v.rec.selection.is_empty() {
+                v.rec.coverage_features = coverage_features(info, chain)
+            }
             v.capture = (std.sys.Env.var("DEVBENCH_CAPTURE_ENABLE") ?? "") == "1"
             v.request = "${v.dir}request"
             v.capture_file = "${v.dir}capture"

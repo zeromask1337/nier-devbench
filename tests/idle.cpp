@@ -20,10 +20,10 @@ constexpr uint64_t key = 123;
 
 struct Device {
     uint64_t header[24]{};
-    uint64_t table[72]{};
+    uint64_t table[80]{};
     uint32_t lines[16][16]{};
 };
-static_assert(offsetof(Device, lines) == 768);
+static_assert(offsetof(Device, lines) == 832);
 alignas(64) Device node;
 
 // Bits 6..9 and 12..15 are zero, so all four buffers hash to line zero.
