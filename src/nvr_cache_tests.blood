@@ -43,11 +43,11 @@ test "nvr hookless launchers isolate native and MinGW compiles across builds and
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
         let src = "$root/checkout"
-        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/driver's tools", archive: "$root/archive" }
+        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/driver's tools", project: "$root/project" }
         let bin = "${paths.lab}/dev/usr/bin"
         fixture_cache_tools(bin)?
         fixture_runtime(src, paths)?
-        fixture_routes(paths.archive)?
+        fixture_routes(paths.project)?
         fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
         fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
         fixture_file("$src/.gitignore", "bridge/bin/\n")?

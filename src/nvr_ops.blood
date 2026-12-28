@@ -3,7 +3,7 @@ namespace devbench
 pub const HOME: str = "/home/flippy"
 pub const STATE_ROOT: str = "/home/flippy/.local/state/nier-devbench"
 pub const LAB: str = "/home/flippy/.cache/na-render.r0A5gU24"
-pub const ARCHIVE: str = "/home/flippy/.t3/scratch/2026-12-14-since-release-nier-automata-steam-5f884ed3"
+priv const ROUTE_FIXTURES: str = "tests/fixtures/routes"
 pub const DEV: str = "/home/flippy/.cache/na-render.r0A5gU24/dev/usr"
 pub const LIVE: str = "/home/flippy/.local/share/nier-vulkan-2.1"
 pub const STEAM: str = "/home/flippy/.local/share/Steam"
@@ -24,7 +24,6 @@ pub const LEAK_LIMIT: u64 = 8388608
 pub struct RunnerPaths {
     pub expected_source: str = ""
     pub state_root: str = STATE_ROOT
-    pub archive: str = ARCHIVE
     pub game: str = GAME
     pub exe: str = EXE
     pub saves: str = "/home/flippy/.local/share/Steam/steamapps/compatdata/524220/pfx/drive_c/users/steamuser/Documents/My Games/NieR_Automata"
@@ -244,15 +243,18 @@ pub fn scan_leaks(src_dir: str, limit: u64 = LEAK_LIMIT) needs { std.sys.Process
     check_leak_status(top.trim_end(), output.stdout, limit)?
 }
 
-pub fn copy_route_fixtures(src: str, work: str, archive: str)
+pub fn copy_route_fixtures(src: str, work: str, project: str)
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let parent = std.path.parent(src) ?? "."
     let output = std.path.parent(work) ?? "."
     for route in ROUTES {
         let source = "$parent/$route"
-        if host_stat(source)?.is_dir == 0 { source = "$archive/$route" }
+        if host_stat(source)?.is_dir == 0 { source = "$project/$ROUTE_FIXTURES/$route" }
         for file in ["summary.csv", "camera.csv", "frames.csv"] {
             let name = if host_stat("$source/$file")?.is_file != 0 { file.clone() } else { "$file.gz" }
+            if host_stat("$source/$name")?.is_file == 0 {
+                fail value_err("Missing route fixture $source/$file or $file.gz")
+            }
             copy_regular("$source/$name", "$output/$route/$name")?
         }
     }
@@ -311,7 +313,7 @@ priv fn build_lock_path() -> str needs { std.sys.Env, HostBridge } {
 
 priv fn nvr_suite(src: str, work: str, mut env: Map<str, str>, paths: RunnerPaths) -> str
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
-    copy_route_fixtures(src, work, paths.archive)?
+    copy_route_fixtures(src, work, paths.project)?
     make_dirs("$work/bridge/bin")?
     let _ = checked_run(runner_command(["as", "--64", "-o", "screen.o", "bridge/src/screen.s"], work, env))?
     let _ = checked_run(runner_command(["ld", "-T", "bridge/src/screen.ld", "-o", "bridge/bin/screen.bin", "screen.o"], work, env))?

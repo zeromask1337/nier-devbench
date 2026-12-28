@@ -17,10 +17,28 @@ priv fn fixture_file(path: str, data: str) needs { std.sys.Fs } fails { DevError
     std.sys.write_text(path, data) catch { e => fail io_to_dev(e) }
 }
 
-priv fn fixture_routes(archive: str) needs { std.sys.Fs } fails { DevError } {
+priv fn fixture_routes(project: str) needs { std.sys.Fs } fails { DevError } {
     for route in ROUTES {
         for name in ["camera.csv", "frames.csv.gz", "summary.csv", "unrelated"] {
-            fixture_file("$archive/$route/$name", name)?
+            fixture_file("$project/$ROUTE_FIXTURES/$route/$name", name)?
+        }
+    }
+}
+
+test "nvr stages the bundled routes from the CLI project for a standalone renderer" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let project = cli_paths().project
+        copy_route_fixtures("$root/source/nvr", "$root/work/nvr", project)?
+        for route in ROUTES {
+            let path = "$root/work/$route"
+            let files = std.sys.Fs.list(path)?
+            assert files.len() == 3
+            for entry in files {
+                assert digest_file("$path/${entry.name}")? == digest_file("$project/$ROUTE_FIXTURES/$route/${entry.name}")?
+            }
         }
     }
 }
@@ -30,12 +48,12 @@ test "nvr copies only route fixtures, preferring a sibling route" {
         let t = std.r#test.TempDir.new()?
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
-        fixture_routes("$root/archive")?
+        fixture_routes("$root/project")?
         let first = ROUTES[0]
         for name in ["camera.csv", "frames.csv", "summary.csv"] {
             fixture_file("$root/source/$first/$name", "sibling")?
         }
-        copy_route_fixtures("$root/source/nvr", "$root/work/nvr", "$root/archive")?
+        copy_route_fixtures("$root/source/nvr", "$root/work/nvr", "$root/project")?
         for route in ROUTES {
             let path = "$root/work/$route"
             assert std.sys.Fs.list(path)?.len() == 3
@@ -44,6 +62,12 @@ test "nvr copies only route fixtures, preferring a sibling route" {
             if route == first { assert std.sys.Fs.read_text("$path/frames.csv")? == "sibling" }
             else { assert std.sys.Fs.exists("$path/frames.csv.gz")? }
         }
+        // Never mix different recordings when a sibling route is incomplete.
+        std.sys.Fs.remove("$root/source/$first/camera.csv")?
+        let .Err(error) = try copy_route_fixtures("$root/source/nvr", "$root/partial/nvr", "$root/project") else {
+            fail runtime_err("Accepted a partial route")
+        }
+        assert error.message.contains("$root/source/$first/camera.csv")
     }
 }
 
@@ -143,7 +167,7 @@ test "nvr isolated build stages a whitelist and suite requires both shader targe
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
         let src = "$root/checkout"
-        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/lab", archive: "$root/archive" }
+        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/lab", project: "$root/project" }
         fixture_runtime(src, paths)?
         for name in ["dxgi.dll", "d3d11.dll", "screen.bin"] { fixture_file("${paths.live}/bridge/bin/$name", "live")? }
         fixture_file("$src/build.sh", "#!/bin/sh\nset -eu\n[ -z \"$${NIER_TEST:-}\" ]\nmkdir build\ntouch build/nvr.so build/nvr.json\n")?
@@ -152,7 +176,7 @@ test "nvr isolated build stages a whitelist and suite requires both shader targe
         fixture_file("$src/.gitignore", "bridge/bin/\n")?
         fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
         fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
-        fixture_routes(paths.archive)?
+        fixture_routes(paths.project)?
         let _ = checked_run(runner_command(["git", "init", "-q"], src, Map.new()))?
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
@@ -190,11 +214,11 @@ test "nvr DXVK cache is opt-in, private and shared only by matching builds" {
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
         let src = "$root/checkout"
-        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/lab", archive: "$root/archive" }
+        let paths = RunnerPaths { state_root: "$root/state", live: "$root/live", lab: "$root/lab", project: "$root/project" }
         fixture_runtime(src, paths)?
         let report = NvrCacheReport {}
         let dev = NvrCacheOptions { dxvk_cache: .Some("dev") }
-        fixture_routes(paths.archive)?
+        fixture_routes(paths.project)?
         fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
         fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
         fixture_file("$src/.gitignore", "bridge/bin/\n")?

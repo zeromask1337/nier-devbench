@@ -303,6 +303,10 @@ files. Builds and tests compare the isolated copy against that digest.
 
 - `test-nvr` runs the standard renderer suite. Add `--gpu` for the synthetic GPU tests or
   `--dxvk` to rebuild the patched DXVK source tree and run its optional checks. Both can be combined.
+  DevBench includes [two recorded routes](tests/fixtures/routes) for the renderer's
+  camera tests. Each contains the original summary, camera and frame data.
+  For each route, a recording alongside the renderer checkout takes precedence
+  over the bundled copy. Standalone checkouts need no external recordings.
   Inherited `NVR_TEST_*` environment settings are cleared, including private replay paths.
 - `build-nvr` uses the installed baseline DLLs by default. Use `--dxvk` for bridge changes.
   DLLs left in the source checkout are ignored.

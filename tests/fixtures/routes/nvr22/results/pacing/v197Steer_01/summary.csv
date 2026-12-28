@@ -1,0 +1,2 @@
+i,mode,start,stop,frames,mean_ms,fps,median_ms,p99_ms,indexed,draws,passes,pipelines,MHz,GPU,C,W,late,streak,excess,long,worst,low_mhz,throttle
+0,0,134617926635194,134642926727891,3257,7.6733,130.3221,7.6437,8.918,1068.30304,27.0,55.4237,0,1429.0,98.89605,78.00208,252.16314,227,16,132.319,7,29.7456,1429,0

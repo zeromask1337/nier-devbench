@@ -100,10 +100,10 @@ test "SPIR-V replay scrubs inherited variables, checks every input and pass line
         let t = std.r#test.TempDir.new()?
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
-        let paths = RunnerPaths { state_root: "$root/state", lab: "$root/lab", archive: "$root/archive" }
+        let paths = RunnerPaths { state_root: "$root/state", lab: "$root/lab", project: "$root/project" }
         let src = "$root/fixture"
         fixture_source(src)?
-        fixture_routes(paths.archive)?
+        fixture_routes(paths.project)?
         fixture_file("$src/bridge/src/screen.s", ".text\n.byte 0\n")?
         fixture_file("$src/bridge/src/screen.ld", "SECTIONS { .text : { *(.text) } }\n")?
         let sid = "b".repeat(32)

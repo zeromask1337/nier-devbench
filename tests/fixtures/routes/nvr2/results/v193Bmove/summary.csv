@@ -1,0 +1,2 @@
+i,mode,start,stop,frames,mean_ms,fps,median_ms,p99_ms,indexed,draws,passes,pipelines,MHz,GPU,C,W
+0,1,131326704027052,131351704117445,3266,7.6509,130.704,7.6161,9.3716,1071.2658,27.0,55.3993,5,1429.0,98.878,79.8699,253.8173
