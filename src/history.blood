@@ -1,0 +1,449 @@
+namespace devbench
+
+@derive(cli.Command)
+priv struct HistoryQuery {
+    @cli.Command(help: "Top-level verb, for example test-nvr or abba")
+    command: Option<str>
+    @cli.Command(value_name: "verified|failed|unverified") status: Option<str>
+    build: Option<str>
+    @cli.Command(value_name: "KEY=VALUE", help: "Match each requested setting on the same arm") config: Vec<str>
+    @cli.Command(help: "Recorded location ID") scene: Option<str>
+    motion: Option<str>
+    json: bool
+}
+
+@derive(std.Json)
+priv struct HistoryBaseline {
+    evidence: str
+    build: str
+    stage_sha256: str
+    fps: f64
+    delta_pct: f64
+}
+
+@derive(std.Json)
+priv struct HistoryWindow {
+    scene: str
+    motion: str
+    session: str
+    tag: str
+    stats: Measurement
+    capture_reference: Option<str>
+    baseline: Option<HistoryBaseline> = .None
+}
+
+@derive(std.Json)
+priv struct HistoryArm {
+    arm: str = ""
+    build: str = ""
+    stage_evidence: str = ""
+    stage_sha256: str = ""
+    stage_source: Option<SourceRecord> = .None
+    configuration: Vec<str> = []
+    windows: Vec<HistoryWindow> = []
+}
+
+@derive(std.Json)
+priv struct HistoryEntry {
+    evidence: str
+    receipt: str
+    output: str
+    status: str = "unverified"
+    reason: str = ""
+    command: str = ""
+    record: Option<CommandRecord> = .None
+    arms: Vec<HistoryArm> = []
+    sweep_key: str = ""
+    baseline_note: str = ""
+}
+
+priv fn history_source(source: Option<SourceRecord>) fails { DevError } {
+    let .Some(s) = source else { fail value_err("Missing source identity") }
+    if !s.root.starts_with("/") || !is_hex64(s.sha256) || (s.revision.len() != 40 && s.revision.len() != 64) {
+        fail value_err("Invalid source identity")
+    }
+    for i in 0..s.revision.len() {
+        if !is_ascii_hex(s.revision.byte(i)) { fail value_err("Invalid source revision") }
+    }
+}
+
+// verify_evidence has checked the stage index and the runtime tree. Also
+// bind the count and order of those stages to the actual command line.
+priv fn history_arm(record: CommandRecord, index: u64, build: str, options: Map<str, str>, paths: RunnerPaths)
+    -> HistoryArm needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let stage = record.stages[index]
+    if build != stage.name && expand_home(build) != "${paths.state_root}/builds/${stage.name}" {
+        fail value_err("Stage does not match the requested build")
+    }
+    let arm = HistoryArm { build: stage.name.clone(), stage_evidence: stage.evidence.clone() }
+    if !stage.evidence.is_empty() {
+        let built = read_record(stage.evidence, paths)?
+        history_source(built.source)?
+        arm.stage_source = move built.source
+        arm.stage_sha256 = move built.stage_sha256
+    }
+    for key in options.keys_view() {
+        arm.configuration.push("$key=${options.get(key) ?? ""}")
+    }
+    arm.configuration.sort()
+    arm
+}
+
+// Older summaries lack scene observations. They may only be compared with
+// other legacy summaries. A known exclusion always rules out a baseline.
+priv fn history_timing_kind(doc: std.json.Value) -> str {
+    if report_field(doc, "profile_only").as_bool() == .Some(true) { return "diagnostic" }
+    if report_field(doc, "fps_comparable").as_bool() == .Some(false) { return "excluded" }
+    let verdict = doc.get_view("scene_quality")
+    if verdict is .Some(v) && (report_field(v, "comparable").as_bool() != .Some(true) ||
+        (report_field(v, "flagged_rows").as_u64() ?? 0) > 0) { return "excluded" }
+    let .Some(rows) = doc.get_view("results") else { return "excluded" }
+    let checked = 0u64
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let .Some(scene) = row.get_view("scene") else { continue }
+        if report_field(scene, "comparable").as_bool() != .Some(true) { return "excluded" }
+        checked += 1
+    }
+    if checked == 0 && verdict.is_none() { return "legacy" }
+    if checked == rows.len() { "observed" } else { "excluded" }
+}
+
+priv fn history_summary(record: CommandRecord) -> (RunSummary, str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let path = ""
+    for file in record.artifacts.keys_view() {
+        if !file.ends_with("/summary.json") { continue }
+        if !path.is_empty() { fail value_err("Ambiguous bound summaries") }
+        path = file.clone()
+    }
+    if path.is_empty() { fail value_err("Missing bound summary.json") }
+    // Parse the same bytes we check, even if a run directory is being reused.
+    let json = read_evidence_text(path)?
+    if text_digest(json) != (record.artifacts.get(path) ?? "") { fail value_err("Changed summary.json") }
+    let summary = std.json.decode<RunSummary>(json) catch { _ => fail value_err("Invalid benchmark summary") }
+    if record.artifacts.len() > 1 {
+        let dir = std.path.parent(path) ?? fail value_err("Missing summary directory")
+        let allowed = Set.new<str>()
+        for row in summary.results {
+            if row.capture is .Some(image) { let _ = allowed.insert("$dir/$image") }
+        }
+        for file in record.artifacts.keys_view() {
+            if file != path && !allowed.contains(file) { fail value_err("Unexpected benchmark artifact") }
+        }
+    }
+    let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
+    (move summary, history_timing_kind(doc))
+}
+
+priv fn history_windows(plan: BenchmarkPlan, summary: RunSummary, mut arms: Vec<HistoryArm>) fails { DevError } {
+    let sessions = work_count(plan.repeats, plan.builds.len())?
+    if summary.command != plan.command || summary.results.is_empty() || summary.integrity.len() != sessions {
+        fail value_err("Incomplete or mismatched benchmark summary")
+    }
+    let locations = plan.locations.clone()
+    // 'all' expands against a catalog that may since have changed. Check
+    // consistency across sessions, but never use this as a baseline grid.
+    if locations.is_empty() {
+        for i in 0..summary.results.len() {
+            if summary.results[i].session != summary.integrity[0].session { break }
+            if i % plan.motions.len() == 0 { locations.push(summary.results[i].location.clone()) }
+        }
+    }
+    let per_session = work_count(locations.len(), plan.motions.len())?
+    if work_count(sessions, per_session)? != summary.results.len() {
+        fail value_err("Incomplete benchmark grid")
+    }
+    let seen = Set.new<str>()
+    for i in 0..sessions {
+        let check = summary.integrity[i]
+        if check.session.is_empty() || !seen.insert(check.session.clone()) || check.protected_paths != "verified" {
+            fail value_err("Missing or repeated session integrity check")
+        }
+        let index = if abba_b(i) { 1u64 } else { 0u64 }
+        let expected: Option<str> = if arms.len() == 2 { .Some(arms[index].arm.clone()) } else { .None }
+        for j in 0..per_session {
+            let row = summary.results[i * per_session + j]
+            let stats = row.stats
+            if row.capture is .Some(file) && (file.contains("/") || file != "${row.tag}.png") {
+                fail value_err("Unexpected capture reference")
+            }
+            if row.arm != expected || row.build != plan.builds[index] || row.session != check.session ||
+                row.location.is_empty() || row.location != locations[j / plan.motions.len()] ||
+                row.motion != plan.motions[j % plan.motions.len()] || row.tag.is_empty() ||
+                stats.frames == 0 || stats.seconds < 1e-9 || stats.fps <= 0.0 || stats.p99_ms <= 0.0 ||
+                stats.start_mono_ns < 0 || stats.end_mono_ns <= stats.start_mono_ns || stats.last_frame <= stats.first_frame ||
+                !is_finite_f64(stats.fps * stats.seconds) || !is_finite_f64(stats.p99_ms) ||
+                std.f64.abs(stats.fps * stats.seconds - stats.frames.to_f64()) > 0.001 {
+                fail value_err("Mismatched or invalid benchmark window")
+            }
+            arms[index].windows.push(HistoryWindow { scene: row.location.clone(), motion: row.motion.clone(),
+                session: row.session.clone(), tag: row.tag.clone(), stats, capture_reference: row.capture.clone() })
+        }
+    }
+}
+
+// A receipt can establish that sweep finished without establishing a usable
+// timing baseline. Require a successful guard for each actual window.
+priv fn history_guarded(plan: BenchmarkPlan, summary: RunSummary) -> bool {
+    if plan.warmup == 0.0 && !summary.warmup.is_empty() { return false }
+    if plan.warmup > 0.0 && (summary.warmup.len() != 1 || summary.warmup[0].requested_s != plan.warmup) { return false }
+    let seen = Set.new<(str, str)>()
+    let probes = if plan.profile { 2u64 } else { 1u64 }
+    for index in 0..summary.results.len() {
+        let row = summary.results[index]
+        let duration = row.stats.end_mono_ns - row.stats.start_mono_ns
+        if duration < (plan.seconds * 1.0e9).to_i64() || row.stats.seconds > duration.to_f64() / 1.0e9 { return false }
+        if row.profile is .Some(profile) && !profile.valid { return false }
+        if !seen.insert((row.location.clone(), row.motion.clone())) || row.profile.is_some() != plan.profile ||
+            row.capture.is_some() != capture_motion(plan, index % plan.motions.len()) { return false }
+        for i in 0..probes {
+            let .Some(gate) = summary.gpu_guard.get_view(index * probes + i) else { return false }
+            let tag = if i == 0 { gate.tag.clone() } else { gate.profile.clone() }
+            if tag != .Some(row.tag.clone()) || gate.attempts.is_empty() { return false }
+            let last = gate.attempts[gate.attempts.len() - 1]
+            let .Some(post) = last.post else { return false }
+            if !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
+            for sample in last.samples { if !sample.ok { return false } }
+        }
+    }
+    summary.gpu_guard.len() == summary.results.len() * probes
+}
+
+priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerPaths, mut entry: HistoryEntry)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let plan = benchmark_plan(cmd, Map.new(), paths)?
+    let count = if cmd is .Abba { .. } { 2u64 } else { 1u64 }
+    if record.stages.len() != count { fail value_err("Missing or unexpected benchmark stages") }
+    for i in 0..count {
+        let arm = history_arm(record, i, plan.builds[i], plan.arm_options[i], paths)?
+        if count == 2 { arm.arm = plan.arm_tags[i].clone() }
+        arm.configuration.append_move(["seconds=${std.json.encode(plan.seconds)}", "warmup=${std.json.encode(plan.warmup)}",
+            "profile=${plan.profile}", "profile_draws=${plan.profile_draws}", "capture=${plan.capture}",
+            "capture_once=${plan.capture_once}", "stabilize=${plan.stabilize}", "keep_steam=${plan.keep_steam}"])
+        entry.arms.push(move arm)
+    }
+    if record.exit_code != 0 { return }
+    let (summary, kind) = history_summary(record)?
+    if kind == "diagnostic" {
+        if summary.command != "sweep" || plan.command != "sweep" || !summary.results.is_empty() {
+            fail value_err("Unexpected diagnostic summary")
+        }
+        entry.arms[0].configuration.push("profile_only=true")
+        entry.baseline_note = "Diagnostic sweep without FPS windows"
+        return
+    }
+    history_windows(plan, summary, mut entry.arms)?
+    if kind == "excluded" {
+        entry.baseline_note = "Scene or timing evidence excludes this run from comparisons"
+        return
+    }
+    if plan.command != "sweep" { return }
+    let options = plan.arm_options[0]
+    if entry.arms[0].stage_sha256.is_empty() { entry.baseline_note = "No staged runtime identity" }
+    else if plan.locations.is_empty() { entry.baseline_note = "Historical catalog grid unknown" }
+    else if options.is_empty() { entry.baseline_note = "No explicit renderer settings" }
+    else if !history_guarded(plan, summary) { entry.baseline_note = "Incomplete or ambiguous timing evidence" }
+    else {
+        for key in options.keys_view() {
+            if !renderer_key(key) || (options.get(key) ?? "").trim().is_empty() {
+                entry.baseline_note = "Invalid or empty renderer setting"
+                return
+            }
+        }
+        // Keep order, instrumentation and effective options. Only the staged
+        // build (the variable under test) and output directory may differ.
+        let key: Vec<Vec<str>> = [plan.locations.clone(), plan.motions.clone(), entry.arms[0].configuration.clone(), [kind]]
+        entry.sweep_key = text_digest(std.json.encode(key))
+        entry.baseline_note = "No earlier comparable sweep"
+    }
+}
+
+priv fn inspect_history(move entry: HistoryEntry, move record: CommandRecord, paths: RunnerPaths) -> HistoryEntry
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    if record.version != 1 || record.argv.is_empty() || record.started_ns <= 0 ||
+        record.finished_ns < record.started_ns || record.exit_code < 0 {
+        fail value_err("Invalid command receipt")
+    }
+    let parsed: Option<DevCommand> = try parse_command(record.argv)
+    let cmd = parsed ?? fail value_err("Unrecognized recorded arguments")
+    if benchmark_preview(cmd) { fail value_err("Preview has no execution evidence") }
+    if host_stat(entry.output)?.is_file == 0 { fail value_err("Missing or unsafe command output") }
+    for path in record.artifacts.keys_view() {
+        if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Missing or unsafe artifact $path") }
+    }
+    if record.exit_code == 0 {
+        let _ = verify_evidence(entry.evidence, entry.command, .None, .None, paths)?
+        entry.status = "verified"
+    } else {
+        // verify correctly rejects unsuccessful commands. Check their files
+        // and stage links separately, without treating errors as measurements.
+        check_record_files(entry.evidence, record, paths)?
+        for stage in record.stages {
+            if stage_record(stage.name, paths)?.evidence != stage.evidence { fail value_err("Changed build") }
+        }
+        entry.status = "failed"
+    }
+    match cmd {
+        .BuildNvr { .. } | .TestNvr { .. } | .Discover { .. } | .Analyze(.Discover { .. }) |
+        .Analyze(.Paired { .. }) | .Analyze(.VerifyResults { .. }) | .Analyze(.Windows { .. }) =>
+            history_source(record.source)?,
+        _ => (),
+    }
+    match cmd {
+        .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } =>
+            history_benchmark(cmd, record, paths, mut entry)?,
+        .Session { action: .Start, build, opt, profile, capture, vvl, keep_steam } => {
+            if record.stages.len() != 1 { fail value_err("Expected one staged session build") }
+            let arm = history_arm(record, 0, build, parse_opt_map(opt)?, paths)?
+            arm.configuration.append_move(["profile=$profile", "capture=$capture", "vvl=$vvl", "keep_steam=$keep_steam"])
+            entry.arms.push(move arm)
+        },
+        .TestNvr { dxvk, gpu, no_ccache, .. } =>
+            entry.arms.push(HistoryArm { configuration: ["gpu=$gpu", "dxvk=$dxvk", "no_ccache=$no_ccache"] }),
+        .BuildNvr { name, dxvk, no_ccache, .. } => {
+            let build = if record.exit_code == 0 { std.path.file_name(record.stage_path) ?? "" } else { name.clone() ?? "" }
+            if name is .Some(tag) && tag != build { fail value_err("Mismatched staged build name") }
+            entry.arms.push(HistoryArm { build, configuration: ["dxvk=$dxvk", "no_ccache=$no_ccache"] })
+        },
+        _ => (),
+    }
+    entry.record = .Some(move record)
+    entry
+}
+
+priv fn history_entry(id: str, command: Option<str>, paths: RunnerPaths) -> Option<HistoryEntry>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } {
+    let dir = "${paths.state_root}/evidence"
+    let entry = HistoryEntry { evidence: id.clone(), receipt: "$dir/$id.json", output: "$dir/$id.out" }
+    let record = read_record(id, paths) catch {
+        e => {
+            if command.is_some() { return .None }
+            entry.reason = e.message.clone()
+            return .Some(move entry)
+        },
+    }
+    // The digest binds the verb even when the output or a stage has changed.
+    // No other metadata from a rejected record enters the index.
+    if !record.argv.is_empty() { entry.command = record.argv[0].clone() }
+    if entry.command == "history" || entry.command == "verify" { return .None }
+    if command is .Some(name) && entry.command != name { return .None }
+    match try inspect_history(entry.clone(), move record, paths) {
+        .Ok(result) => .Some(move result),
+        .Err(e) => { entry.reason = e.message.clone(); .Some(move entry) },
+    }
+}
+
+priv fn history_finished(entry: HistoryEntry) -> i64 {
+    if entry.record is .Some(r) { r.finished_ns } else { 0 }
+}
+
+// Entries are newest first. A predecessor must have completed strictly
+// before this command started. Search before applying display filters.
+priv fn history_baseline(mut current: HistoryEntry, entries: Vec<HistoryEntry>) {
+    if current.sweep_key.is_empty() { return }
+    let .Some(record) = current.record else { return }
+    for prior in entries {
+        if prior.sweep_key != current.sweep_key || history_finished(prior) >= record.started_ns { continue }
+        let arm = prior.arms[0]
+        for i in 0..arm.windows.len() {
+            let fps = arm.windows[i].stats.fps
+            let delta = 100.0 * (current.arms[0].windows[i].stats.fps / fps - 1.0)
+            current.arms[0].windows[i].baseline = .Some(HistoryBaseline {
+                evidence: prior.evidence.clone(), build: arm.build.clone(), stage_sha256: arm.stage_sha256.clone(),
+                fps, delta_pct: delta })
+        }
+        current.baseline_note = ""
+        return
+    }
+}
+
+priv fn history_matches(query: HistoryQuery, mut entry: HistoryEntry) -> bool {
+    if query.status is .Some(s) && s != entry.status { return false }
+    let scenario = query.scene.is_some() || query.motion.is_some()
+    if !scenario && query.build.is_none() && query.config.is_empty() { return true }
+    let arms = Vec.new<HistoryArm>()
+    for arm in entry.arms {
+        if query.build is .Some(name) && name != arm.build { continue }
+        let configured = for setting in query.config {
+            if !arm.configuration.contains(setting) { break false }
+        } else { true }
+        if !configured { continue }
+        let matched = arm.clone()
+        if scenario {
+            matched.windows = []
+            for w in arm.windows {
+                if query.scene is .Some(scene) && scene != w.scene { continue }
+                if query.motion is .Some(motion) && motion != w.motion { continue }
+                matched.windows.push(w.clone())
+            }
+            if matched.windows.is_empty() { continue }
+        }
+        arms.push(move matched)
+    }
+    entry.arms = move arms
+    !entry.arms.is_empty()
+}
+
+priv fn format_history(entries: Vec<HistoryEntry>) -> str {
+    let lines = Vec.new<str>()
+    for e in entries {
+        let verb = if e.status == "unverified" { std.json.encode(e.command) } else { e.command.clone() }
+        let line = "${e.status} $verb ${e.receipt}"
+        if e.record is .Some(r) {
+            line.push(" exit=${r.exit_code} finished_ns=${r.finished_ns}")
+            if r.source is .Some(s) { line.push(" source=${s.revision} tree=${s.sha256}") }
+            line.push("\n  output ${e.output}")
+            for path in r.artifacts.keys_view() { line.push("\n  artifact ${std.json.encode(path)}") }
+        }
+        if !e.reason.is_empty() { line.push(" ${std.json.encode(e.reason)}") }
+        for arm in e.arms {
+            line.push("\n  ")
+            if !arm.build.is_empty() { line.push("build=${std.json.encode(arm.build)} ") }
+            if !arm.arm.is_empty() { line.push("arm=${arm.arm} ") }
+            line.push(std.json.encode(arm.configuration))
+            if arm.stage_source is .Some(s) { line.push("\n  source=${s.revision} tree=${s.sha256} stage=${arm.stage_evidence}") }
+            for w in arm.windows {
+                line.push("\n    ${std.json.encode(w.scene)} ${w.motion} ${fmt_f64(w.stats.fps, 2)} FPS")
+                if w.baseline is .Some(b) {
+                    line.push(" ${fmt_f64(b.delta_pct, 2)}% vs ${std.json.encode(b.build)} ${b.evidence}")
+                }
+            }
+        }
+        if !e.baseline_note.is_empty() { line.push("\n  ${e.baseline_note}") }
+        lines.push(move line)
+    }
+    if lines.is_empty() { "No matching receipts" } else { std.text.join(lines, "\n") }
+}
+
+priv fn history(query: HistoryQuery, paths: RunnerPaths) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    if query.status is .Some(status) && !runner_has(["verified", "failed", "unverified"], status) {
+        fail value_err("Expected verified, failed or unverified")
+    }
+    if query.motion is .Some(mode) { check_motion(mode)? }
+    for item in query.config {
+        if (item.find("=") ?? 0) == 0 { fail value_err("Expected KEY=VALUE") }
+    }
+    let dir = "${paths.state_root}/evidence"
+    let entries = Vec.new<HistoryEntry>()
+    if !safe_absolute(dir)? { fail value_err("Unsafe evidence directory") }
+    if host_stat(dir)?.exists != 0 {
+        let listing = std.sys.Fs.list_lossless(dir) catch { e => fail io_to_dev(e) }
+        for file in listing.entries {
+            let id = file.name.strip_suffix(".json") ?? continue
+            if !is_hex64(id) { continue }
+            if history_entry(id, query.command, paths) is .Some(entry) { entries.push(move entry) }
+        }
+    }
+    entries.sort_by { a, b =>
+        let order = history_finished(b).cmp(history_finished(a))
+        if order == .Equal { a.evidence.cmp(b.evidence) } else { order }
+    }
+    let matches = Vec.new<HistoryEntry>()
+    for entry in entries {
+        let row = entry.clone()
+        history_baseline(mut row, entries)
+        if history_matches(query, mut row) { matches.push(move row) }
+    }
+    if query.json { std.json.encode(matches) } else { format_history(matches) }
+}

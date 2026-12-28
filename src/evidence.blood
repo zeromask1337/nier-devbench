@@ -93,22 +93,34 @@ priv fn save_record(record: CommandRecord, output: str, paths: RunnerPaths) -> s
     id
 }
 
-priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
+// Reading a content-addressed envelope alone makes no success claim.
+priv fn read_record(id: str, paths: RunnerPaths) -> CommandRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     if !is_hex64(id) { fail value_err("Expected a DevBench evidence ID") }
     let dir = receipt_dir(paths)?
     let json = read_evidence_text("$dir/$id.json")?
     if text_digest(json) != id { fail runtime_err("Changed evidence $id") }
-    let record = std.json.decode<CommandRecord>(json) catch { e => fail json_to_dev(e) }
-    if record.version != 1 || record.argv.is_empty() || record.argv[0] != command || record.exit_code != 0 {
-        fail runtime_err("Evidence $id does not show a successful $command")
-    }
+    std.json.decode<CommandRecord>(json) catch { e => fail json_to_dev(e) }
+}
+
+priv fn check_record_files(id: str, record: CommandRecord, paths: RunnerPaths)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let dir = receipt_dir(paths)?
     if digest_file("$dir/$id.out")? != record.output_sha256 { fail runtime_err("Changed command output $id") }
     for path in record.artifacts.keys_view() {
         if !safe_absolute(path)? || (record.artifacts.get(path) ?? "") != digest_file(path)? {
             fail runtime_err("Changed result artifact $path")
         }
     }
+}
+
+priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let record = read_record(id, paths)?
+    if record.version != 1 || record.argv.is_empty() || record.argv[0] != command || record.exit_code != 0 {
+        fail runtime_err("Evidence $id does not show a successful $command")
+    }
+    check_record_files(id, record, paths)?
     if command == "build-nvr" {
         let path = record.stage_path
         let name = validate_stage_name(std.path.file_name(path) ?? "")?
@@ -233,6 +245,8 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
 priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
+    // History queries must never add a receipt to the store they inspect.
+    if cmd is .History { .. } { return dispatch(cmd)? }
     // A plan has neither results nor verified candidates. Never let a preview
     // create evidence that could be mistaken for an executed benchmark.
     // The queue records each abba independently, including failed attempts.

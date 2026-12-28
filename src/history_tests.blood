@@ -1,0 +1,266 @@
+namespace devbench
+
+priv fn history_fixture_source(paths: RunnerPaths, label: str) -> SourceRecord {
+    SourceRecord { root: "${paths.state_root}/fixture", revision: "a".repeat(40),
+        changes: " M fixture.cpp\n", sha256: text_digest(label) }
+}
+
+priv fn history_fixture_build(paths: RunnerPaths, build: str) -> str
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let source = history_fixture_source(paths, build)
+    let stage = "${paths.state_root}/builds/$build"
+    fixture_file("$stage/runtime", build)?
+    let record = CommandRecord { argv: ["build-nvr", "--src", source.root.clone(), "--name", build.clone()],
+        cwd: paths.state_root.clone(), started_ns: 1, finished_ns: 2, exit_code: 0, source: .Some(move source),
+        stage_path: stage.clone(), stage_sha256: tree_digest(stage, false)?, output_sha256: text_digest(stage) }
+    save_record(record, stage, paths)?
+}
+
+// Use the normal plan, receipt writer and artifact binding, without dispatch.
+priv fn history_fixture_run(paths: RunnerPaths, line: str, time: i64, fps: u64, fault: str = "") -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    let argv = line.split(" ")
+    let cmd: Option<DevCommand> = try parse_command(argv)
+    let run = cmd ?? fail value_err("Bad fixture command")
+    let plan = benchmark_plan(run, Map.new(), paths)?
+    let record = begin_record(run, argv, paths)?
+    record.started_ns = time
+    record.finished_ns = time + 2
+    if fault == "failed" {
+        record.output_sha256 = text_digest("rejected")
+        return save_record(record, "rejected", paths)?
+    }
+    let summary = RunSummary { command: plan.command.clone() }
+    let locations: Vec<str> = if plan.locations.is_empty() { ["park"] } else { plan.locations.clone() }
+    let sample = validate_sample(good_gpu())
+    let pre = GatePre { ok: true, reasons: [], sample: good_gpu(), competitors: [], compilers: [],
+        retryable: false, history: [sample.clone()] }
+    let gate = GateAttempt { ok: true, pre, samples: [sample.clone()], post: .Some(move sample) }
+    for i in 0..plan.builds.len() {
+        let session = "session-$time-$i"
+        summary.integrity.push(IntegrityCheck { session: session.clone() })
+        let arm: Option<str> = if plan.arm_tags.is_empty() || fault == "no-arm" { .None } else { .Some(plan.arm_tags[i].clone()) }
+        for location in locations {
+            for motion in plan.motions {
+                let stats = Measurement { frames: fps, fps: fps.to_f64(), seconds: 1.0, p99_ms: 15.0,
+                    start_mono_ns: 5, end_mono_ns: 1000000005, first_frame: 0, last_frame: fps }
+                let tag = "$session-$location-$motion"
+                if fault != "no-guard" && plan.command != "vvl" {
+                    summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: [gate.clone()] })
+                }
+                summary.results.push(BenchmarkRow { stats, location: location.clone(), motion: motion.clone(),
+                    tag, build: plan.builds[i].clone(), session: session.clone(), arm: arm.clone() })
+            }
+        }
+    }
+    if fault == "partial" { summary.results.truncate(summary.results.len() - 1) }
+    if fault == "wrong-build" { summary.results[0].build = "stock" }
+    let path = "${paths.state_root}/run-$time/summary.json"
+    if fault == "with-capture" {
+        let image = "${summary.results[0].tag}.png"
+        summary.results[0].capture = .Some(image.clone())
+        let file = "${paths.state_root}/run-$time/$image"
+        fixture_file(file, "capture")?
+        record_artifact(mut record, file)?
+    }
+    let json = std.json.encode(summary)
+    if fault == "scene-drift" {
+        json = "{\"scene_quality\":{\"comparable\":false,\"flagged_rows\":1},${json[1..json.len()]}"
+    }
+    fixture_file(path, if fault == "malformed" { "{" } else { json })?
+    record_result(run, mut record, path)?
+    if fault == "no-stage" { record.stages = [] }
+    if fault == "unbound" { record.artifacts = Map.new() }
+    record.output_sha256 = text_digest(path)
+    save_record(record, path, paths)?
+}
+
+priv fn history_fixture_query(paths: RunnerPaths, args: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    let cmd: Option<DevCommand> = try parse_command("history $args".split_whitespace())
+    let .Some(.History { query }) = cmd else { fail value_err("Bad history query") }
+    history(query, paths)?
+}
+
+priv fn history_fixture_rows(paths: RunnerPaths, args: str = "") -> Vec<HistoryEntry>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    let json = history_fixture_query(paths, "--json $args")?
+    std.json.decode<Vec<HistoryEntry>>(json) catch { e => fail json_to_dev(e) }
+}
+
+test "history compares the last compatible verified sweep before filtering on build" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: tmp.path() }
+        let stage = history_fixture_build(paths, "before")?
+        let after = history_fixture_build(paths, "after")?
+        let base = "sweep --build before --locations park,city --motion still,orbit360 --seconds 1 --warmup 0"
+        let options = "--opt NIER_AO=on --opt NIER_HDR=off"
+        let older = history_fixture_run(paths, "$base $options", 5, 120)?
+        let first = history_fixture_run(paths, "$base $options", 10, 100)?
+        let _ = history_fixture_run(paths, "$base --opt NIER_AO=on", 20, 50)?
+        let reversed = base.replace("still,orbit360", "orbit360,still")
+        let _ = history_fixture_run(paths, "$reversed $options", 25, 55)?
+        let _ = history_fixture_run(paths, "$base $options --no-stabilize", 30, 60)?
+        let _ = history_fixture_run(paths, "$base $options", 35, 65, "no-guard")?
+        let _ = history_fixture_run(paths, "$base $options", 40, 70, "failed")?
+        let _ = history_fixture_run(paths, "$base $options", 45, 70, "scene-drift")?
+        let _ = history_fixture_run(paths, "$base $options", 49, 80)?
+        let newer = base.replace("before", "after")
+        let current = history_fixture_run(paths, "$newer --opt=NIER_HDR=off --opt=NIER_AO=on", 50, 90)?
+        let args = "--command sweep --build after --scene city --motion orbit360 --config NIER_AO=on --status verified"
+        let rows = history_fixture_rows(paths, args)?
+        assert rows.len() == 1 && rows[0].evidence == current
+        let arm = rows[0].arms[0]
+        assert arm.stage_evidence == after && arm.stage_source == .Some(history_fixture_source(paths, "after"))
+        assert arm.windows.len() == 1 && arm.windows[0].scene == "city" && arm.windows[0].motion == "orbit360"
+        let b = arm.windows[0].baseline ?? fail value_err("Missing baseline")
+        assert b.evidence == first && b.build == "before" && b.fps == 100.0
+        assert b.stage_sha256 == read_record(stage, paths)?.stage_sha256
+        assert std.f64.abs(b.delta_pct + 10.0) < 1e-10
+        let text = history_fixture_query(paths, args)?
+        assert text.contains("-10.00%") && text.contains(first) && text.contains("$current.json")
+        assert text.contains("run-50/summary.json") && text.contains("$current.out")
+        let failed = history_fixture_rows(paths, "--status failed --build before")?
+        assert failed.len() == 1 && failed[0].arms[0].windows.is_empty()
+        fixture_file("${paths.state_root}/run-10/summary.json", "{}")?
+        let fallback = history_fixture_rows(paths, args)?[0].arms[0].windows[0].baseline ?? fail value_err("Missing earlier sweep")
+        assert fallback.evidence == older
+        fixture_file("${paths.state_root}/evidence/$older.out", "tampered")?
+        assert history_fixture_rows(paths, args)?[0].arms[0].windows[0].baseline.is_none()
+        assert history_fixture_rows(paths, "--status unverified --command sweep")?.len() == 2
+    }
+}
+
+test "history reads queue captures with a bound summary and rechecks every artifact" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: tmp.path() }
+        let _ = history_fixture_build(paths, "toggle")?
+        let line = "abba --blocks 1 --a toggle --b toggle --locations park --capture"
+        let id = history_fixture_run(paths, line, 10, 100, "with-capture")?
+        let rows = history_fixture_rows(paths, "--command abba --status verified")?
+        assert rows.len() == 1 && rows[0].evidence == id
+        let file = rows[0].arms[0].windows[0].capture_reference ?? fail value_err("Missing capture")
+        fixture_file("${paths.state_root}/run-10/$file", "changed")?
+        assert history_fixture_rows(paths, "--command abba --status verified")?.is_empty()
+        assert history_fixture_rows(paths, "--command abba --status unverified")?.len() == 1
+    }
+}
+
+test "history distinguishes legacy, observed, flagged and diagnostic windows" {
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{}]}"#)?) == "legacy"
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{"scene":{"comparable":true}}]}"#)?) == "observed"
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{"scene":{"comparable":false}}]}"#)?) == "excluded"
+    assert history_timing_kind(std.json.Value.parse(r#"{"results":[{},{"scene":{"comparable":true}}]}"#)?) == "excluded"
+    assert history_timing_kind(std.json.Value.parse(r#"{"profile_only":true,"results":[]}"#)?) == "diagnostic"
+}
+
+test "history keeps same-build arms distinct and matches settings on one arm" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: tmp.path() }
+        let stage = history_fixture_build(paths, "toggle")?
+        let line = "abba --blocks 1 --a toggle --b toggle --locations park,city --opt NIER_AO=off --opt-b NIER_AO=on --opt-a NIER_HDR=off"
+        let id = history_fixture_run(paths, line, 10, 100)?
+        let rows = history_fixture_rows(paths, "--command abba --config NIER_AO=on --build toggle --scene city")?
+        assert rows.len() == 1 && rows[0].evidence == id && rows[0].arms.len() == 1
+        let arm = rows[0].arms[0]
+        assert arm.arm == "b" && arm.stage_evidence == stage && arm.windows.len() == 2
+        assert arm.windows[0].session == "session-10-1" && arm.windows[1].session == "session-10-2"
+        assert arm.windows[0].baseline.is_none() && rows[0].sweep_key.is_empty()
+        assert history_fixture_rows(paths, "--config NIER_AO=on --config NIER_HDR=off")?.is_empty()
+        assert history_fixture_rows(paths, "--config NIER_AO=off")?[0].arms[0].arm == "a"
+        assert history_fixture_rows(paths, "--scene park --motion orbit360")?.is_empty()
+        let _ = history_fixture_run(paths, line, 20, 120, "no-arm")?
+        let _ = history_fixture_run(paths, line, 30, 120, "partial")?
+        let _ = history_fixture_run(paths, line, 40, 120, "wrong-build")?
+        assert history_fixture_rows(paths, "--status unverified")?.len() == 3
+        fixture_file("${paths.state_root}/builds/toggle/runtime", "edited")?
+        assert history_fixture_rows(paths, "--status verified")?.is_empty()
+    }
+}
+
+test "history query failures never write a receipt for the query itself" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        let args = ["history", "--status", "invalid"].to_vec()
+        let .Err(error) = try run_recorded(parse_command(args)?, args) else { fail runtime_err("Expected a bad status") }
+        assert error.message.contains("Expected verified")
+        assert !std.sys.Fs.exists("$STATE_ROOT/evidence")?
+    } } }
+}
+
+test "history collects test coverage and failure output without indexing itself" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: tmp.path() }
+        let dir = "${paths.state_root}/evidence"
+        assert history_fixture_rows(paths)?.is_empty() && !std.sys.Fs.exists(dir)?
+        let source = history_fixture_source(paths, "test")
+        let record = CommandRecord { argv: ["test-nvr", "--src", source.root.clone(), "--gpu", "--dxvk"],
+            cwd: paths.state_root.clone(), source: .Some(source.clone()), started_ns: 10, finished_ns: 11,
+            exit_code: 0, output_sha256: text_digest("ok") }
+        let success = save_record(record, "ok", paths)?
+        record.exit_code = 1
+        record.finished_ns = 12
+        record.output_sha256 = text_digest("error")
+        let failed = save_record(record, "error", paths)?
+        record.argv = ["history", "--json"]
+        let _ = save_record(record, "error", paths)?
+        let count = list_strict(dir)?.len()
+        let rows = history_fixture_rows(paths)?
+        assert rows.len() == 2 && rows[0].status == "failed" && rows[0].evidence == failed
+        assert rows[1].status == "verified" && rows[1].evidence == success
+        let r = rows[1].record ?? fail value_err("Missing verified test")
+        assert r.source == .Some(source.clone()) && r.exit_code == 0
+        let args = "--command test-nvr --status verified --config gpu=true --config dxvk=true"
+        assert history_fixture_rows(paths, args)?.len() == 1
+        assert history_fixture_rows(paths, "--config gpu=false")?.is_empty()
+        assert list_strict(dir)?.len() == count
+        assert (try history_fixture_query(paths, "--status pass")).is_err()
+        assert (try history_fixture_query(paths, "--config broken")).is_err()
+        fixture_file("$dir/$failed.out", "ok")?
+        fixture_file("$dir/$success.json", "{}")?
+        let bad = text_digest("not JSON")
+        fixture_file("$dir/$bad.json", "not JSON")?
+        let link = text_digest("redirect")
+        host_symlink("$dir/$success.json", "$dir/$link.json")?
+        let rejected = history_fixture_rows(paths)?
+        assert rejected.len() == 4
+        for row in rejected {
+            assert row.status == "unverified" && row.record.is_none() && row.arms.is_empty() && !row.reason.is_empty()
+        }
+        assert history_fixture_rows(paths, "--status verified")?.is_empty()
+    }
+}
+
+test "history excludes ambiguous settings, unknown builds and unbound or malformed summaries" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: tmp.path() }
+        let _ = history_fixture_build(paths, "demo")?
+        let line = "sweep --build demo --locations park"
+        let _ = history_fixture_run(paths, line, 10, 100)?
+        let _ = history_fixture_run(paths, line, 20, 90)?
+        let _ = history_fixture_run(paths, "$line --opt NIER_AO=", 30, 100)?
+        let _ = history_fixture_run(paths, "sweep --build demo --locations all --opt NIER_AO=on", 40, 100)?
+        let _ = history_fixture_run(paths, "sweep --build live-v31 --locations park --opt NIER_AO=on", 50, 100)?
+        let _ = history_fixture_run(paths, "vvl --build demo --locations park --opt NIER_AO=on", 60, 100)?
+        let _ = history_fixture_run(paths, line, 70, 100, "no-stage")?
+        let _ = history_fixture_run(paths, line, 80, 100, "malformed")?
+        let _ = history_fixture_run(paths, line, 90, 100, "unbound")?
+        assert history_fixture_rows(paths, "--status unverified")?.len() == 3
+        let rows = history_fixture_rows(paths, "--status verified --scene park")?
+        assert rows.len() == 6
+        for row in rows {
+            assert row.sweep_key.is_empty() && row.arms[0].windows[0].baseline.is_none()
+        }
+        fixture_file("${paths.state_root}/evidence/builds/demo", text_digest("different"))?
+        assert history_fixture_rows(paths, "--status verified --build demo")?.is_empty()
+    }
+}
