@@ -92,7 +92,7 @@ priv fn read_log_lines(path: str, visit: (view str) -> ()) needs { std.sys.Fs } 
     }
 }
 
-@derive(Copy, std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show, std.Json)
 pub struct Vec3 {
     pub x: f64
     pub y: f64

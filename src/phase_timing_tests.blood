@@ -167,16 +167,19 @@ test "phase timing uses the actual presentation window and separates a late log 
         let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: ["fixture"], seconds: 1.0, out: "" }
         scope {
             let trace = provide { std.sys.Clock.Test } { PhaseTiming.start(plan)? }
-            let server = fork { serve_companion(listener, 0, 1)? }
+            let spec = get_location("desert_center")?
+            let server = fork { serve_companion(listener, 0, 3)? }
             provide { std.sys.Clock.Test } {
-                let measured = try measure_window(client, ctl, "still", plan.seconds, .None, mut trace)
+                let measured = try measure_window(client, ctl, "still", plan.seconds, .None, spec, Stabilization {}, mut trace)
                 let _ = std.tasks.Task.join(move server)?
-                let (stats, _) = measured?
+                let (stats, _, _) = measured?
                 trace.finish("completed")
                 assert_reconciled(trace)?
                 assert stats.frames == 1 && stats.seconds == 0.1
-                assert trace.intervals[0].start_mono_ns == stats.start_mono_ns.to_u64()
-                assert trace.intervals[0].end_mono_ns == .Some(stats.end_mono_ns.to_u64())
+                assert trace.intervals[0].name == "scene_before" && trace.intervals[2].name == "scene_after"
+                assert trace.intervals[1].name == "sample" && trace.intervals[3].name == "presentation_readback"
+                assert trace.intervals[1].start_mono_ns == stats.start_mono_ns.to_u64()
+                assert trace.intervals[1].end_mono_ns == .Some(stats.end_mono_ns.to_u64())
                 assert trace.exclusive_ns.get("sample")? == 1000000000
                 assert trace.exclusive_ns.get("presentation_readback")? == 100000000
             }
