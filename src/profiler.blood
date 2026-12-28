@@ -142,6 +142,7 @@ pub struct ProfileEvent {
     pub colors: u64 = 1
     pub depth_format: u64 = 0
     pub depth_samples: u64 = 0
+    pub incomplete_layout: bool = false
     pub load: u64 = 0
     pub store: u64 = 0
     pub draws: u64 = 0
@@ -159,6 +160,8 @@ pub struct ProfileEvent {
 
 priv fn ProfileEvent.parse(keys: [ProfileColumn], cells: [view str]) -> ProfileEvent fails { DevError } {
     let row = ProfileEvent {}
+    let has_color = false
+    let has_depth = false
     for i in 0..keys.len() {
         let value: view str = cells[i]
         match keys[i] {
@@ -174,11 +177,11 @@ priv fn ProfileEvent.parse(keys: [ProfileColumn], cells: [view str]) -> ProfileE
             .W => row.w = profile_uint(value)?,
             .H => row.h = profile_uint(value)?,
             .Format => row.format = profile_uint(value)?,
-            .Samples => row.samples = profile_uint(value)?,
+            .Samples => { row.samples = profile_uint(value)?; has_color = !value.is_empty() },
             .Resolve => row.resolve = profile_uint(value)?,
             .Colors => row.colors = profile_uint(value)?,
             .DepthFormat => row.depth_format = profile_uint(value)?,
-            .DepthSamples => row.depth_samples = profile_uint(value)?,
+            .DepthSamples => { row.depth_samples = profile_uint(value)?; has_depth = !value.is_empty() },
             .Load => row.load = profile_uint(value)?,
             .Store => row.store = profile_uint(value)?,
             .Draws => row.draws = profile_uint(value)?,
@@ -195,6 +198,7 @@ priv fn ProfileEvent.parse(keys: [ProfileColumn], cells: [view str]) -> ProfileE
             _ => { let _ = profile_uint(value)? },
         }
     }
+    row.incomplete_layout = !has_color || !has_depth
     row
 }
 
@@ -256,10 +260,10 @@ priv fn ShaderUse.parse(keys: [ProfileColumn], cells: [view str]) -> ShaderUse f
             .VsMatch => row.vs_match = .Some(value.to_owned()),
             .FsMatch => row.fs_match = .Some(value.to_owned()),
             .CsMatch => row.cs_match = .Some(value.to_owned()),
-            .RasterSamples => row.raster_samples = .Some(profile_uint(value)?),
-            .SampleShading => row.sample_shading = .Some(profile_uint(value)?),
+            .RasterSamples if !value.is_empty() => row.raster_samples = .Some(profile_uint(value)?),
+            .SampleShading if !value.is_empty() => row.sample_shading = .Some(profile_uint(value)?),
             .MinSampleShading => row.min_sample_shading = .Some(profile_float(value)?),
-            .HasSampleRateSpirv => row.has_sample_rate_spirv = .Some(profile_uint(value)?),
+            .HasSampleRateSpirv if !value.is_empty() => row.has_sample_rate_spirv = .Some(profile_uint(value)?),
             .Draws => row.draws = profile_uint(value)?,
             .Indexed => row.indexed = profile_uint(value)?,
             .Vertices => row.vertices = profile_uint(value)?,
@@ -574,6 +578,7 @@ pub struct ProfileAnalysis {
     pub zero_residual_ticks: bool
     pub valid: bool
     pub sample_shading_ok: bool
+    pub sample_coverage: SampleCoverage = SampleCoverage { totals: SampleCounts {} }
 }
 
 priv fn percentile(values: [f64], p: f64) -> f64 {
@@ -684,7 +689,7 @@ priv fn ProfileIndex.group_shaders(mut index: ProfileIndex, shaders: [ShaderUse]
     index.rows = move rows
 }
 
-priv fn ProfileIndex.event_uses(index: ProfileIndex, id: u64) -> [view ShaderUse] {
+priv fn profile_event_uses(index: ProfileIndex, id: u64) -> [view ShaderUse] {
     if index.uses.get_view(id) is .Some(span) { return index.rows[span.start..span.start + span.count] }
     index.rows[..0]
 }
@@ -809,7 +814,7 @@ priv fn attribute_scope(index: ProfileIndex, e: ProfileEvent, uses: [view Shader
     if index.children.get_view(e.event) is .Some(children) {
         for child in children.view_of() {
             if child.available == 0 { continue }
-            for row in index.event_uses(child.event) {
+            for row in profile_event_uses(index, child.event) {
                 let i = measured.ensure(row.pipeline, MeasuredDraw {})
                 let values = measured.values_view_mut()
                 values[i].us += child.gpu_us
@@ -876,7 +881,7 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
     let measured = Map.new<u64, MeasuredDraw>()
     for e in events {
         if stock && e.op == "render" { ordinal += 1 }
-        let uses = index.event_uses(e.event)
+        let uses = profile_event_uses(index, e.event)
         let tag = classify_pass_with_screen(e, uses, scene, screen, previous, ordinal)
         if tag != "Other" && tag != "Barriers" && tag != "Gaps" { previous = tag.clone() }
         barriers += e.barriers ?? (if e.op == "barrier" { 1 } else { 0 })
@@ -895,7 +900,7 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
         non_r32_gpu_ms: std.num.max(0.0, non) / 1000.0 }
 }
 
-pub fn analyze_profile(data: ProfileData) -> ProfileAnalysis fails { DevError } {
+pub fn analyze_profile(data: ProfileData, target: Option<SampleTarget> = .None) -> ProfileAnalysis fails { DevError } {
     let count = profile_field(data.meta, "frames") ?? 0
     if count == 0 || count == std.u64.MAX { fail value_err("Burst contains no frames") }
     let missing = profile_field(data.meta, "missing")
@@ -958,17 +963,17 @@ pub fn analyze_profile(data: ProfileData) -> ProfileAnalysis fails { DevError } 
     let pass_hotlists = programs.hotlists(passes)
     let whole_frame = profile_stats(mut gpu, "ms")
     let non_r32 = profile_stats(mut non, "ms")
-    let sample_shading_ok = valid && profile_field(data.audit, "sample_shading_draws") == .Some(0) &&
-        (profile_field(data.audit, "unknown_draws") ?? 0) == 0
+    let coverage = sample_coverage(data, index, first, count, valid, target)?
+    let sample_shading_ok = coverage.totals.status == "pass"
     ProfileAnalysis {
         meta: data.meta.clone(), audit: data.audit.clone(), frames: count, per_frame: move samples,
         shaders: move programs.rows, passes, pass_hotlists, gpu_ms: whole_frame.lookup("mean_ms") ?? 0.0,
         non_r32_gpu_ms: non_r32.lookup("mean_ms") ?? 0.0, whole_frame, non_r32,
         barriers_per_frame: barriers.to_f64() / count.to_f64(), missing,
-        zero_residual_ticks: missing == .Some(0), valid, sample_shading_ok,
+        zero_residual_ticks: missing == .Some(0), valid, sample_shading_ok, sample_coverage: move coverage,
     }
 }
 
-pub fn analyze_profile_json(data: ProfileData) -> str fails { DevError } {
-    std.json.encode(analyze_profile(data)?)
+pub fn analyze_profile_json(data: ProfileData, target: Option<SampleTarget> = .None) -> str fails { DevError } {
+    std.json.encode(analyze_profile(data, target)?)
 }

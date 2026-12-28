@@ -1,0 +1,138 @@
+namespace devbench
+
+// Reproduce a legacy burst with a positive 4x draw but an empty 8x audit.
+priv fn sample_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/test.meta.json", r#"{"first_frame":11,"frames":1,"missing":0,"queries":2}"#)?
+    std.sys.write_text("/test.audit.json", r#"{"draws_8x":0,"sample_shading_draws":0,"unknown_draws":0,"offenders":[]}"#)?
+    std.sys.write_text("/test.events.csv", "event,frame,op,parent,samples,depth_samples,draws,color_w,color_h\n1,11,render,0,4,4,1,640,360\n")?
+    let sha = "a".repeat(64)
+    std.sys.write_text("/test.shaders.csv", "event,frame,pipeline,raster_samples,sample_shading,has_sample_rate_spirv,draws,fs_sha\n1,11,3,4,1,1,1,$sha\n")?
+}
+
+test "sample coverage checks 4x parent rows even under a zero legacy audit" {
+    provide { std.sys.MemFs } {
+        sample_fixture()?
+        let data = load_profile("/test", .None)?
+        let result = analyze_profile(data)?
+        assert result.valid && !result.sample_shading_ok
+        let c = result.sample_coverage.totals
+        assert c.status == "fail" && c.observed_draws == 1 && c.eligible_draws == 1
+        assert c.measured_draws == 1 && c.violating_draws == 1 && c.unknown_draws == 0
+        assert result.sample_coverage.layouts.len() == 1
+        let layout = result.sample_coverage.layouts[0].layout
+        assert layout.raster_samples == 4 && layout.color_samples == 4 && layout.depth_samples == 4
+        let target: Option<SampleTarget> = .Some(SampleTarget { layout })
+        assert (try analyze_profile(data, target)).is_err()
+        data.shaders[0].has_sample_rate_spirv = .None
+        assert analyze_profile(data)?.sample_coverage.totals.violating_draws == 1
+        data.shaders[0].sample_shading = .Some(0)
+        assert analyze_profile(data)?.sample_coverage.totals.status == "unknown"
+        data.shaders[0].has_sample_rate_spirv = .Some(1)
+        assert analyze_profile(data)?.sample_coverage.totals.violating_draws == 1
+        data.shaders[0].has_sample_rate_spirv = .Some(0)
+        let clean = std.json.decode<ProfileAnalysis>(analyze_profile_json(data, target)?)?
+        assert clean.sample_shading_ok && clean.sample_coverage.totals.status == "pass"
+        assert clean.sample_coverage.layouts[0].counts.status == "pass"
+        let activation = clean.sample_coverage.activation ?? fail value_err("Missing activation evidence")
+        assert activation.matched_draws == 1
+        data.meta.insert("missing", std.json.Value.parse("1")?)
+        assert !analyze_profile(data)?.sample_shading_ok
+        assert (try analyze_profile(data, target)).is_err()
+    }
+}
+
+test "sample coverage counts only parent draws with exact mixed layouts and incomplete evidence" {
+    provide { std.sys.MemFs } {
+        sample_fixture()?
+        std.sys.write_text("/test.meta.json", r#"{"first_frame":11,"frames":1,"missing":0}"#)?
+        std.sys.write_text("/test.audit.json", r#"{"draws_8x":7,"sample_shading_draws":3,"unknown_draws":0}"#)?
+        std.sys.write_text("/test.events.csv", r#"event,frame,op,parent,samples,depth_samples,draws
+1,11,render,0,4,4,2
+3,11,draw,1,0,0,1
+5,11,render,0,8,8,4
+7,11,render,0,1,8,3
+9,11,render,0,4,4,4
+11,11,render,0,1,1,5
+13,11,dispatch,0,0,0,0
+"#)?
+        std.sys.write_text("/test.shaders.csv", r#"event,frame,pipeline,raster_samples,sample_shading,has_sample_rate_spirv,draws,dispatches
+1,11,3,4,0,0,2,0
+1,11,1,8,1,0,0,0
+3,11,3,4,1,1,1,0
+5,11,4,8,0,0,4,0
+7,11,5,4,0,1,3,0
+9,11,0,0,0,0,4,0
+11,11,6,1,1,1,5,0
+13,11,7,0,0,0,0,1
+"#)?
+        let result = analyze_profile(load_profile("/test", .None)?)?
+        let c = result.sample_coverage.totals
+        assert result.valid && !result.sample_shading_ok && result.sample_coverage.consistent
+        assert c.status == "fail" && c.observed_draws == 18 && c.eligible_draws == 13
+        assert c.measured_draws == 9 && c.unknown_draws == 4 && c.violating_draws == 3
+        let rows = result.sample_coverage.layouts
+        assert rows.len() == 5 && rows[0].counts.status == "pass" && rows[1].counts.status == "pass"
+        assert rows[2].layout == SampleLayout { raster_samples: 4, color_samples: 1, depth_samples: 8 }
+        assert rows[2].counts.status == "fail" && rows[2].counts.violating_draws == 3
+        assert rows[3].counts.status == "unknown" && rows[3].counts.unknown_draws == 4
+        assert rows[4].counts.status == "not_applicable" && rows[4].counts.observed_draws == 5
+    }
+}
+
+test "sample coverage cannot pass on absent flags, missing rows, bad joins or zero eligible draws" {
+    provide { std.sys.MemFs } {
+        sample_fixture()?
+        let header = "event,frame,pipeline,raster_samples,sample_shading,has_sample_rate_spirv,draws\n"
+        for row in ["1,11,1,4,,0,1", "1,11,1,4,0,,1", "1,11,0,4,0,0,1", "1,11,1,,0,0,1",
+                    "1,11,1,4,0,2,1", "1,11,1,3,0,0,1", "1,12,1,4,0,0,1", "2,11,1,4,0,0,1", ""] {
+            std.sys.write_text("/test.shaders.csv", "$header$row\n")?
+            let result = analyze_profile(load_profile("/test", .None)?)?
+            let c = result.sample_coverage.totals
+            assert result.valid && !result.sample_shading_ok && c.status == "unknown"
+            assert c.unknown_draws == 1 && c.measured_draws == 0
+        }
+        std.sys.write_text("/test.shaders.csv", "${header}1,11,1,4,0,0,1\n")?
+        let data = load_profile("/test", .None)?
+        data.events[0].draws = 2
+        let partial = analyze_profile(data)?.sample_coverage.totals
+        assert partial.status == "unknown" && partial.measured_draws == 1 && partial.unknown_draws == 1
+        data.events[0].draws = 1
+        data.events[0].samples = 1
+        data.events[0].depth_samples = 1
+        data.shaders[0].raster_samples = .Some(1)
+        let single = analyze_profile(data)?
+        assert !single.sample_shading_ok && single.sample_coverage.totals.status == "not_applicable"
+        let target: Option<SampleTarget> = .Some(SampleTarget { layout: single.sample_coverage.layouts[0].layout })
+        assert analyze_profile(data, target)?.sample_coverage.activation.is_some()
+        data.events[0].incomplete_layout = true
+        assert analyze_profile(data)?.sample_coverage.totals.status == "unknown"
+        assert (try analyze_profile(data, target)).is_err()
+        data.events[0].draws = 0
+        data.shaders[0].draws = 0
+        let empty = analyze_profile(data)?
+        assert !empty.sample_shading_ok && empty.sample_coverage.totals.status == "not_applicable"
+        assert empty.sample_coverage.layouts.is_empty()
+    }
+}
+
+test "sample coverage checks legacy 8x counters and reconciles new layer layouts" {
+    provide { std.sys.MemFs } {
+        sample_fixture()?
+        let data = load_profile("/test", .None)?
+        data.events[0].samples = 8
+        data.events[0].depth_samples = 8
+        data.shaders[0].raster_samples = .Some(8)
+        data.shaders[0].sample_shading = .Some(0)
+        data.shaders[0].has_sample_rate_spirv = .Some(0)
+        assert !analyze_profile(data)?.sample_shading_ok
+        data.audit.insert("draws_8x", std.json.Value.parse("1")?)
+        assert analyze_profile(data)?.sample_shading_ok
+        data.audit.insert("sample_layouts", std.json.Value.parse(r#"[{"raster_samples":8,"color_samples":8,"depth_samples":8,"observed_draws":1,"eligible_draws":1,"measured_draws":1,"unknown_draws":0,"violating_draws":0}]"#)?)
+        assert analyze_profile(data)?.sample_shading_ok
+        data.events[0].depth_samples = 4
+        let mismatch = analyze_profile(data)?
+        assert mismatch.valid && !mismatch.sample_shading_ok && !mismatch.sample_coverage.consistent
+        assert mismatch.sample_coverage.totals.status == "unknown"
+        assert mismatch.sample_coverage.layouts[0].counts.status == "unknown"
+    }
+}

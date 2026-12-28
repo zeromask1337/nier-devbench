@@ -15,6 +15,28 @@ test "cli log streaming preserves split text, empty lines and a final partial ro
         let summary = RunSummary { command: "vvl" }
         session_logs(SessionInfo { id: "vvl", build: "stock", log_dir: "/" }, 0, mut summary)?
         assert summary.vvl_errors == .Some(4)
+        assert summary.vvl_log_status == .Some("diagnostics")
+    }
+}
+
+test "cli validation log coverage distinguishes missing data from zero diagnostics" {
+    provide { std.sys.MemFs } {
+        let session = SessionInfo { id: "vvl", build: "stock", log_dir: "/" }
+        let summary = RunSummary { command: "vvl" }
+        for text in ["", "  \n\t\n"] {
+            session_logs(session, 0, mut summary)?
+            assert summary.vvl_errors.is_none() && summary.vvl_log_status == .Some("no_log_data")
+            assert !std.json.encode(summary).contains("vvl_errors")
+            std.sys.write_text("/game.log", text)?
+        }
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_errors.is_none()
+        std.sys.write_text("/game.log", "ordinary game output\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_errors == .Some(0) && summary.vvl_log_status == .Some("no_diagnostics")
+        std.sys.write_text("/steam-524220.log", "SYNC-HAZARD-WRITE-AFTER-READ\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_errors == .Some(1) && summary.vvl_log_status == .Some("diagnostics")
     }
 }
 
@@ -56,6 +78,11 @@ test "cli parses commands and rejects invalid options" {
                  "sweep --build stock --locations all --motion unknown", "camera motion unknown",
                  "sweep --locations all", "warp city --pos 1,2", "camera motion still --duration 0",
                  "abba --a stock --b live-v31 --locations all --pairs 0", "analyze discover --src .",
+                 "analyze profile x --require-layout 4", "analyze profile x --require-layout 4,3,4",
+                 "analyze profile x --require-layout 0,4,4", "analyze profile x --require-layout 128,4,4",
+                 "analyze profile x --require-fs abc", "analyze profile x --require-layout 4,4,4 --require-fs abc",
+                 "analyze profile x --require-color-extent 1,1", "analyze profile x --require-layout 4,4,4 --require-color-extent 1,0",
+                 "analyze profile x --require-layout 4,0,4 --require-color-extent 1,1",
                  "analyze discover --src . --prof-dir . city=a", "analyze discover --src . missing",
                  "compare", "compare one two three",
                  "session unknown", "state --profile", "warp city --pos 1,nan,3"] {
@@ -417,6 +444,37 @@ test "cli analyze dispatch across saved bursts logs and frames" {
             assert frames.get("first_frame")?.as_u64() == .Some(11) && frames.get("last_frame")?.as_u64() == .Some(12)
         }
     } }
+}
+
+test "cli profile activation requires one matching parent draw in the measured burst" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        sample_fixture()?
+        let cmd = "analyze profile /test --require-layout"
+        let sha = "a".repeat(64)
+        let filter = "--require-fs $sha --require-color-extent 640,360"
+        assert (try dispatch(parse_command("$cmd 4,4,4 $filter".split(" "))?)).is_err()
+        std.sys.write_text("/test.meta.json", r#"{"first_frame":11,"frames":1,"missing":0}"#)?
+        std.sys.write_text("/test.events.csv", r#"event,frame,op,parent,samples,depth_samples,draws,color_w,color_h
+1,11,render,0,4,4,3,640,360
+2,11,render,0,1,4,2,1280,720
+3,11,draw,1,1,4,1,640,360
+4,11,render,0,1,4,0,640,360
+5,12,render,0,1,4,1,640,360
+"#)?
+        let fields = "event,frame,pipeline,raster_samples,sample_shading,has_sample_rate_spirv,draws,fs_sha"
+        std.sys.write_text("/test.shaders.csv", "$fields\n1,11,3,4,0,0,3,$sha\n2,11,4,4,0,0,2,other\n3,11,3,4,0,0,1,$sha\n4,11,3,4,0,0,0,$sha\n5,12,3,4,0,0,1,$sha\n")?
+        let result = std.json.Value.parse(dispatch(parse_command("$cmd 4,4,4 $filter".split(" "))?)?)?
+        let c = result.get("sample_coverage")?
+        assert c.get("eligible_draws")?.as_u64() == .Some(5)
+        assert c.get("activation")?.get("matched_draws")?.as_u64() == .Some(3)
+        let mixed = std.json.Value.parse(dispatch(parse_command("$cmd 4,1,4".split(" "))?)?)?
+        assert mixed.get("sample_coverage")?.get("activation")?.get("matched_draws")?.as_u64() == .Some(2)
+        for target in ["8,8,8", "4,1,4 $filter", "4,1,4 --require-fs $sha",
+                       "4,1,4 --require-color-extent 640,360", "4,4,4 --require-fs $sha --require-color-extent 1280,720"] {
+            let rejected = try dispatch(parse_command("$cmd $target".split(" "))?)
+            assert rejected.is_err()
+        }
+    } } }
 }
 
 test "cli rejected capture cleans up both temporary files" {
