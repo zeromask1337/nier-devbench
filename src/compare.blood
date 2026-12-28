@@ -60,6 +60,8 @@ pub struct CompareScenario {
 pub struct CompareReport {
     pub label_a: str
     pub label_b: str
+    pub exploratory: bool = false
+    pub issues: Vec<str> = []
     pub matched_count: u64
     pub geomean_a_fps: f64
     pub geomean_b_fps: f64
@@ -105,6 +107,10 @@ priv fn compare_add(mut means: Map<str, CompareMean>, key: str, value: f64) {
 priv struct CompareSamples {
     fps: CompareMean = CompareMean {}
     rates: Vec<f64> = []
+    // Keep source indices for the HTML-only GPU and activation breakdowns.
+    indices: Vec<u64> = []
+    profiled: u64 = 0
+    captured: u64 = 0
     tags: Set<str> = Set.new()
     sessions: Set<str> = Set.new()
     p99: CompareMean = CompareMean {}
@@ -168,7 +174,9 @@ priv fn CompareSamples.add(mut s: CompareSamples, row: std.json.Value, fps: f64,
     if !tag.is_empty() { let _ = s.tags.insert(move tag) }
     // P99 is a mean of reported window percentiles. Raw frame samples aren't in summary.json.
     if report_number(row, "p99_ms") is .Some(ms) { s.p99.add(ms) }
+    if row.get_view("capture") is .Some(capture) && !capture.is_null() { s.captured += 1 }
     if row.get_view("profile") is .Some(profile) {
+        if !profile.is_null() { s.profiled += 1 }
         if report_number(profile, "gpu_ms") is .Some(ms) { s.gpu.add(ms) }
         if profile.get_view("pass_hotlists") is .Some(lists) { s.collect_hot(lists) }
         if profile.get_view("passes") is .Some(passes) {
@@ -190,7 +198,15 @@ priv fn CompareSamples.add(mut s: CompareSamples, row: std.json.Value, fps: f64,
 
 priv struct CompareArm {
     label: str = ""
+    builds: Set<str> = Set.new()
     groups: Map<(str, str), CompareSamples> = Map.new()
+}
+
+priv struct CompareInputs {
+    a: CompareArm = CompareArm {}
+    b: CompareArm = CompareArm {}
+    issues: Vec<str> = []
+    sessions: u64 = 0
 }
 
 priv fn compare_range(mut low: Option<f64>, mut high: Option<f64>, value: Option<f64>) {
@@ -245,9 +261,40 @@ priv fn compare_gpu(doc: std.json.Value, arm: CompareArm, other: CompareArm, spl
 
 priv fn abba_b(index: u64) -> bool { index % 4 == 1 || index % 4 == 2 }
 
-priv fn compare_collect(doc: std.json.Value, mut a: CompareArm, mut b: CompareArm, split: bool) fails { DevError } {
+// Old summaries lack a scene assessment. Once a run reports observations,
+// require them on every window and honor both row and run exclusions.
+priv fn comparison_scene_issue(doc: std.json.Value) -> Option<str> {
+    let verdict = doc.get_view("scene_quality")
+    if verdict is .Some(v) && (report_field(v, "comparable").as_bool() != .Some(true) ||
+        (report_field(v, "flagged_rows").as_u64() ?? 0) > 0) {
+        return .Some("Scene checks flagged this run. Inspect scene_quality and the affected windows.")
+    }
+    let .Some(rows) = doc.get_view("results") else { return .None }
+    let observed = 0u64
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let .Some(scene) = row.get_view("scene") else { continue }
+        observed += 1
+        if report_field(scene, "comparable").as_bool() != .Some(true) {
+            return .Some("Scene checks flagged result $i. Inspect its scene reasons.")
+        }
+    }
+    if (verdict.is_some() || observed > 0) && observed != rows.len() {
+        return .Some("Incomplete scene evidence across timing windows")
+    }
+    .None
+}
+
+// Resolve a row once for every consumer. Labels are display metadata and
+// never participate in assigning windows to arms.
+priv fn CompareInputs.collect(mut c: CompareInputs, doc: std.json.Value, split: bool, side_b: bool = false) fails { DevError } {
     let .Some(results) = doc.get_view("results") else { fail value_err("Missing summary results") }
     if !results.is_array() || results.len() == 0 { fail value_err("Expected non-empty summary results") }
+    if comparison_scene_issue(doc) is .Some(issue) { c.issues.push(move issue) }
+    let command = report_get(doc, "command", "")
+    if command == "vvl" || doc.get_view("vvl_errors").is_some() {
+        c.issues.push("VVL validation windows are incompatible with performance timing")
+    }
     let builds = Vec.new<str>()
     if split {
         for i in 0..results.len() {
@@ -256,9 +303,13 @@ priv fn compare_collect(doc: std.json.Value, mut a: CompareArm, mut b: CompareAr
             if !name.is_empty() && !builds.contains(name) { builds.push(move name) }
             if builds.len() > 2 { fail value_err("Expected two ABBA arms") }
         }
+    } else if command == "abba" {
+        fail value_err("Compare an ABBA summary on its own to keep its arms separate")
     }
     let sessions = Map.new<str, u64>()
+    let sessionless = false
     let occurrences = Map.new<(str, str), u64>()
+    let bad_order = Set.new<(str, str)>()
     for i in 0..results.len() {
         let .Some(row) = results.at_view(i) else { continue }
         let location = report_get(row, "location", "")
@@ -270,38 +321,120 @@ priv fn compare_collect(doc: std.json.Value, mut a: CompareArm, mut b: CompareAr
             fail value_err("Invalid scenario or timing in result $i")
         }
         let key = (location, motion)
-        let second = false
+        let second = side_b
         if split {
-            // Use session order because each session can contain many locations and motions.
+            // Each view must appear once in every session, in A/B/B/A order.
+            // Sessionless historical summaries only have per-view ordering.
+            let position = occurrences.lookup(key) ?? 0
+            occurrences.insert(key.clone(), position + 1)
             let session = report_get(row, "session", "")
             let order = if session.is_empty() {
-                let n = occurrences.lookup(key) ?? 0
-                occurrences.insert(key.clone(), n + 1)
-                n
+                sessionless = true
+                position
             } else {
                 let n = sessions.len()
                 sessions.ensure_str(session, n)
             }
+            c.sessions = std.num.max(c.sessions, order + 1)
             second = match to_lower_ascii(report_get(row, "arm", "")) {
                 "a" => false, "b" => true,
                 "" => if builds.len() == 2 { build == builds[1] } else { abba_b(order) },
                 _ => fail value_err("Invalid ABBA arm in result $i"),
             }
+            if (order != position || second != abba_b(order)) && bad_order.insert(key.clone()) {
+                c.issues.push("Expected one window per session in A/B/B/A order for ${key.0} / ${key.1}")
+            }
         }
         if second {
-            b.record(key, build, row, fps, seconds)
+            c.b.record(key, build, row, i, fps, seconds)
         } else {
-            a.record(key, build, row, fps, seconds)
+            c.a.record(key, build, row, i, fps, seconds)
+        }
+    }
+    if split {
+        if sessionless && !sessions.is_empty() {
+            c.issues.push("Missing ABBA session identifiers")
+        }
+        if doc.get_view("integrity") is .Some(log) && log.is_array() {
+            c.sessions = std.num.max(c.sessions, log.len())
+        }
+        let locations = Set.new<str>()
+        let motions = Set.new<str>()
+        for key in occurrences.keys_view() {
+            let _ = locations.insert_str_view(key.0)
+            let _ = motions.insert_str_view(key.1)
+        }
+        let expected = locations.len() * motions.len()
+        if occurrences.len() != expected {
+            c.issues.push("Incomplete location and motion grid (${occurrences.len()} of $expected views recorded)")
         }
     }
 }
 
 priv fn CompareArm.record(mut arm: CompareArm, key: (str, str), build: str,
-    row: std.json.Value, fps: f64, seconds: f64) {
+    row: std.json.Value, index: u64, fps: f64, seconds: f64) {
     if arm.label.is_empty() { arm.label = build.clone() }
+    if !build.is_empty() { let _ = arm.builds.insert_str_view(build) }
     let i = arm.groups.ensure(key.clone(), CompareSamples {})
     let groups = arm.groups.values_view_mut()
+    groups[i].indices.push(index)
     groups[i].add(row, fps, seconds)
+}
+
+priv fn CompareInputs.check_views(mut c: CompareInputs, split: bool) {
+    if c.a.builds.len() > 1 { c.issues.push("Multiple builds in arm A") }
+    if c.b.builds.len() > 1 { c.issues.push("Multiple builds in arm B") }
+    for i in 0..c.a.groups.len() {
+        let key = c.a.groups.keys_view()[i]
+        let x = c.a.groups.values_view()[i]
+        let .Some(y) = c.b.groups.get_view(key) else {
+            c.issues.push("Unpaired view ${key.0} / ${key.1} (A only)")
+            continue
+        }
+        let na = x.rates.len()
+        let nb = y.rates.len()
+        let n = na + nb
+        if split && (na != nb || n != c.sessions || n % 4 != 0) {
+            c.issues.push("Incomplete A/B/B/A for ${key.0} / ${key.1} (A=$na, B=$nb, ${c.sessions} sessions)")
+        } else if na != nb {
+            c.issues.push("Unbalanced samples for ${key.0} / ${key.1} (A=$na, B=$nb)")
+        }
+        let profiles = x.profiled + y.profiled
+        let captures = x.captured + y.captured
+        if (profiles > 0 && profiles < n) || (captures > 0 && captures < n) {
+            c.issues.push("Mixed profile or capture modes for ${key.0} / ${key.1}")
+        }
+    }
+    for key in c.b.groups.keys_view() {
+        if !c.a.groups.contains(key) { c.issues.push("Unpaired view ${key.0} / ${key.1} (B only)") }
+    }
+}
+
+priv fn compare_inputs(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
+    label_a: str = "", label_b: str = "") -> CompareInputs fails { DevError } {
+    let c = CompareInputs {}
+    c.a.label = label_a.clone()
+    c.b.label = label_b.clone()
+    if doc_b is .Some(other) {
+        c.collect(doc_a, false)?
+        c.collect(other, false, true)?
+    } else {
+        if report_get(doc_a, "command", "") != "abba" { fail value_err("A single input must be an ABBA summary") }
+        // Older summaries can contain just the two labels or stale aggregates.
+        if doc_a.get_view("comparison") is .Some(saved) {
+            if c.a.label.is_empty() { c.a.label = report_field(saved, "label_a").as_str() ?? "" }
+            if c.b.label.is_empty() { c.b.label = report_field(saved, "label_b").as_str() ?? "" }
+        }
+        c.collect(doc_a, true)?
+        if c.a.label == c.b.label && !c.a.label.is_empty() {
+            c.a.label.push(" (A)")
+            c.b.label.push(" (B)")
+        }
+    }
+    if c.a.label.is_empty() { c.a.label = "A" }
+    if c.b.label.is_empty() { c.b.label = "B" }
+    c.check_views(doc_b.is_none())
+    c
 }
 
 priv fn compare_metric(metrics: Map<str, CompareMean>, key: str) -> Option<f64> {
@@ -319,8 +452,8 @@ priv fn compare_scenario(key: (str, str), a: CompareSamples, b: CompareSamples, 
         a_gpu_ms: a.gpu.mean(), b_gpu_ms: b.gpu.mean(), delta_gpu_ms: compare_delta(a.gpu.mean(), b.gpu.mean()),
         a_hotlists: a.top(), b_hotlists: b.top(),
     }
-    if abba {
-        for i in 0..std.num.min(a.rates.len(), b.rates.len()) {
+    if abba && a.rates.len() == b.rates.len() {
+        for i in 0..a.rates.len() {
             result.pairs.push(if b.rates[i] > a.rates[i] { "+" } else if b.rates[i] < a.rates[i] { "-" } else { "=" })
         }
     }
@@ -345,15 +478,13 @@ priv fn compare_scenario(key: (str, str), a: CompareSamples, b: CompareSamples, 
 
 pub fn compare_summary_values(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
     label_a: str = "", label_b: str = "") -> CompareReport fails { DevError } {
-    let a = CompareArm { label: label_a.clone() }
-    let b = CompareArm { label: label_b.clone() }
-    if doc_b is .Some(other) {
-        compare_collect(doc_a, mut a, mut b, false)?
-        compare_collect(other, mut b, mut a, false)?
-    } else {
-        if report_get(doc_a, "command", "") != "abba" { fail value_err("A single input must be an ABBA summary") }
-        compare_collect(doc_a, mut a, mut b, true)?
-    }
+    let inputs = compare_inputs(doc_a, doc_b, label_a, label_b)?
+    compare_summary(inputs, doc_a, doc_b) ?? fail value_err("No matching location and motion between arms")
+}
+
+priv fn compare_summary(c: CompareInputs, doc_a: std.json.Value, doc_b: Option<std.json.Value>) -> Option<CompareReport> {
+    let a = c.a
+    let b = c.b
     let scenarios = Vec.new<CompareScenario>()
     let pooled_a = CompareMean {}
     let pooled_b = CompareMean {}
@@ -376,7 +507,7 @@ pub fn compare_summary_values(doc_a: std.json.Value, doc_b: Option<std.json.Valu
         }
         scenarios.push(move row)
     }
-    if scenarios.is_empty() { fail value_err("No matching location and motion between arms") }
+    if scenarios.is_empty() { return .None }
     let pass_deltas_us = Map.new<str, f64>()
     for tag in COMPARE_PASSES {
         if compare_metric(deltas, tag) is .Some(us) { pass_deltas_us.insert_str_view(tag, us) }
@@ -388,13 +519,12 @@ pub fn compare_summary_values(doc_a: std.json.Value, doc_b: Option<std.json.Valu
     let pb = pooled_b.sum / pooled_b.weight
     let gpu_a = compare_gpu(doc_a, a, b, doc_b.is_none())
     let gpu_b = if doc_b is .Some(other) { compare_gpu(other, b, a, false) } else { compare_gpu(doc_a, b, a, true) }
-    CompareReport {
-        label_a: if a.label.is_empty() { "A" } else { move a.label },
-        label_b: if b.label.is_empty() { "B" } else { move b.label },
+    .Some(CompareReport {
+        label_a: a.label.clone(), label_b: b.label.clone(), exploratory: !c.issues.is_empty(), issues: c.issues.clone(),
         matched_count: count, geomean_a_fps: ga, geomean_b_fps: gb, geomean_delta_pct: compare_pct(ga, gb),
         pooled_a_fps: pa, pooled_b_fps: pb, pooled_delta_pct: compare_pct(pa, pb),
         mean_p99_delta_ms: p99.mean(), gpu_a, gpu_b, pass_deltas_us, scenarios,
-    }
+    })
 }
 
 priv fn compare_read(path: str) -> std.json.Value needs { std.sys.Fs } fails { DevError } {
@@ -410,11 +540,18 @@ priv fn compare_label(path: str) -> str {
     report_name(normalized)
 }
 
-pub fn compare_runs(path_a: str, path_b: Option<str>, as_json: bool = false) -> str needs { std.sys.Fs } fails { DevError } {
+@derive(Copy)
+pub enum ComparePolicy { AllowExploratory, Strict }
+
+pub fn compare_runs(path_a: str, path_b: Option<str>, as_json: bool = false,
+    policy: ComparePolicy = .AllowExploratory) -> str needs { std.sys.Fs } fails { DevError } {
     let first = compare_read(path_a)?
     let report = if path_b is .Some(path) {
         compare_summary_values(first, .Some(compare_read(path)?), compare_label(path_a), compare_label(path))?
     } else { compare_summary_values(first, .None)? }
+    if policy is .Strict && report.exploratory {
+        fail value_err("Strict comparison rejected\n${std.text.join(report.issues, "\n")}")
+    }
     if as_json { std.json.encode(report) } else { format_compare_report(report) }
 }
 
@@ -470,6 +607,10 @@ priv fn compare_shader_text(mut out: str, arm: str, tag: str, lists: Map<str, Ve
 
 pub fn format_compare_report(report: CompareReport) -> str {
     let out = "A  ${report.label_a}    B  ${report.label_b}    ${report.matched_count} matched scenarios"
+    if report.exploratory {
+        out.push("\nExploratory only")
+        for issue in report.issues { out.push("\n  $issue") }
+    }
     out.push("\nPooled FPS   ${fmt_f64(report.pooled_a_fps, 2)} → ${fmt_f64(report.pooled_b_fps, 2)}")
     out.push(" (${report_signed(.Some(report.pooled_delta_pct), 2, "%")})")
     out.push("\nGeomean FPS  ${fmt_f64(report.geomean_a_fps, 2)} → ${fmt_f64(report.geomean_b_fps, 2)}")

@@ -152,6 +152,7 @@ priv enum DevCommand {
         @cli.Command(positional: true) run_a: str
         @cli.Command(positional: true) run_b: Option<str>
         json: bool
+        @cli.Command(help: "Reject incomplete or incompatible timing comparisons") strict: bool
     }
     /// Rank shaders missing NVR coverage
     Discover { @cli.Command(default: "stock") build: str, src: str, run: BenchmarkArgs }
@@ -978,7 +979,8 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             if comparison is .Some(report) { std.sys.Stdio.eprintln(format_compare_report(report)) }
             path
         },
-        .Compare { run_a, run_b, json } => compare_runs(run_a, run_b, json)?,
+        .Compare { run_a, run_b, json, strict } =>
+            compare_runs(run_a, run_b, json, if strict { .Strict } else { .AllowExploratory })?,
         .BuildNvr { src, name, dxvk, dxvk_cache, no_ccache } => {
             let tag = name.clone() ?? ""
             if tag.is_empty() {

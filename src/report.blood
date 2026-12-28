@@ -84,12 +84,12 @@ priv struct ReportRow {
     zone: str
     motion: str
     build: str
-    samples: Vec<std.json.Value>
-    fps: ReportMean
-    p99: ReportMean
-    passes: [f64; 10]
-    pass_count: u64
-    rates: Map<str, ReportMean>
+    samples: Vec<std.json.Value> = []
+    fps: ReportMean = ReportMean {}
+    p99: ReportMean = ReportMean {}
+    passes: [f64; 10] = [0.0; 10]
+    pass_count: u64 = 0
+    rates: Map<str, ReportMean> = Map.new()
 }
 
 priv fn report_bucket(key: str) -> u64 {
@@ -143,11 +143,7 @@ priv fn report_add(mut rows: Vec<ReportRow>, zone: str, motion: str, build: str,
         if rows[i].zone == zone && rows[i].motion == motion && rows[i].build == build { break i }
     } else { rows.len() }
     if index == rows.len() {
-        rows.push(ReportRow {
-            zone: zone.clone(), motion: motion.clone(), build: build.clone(), samples: [],
-            fps: ReportMean {}, p99: ReportMean {}, passes: [0.0; 10], pass_count: 0,
-            rates: Map.new<str, ReportMean>(),
-        })
+        rows.push(ReportRow { zone: zone.clone(), motion: motion.clone(), build: build.clone() })
     }
     for seen in rows[index].samples {
         if report_same(seen, sample) { return }
@@ -159,6 +155,10 @@ priv fn report_add(mut rows: Vec<ReportRow>, zone: str, motion: str, build: str,
         rows[index].fps.add(rate, if span == 0.0 { 1.0 } else { span })
     }
     if report_number(sample, "p99_ms") is .Some(ms) { rows[index].p99.add(ms, 1.0) }
+    rows[index].details(sample)
+}
+
+priv fn ReportRow.details(mut row: ReportRow, sample: std.json.Value) {
     if report_passes(sample) is .Some(times) {
         if times is .Object { keys, values } {
             let measured = false
@@ -166,22 +166,40 @@ priv fn report_add(mut rows: Vec<ReportRow>, zone: str, motion: str, build: str,
                 let v = values.get(i)
                 let us = if v.is_object() { report_number(v, "mean_us") } else { v.as_f64() }
                 if us is .Some(n) {
-                    rows[index].passes[report_bucket(keys.get(i))] += n
+                    row.passes[report_bucket(keys.get(i))] += n
                     measured = true
                 }
             }
-            if measured { rows[index].pass_count += 1 }
+            if measured { row.pass_count += 1 }
         }
     }
     if sample.get_view("activation_rates") is .Some(rates) {
         if rates is .Object { keys, values } {
             for i in 0..rates.len() {
                 let key = keys.get(i)
-                let avg = rows[index].rates.get(key) ?? ReportMean {}
+                let avg = row.rates.get(key) ?? ReportMean {}
                 if values.get(i).as_f64() is .Some(n) { avg.add(n, 1.0) }
-                rows[index].rates.insert(key.clone(), avg)
+                row.rates.insert(key.clone(), avg)
             }
         }
+    }
+}
+
+// Reuse the comparison's identities and timing accumulators. The legacy
+// reader deduplicates per-location files, but identical ABBA windows count.
+priv fn report_arm(mut rows: Vec<ReportRow>, results: std.json.Value, arm: CompareArm, side: str) {
+    for i in 0..arm.groups.len() {
+        let key = arm.groups.keys_view()[i]
+        let group = arm.groups.values_view()[i]
+        let row = ReportRow {
+            zone: key.0.clone(), motion: key.1.clone(), build: "$side — ${arm.label}",
+            fps: ReportMean { sum: group.fps.sum, weight: group.fps.weight },
+            p99: ReportMean { sum: group.p99.sum, weight: group.p99.weight },
+        }
+        for index in group.indices {
+            if results.at_view(index) is .Some(sample) { row.details(sample) }
+        }
+        rows.push(move row)
     }
 }
 
@@ -255,12 +273,7 @@ priv fn report_prepare(mut rows: Vec<ReportRow>) -> Vec<str> {
         if !builds.contains(row.build) { builds.push(row.build.clone()) }
         if row.build != "Stock" && row.build != "NVR 3.1" { standard = false }
     }
-    if standard {
-        builds = ["Stock", "NVR 3.1"]
-    } else if builds.len() == 1 {
-        let only = builds[0].clone()
-        builds = ["Stock", only]
-    }
+    if standard && builds.len() == 2 { builds = ["Stock", "NVR 3.1"] }
     rows.sort_by { a, b =>
         if a.zone != b.zone { a.zone.cmp(b.zone) }
         else if a.motion != b.motion { a.motion.cmp(b.motion) }
@@ -269,8 +282,7 @@ priv fn report_prepare(mut rows: Vec<ReportRow>) -> Vec<str> {
     builds
 }
 
-priv fn report_build_title(build: str) -> str {
-    let name = report_name(build)
+priv fn report_build_title(name: str) -> str {
     let end = 0u64
     for _ in 0..14u64 {
         if end == name.len() { break }
@@ -365,7 +377,7 @@ priv fn report_matrix(rows: Vec<ReportRow>) -> str {
     let body = ""
     for row in rows {
         if row.rates.len() == 0 { continue }
-        body.push("<tr><th>${report_escape(row.zone)} · ${report_escape(row.motion)}</th>")
+        body.push("<tr><th>${report_escape(row.zone)} · ${report_escape(row.motion)} · ${report_escape(row.build)}</th>")
         for i in 1..headers.len() {
             let avg = row.rates.get(headers[i]) ?? ReportMean {}
             if avg.value() is .Some(v) {
@@ -577,6 +589,9 @@ priv struct ReportRun {
     errors: Option<u64>
     discovery: bool
     summary: std.json.Value
+    abba: bool = false
+    comparison: Option<CompareReport> = .None
+    issues: Vec<str> = []
 }
 
 priv fn report_count(value: std.json.Value) -> Option<u64> {
@@ -591,9 +606,24 @@ priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) ne
     let name = report_name(path)
     let stem = name[0..name.len() - 5].clone()
     let fallback = if stem == "summary" || stem == "result" { report_name(folder) } else { stem.clone() }
-    report_records(mut run.rows, doc, fallback)
+    let root = folder == run.gallery.root && name == "summary.json"
+    if root && report_get(doc, "command", "") == "abba" {
+        // Only the root summary defines timing windows. Still collect visual,
+        // discovery and audit artifacts from the rest of the directory.
+        run.abba = true
+        run.rows.clear()
+        let inputs = compare_inputs(doc, .None)?
+        let results = doc.get_view("results") ?? fail value_err("Missing summary results")
+        report_arm(mut run.rows, results, inputs.a, "A")
+        report_arm(mut run.rows, results, inputs.b, "B")
+        run.comparison = compare_summary(inputs, doc, .None)
+        run.issues = move inputs.issues
+    } else if !run.abba {
+        report_records(mut run.rows, doc, fallback)
+        if comparison_scene_issue(doc) is .Some(issue) { run.issues.push(move issue) }
+    }
     if doc.is_array() { return }
-    if folder == run.gallery.root && name == "summary.json" {
+    if root {
         let summary = std.json.object()
         for key in ["vvl_errors", "uncovered_shader_count", "pooled_speedup_pct"] {
             if doc.get_view(key) is .Some(v) { summary.push(key, v) }
@@ -651,34 +681,44 @@ priv fn report_cards(run: ReportRun, builds: Vec<str>) -> str {
     let savings = ReportMean {}
     let matched = 0u64
     let ratios = Map.new<str, ReportMean>()
-    for stock in run.rows {
-        if stock.build != builds[0] { continue }
-        for nvr in run.rows {
-            if nvr.build != builds[1] || nvr.zone != stock.zone || nvr.motion != stock.motion { continue }
-            if stock.fps.value() is .Some(base) {
-                if nvr.fps.value() is .Some(next) {
+    for baseline in run.rows {
+        if builds.len() < 2 || baseline.build != builds[0] { continue }
+        for candidate in run.rows {
+            if candidate.build != builds[1] || candidate.zone != baseline.zone || candidate.motion != baseline.motion { continue }
+            if baseline.fps.value() is .Some(base) {
+                if candidate.fps.value() is .Some(next) {
                     if base != 0.0 {
-                        matched += 1
-                        a.add(base, stock.fps.weight)
-                        b.add(next, nvr.fps.weight)
-                        let zone = to_lower_ascii(stock.zone).replace(" ", "_")
+                        if !run.abba {
+                            matched += 1
+                            a.add(base, baseline.fps.weight)
+                            b.add(next, candidate.fps.weight)
+                        }
+                        let zone = to_lower_ascii(baseline.zone).replace(" ", "_")
                         let avg = ratios.get(zone) ?? ReportMean {}
                         avg.add(100.0 * (next / base - 1.0), 1.0)
                         ratios.insert(zone, avg)
                     }
                 }
             }
-            if stock.p99.value() is .Some(before) {
-                if nvr.p99.value() is .Some(after) { p99.add(after - before, 1.0) }
+            if !run.abba && baseline.p99.value() is .Some(before) {
+                if candidate.p99.value() is .Some(after) { p99.add(after - before, 1.0) }
             }
-            if report_total(stock, true) is .Some(before) {
-                if report_total(nvr, true) is .Some(after) { savings.add(before - after, 1.0) }
+            if report_total(baseline, true) is .Some(before) {
+                if report_total(candidate, true) is .Some(after) { savings.add(before - after, 1.0) }
             }
             break
         }
     }
     let pooled = report_number(run.summary, "pooled_speedup_pct")
-    if run.summary.get_view("pooled_speedup_pct").is_none() {
+    let p99_delta = p99.value()
+    if run.abba {
+        pooled = .None
+        if run.comparison is .Some(comparison) {
+            matched = comparison.matched_count
+            pooled = .Some(comparison.pooled_delta_pct)
+            p99_delta = comparison.mean_p99_delta_ms
+        }
+    } else if run.summary.get_view("pooled_speedup_pct").is_none() {
         let base = a.value() ?? 0.0
         if base != 0.0 && b.weight != 0.0 { pooled = .Some(100.0 * ((b.value() ?? 0.0) / base - 1.0)) }
     }
@@ -704,12 +744,13 @@ priv fn report_cards(run: ReportRun, builds: Vec<str>) -> str {
     }
     let errors = report_card_count(run.summary, "vvl_errors", run.errors)
     let uncovered = report_card_count(run.summary, "uncovered_shader_count", if run.discovery { .Some(unique.len()) } else { .None })
-    let baseline = report_escape(report_name(builds[0]))
+    let against = if builds.len() >= 2 { " vs ${report_escape(builds[0])}" } else { "" }
     let out = ""
-    report_card(mut out, "Cross-game speedup", report_signed(pooled, 2, "%"), "$matched matched scenarios · pooled FPS vs $baseline")
-    report_card(mut out, "Amusement Park", report_signed(park.value(), 2, "%"), "FPS change vs $baseline")
+    let title = if run.issues.is_empty() { "Cross-game speedup" } else { "Exploratory FPS change" }
+    report_card(mut out, title, report_signed(pooled, 2, "%"), "$matched matched scenarios · pooled FPS$against")
+    report_card(mut out, "Amusement Park", report_signed(park.value(), 2, "%"), "FPS change$against")
     report_card(mut out, "Location median", report_signed(median, 2, "%"), note)
-    report_card(mut out, "P99 delta", report_signed(p99.value(), 2, " ms"), "Mean frame time change · lower is better")
+    report_card(mut out, "P99 delta", report_signed(p99_delta, 2, " ms"), "Mean frame time change · lower is better")
     report_card(mut out, "GPU pass savings", report_signed(savings.value(), 1, " µs"), "Mean time saved per frame")
     report_card(mut out, "VVL errors", errors, "Vulkan validation")
     report_card(mut out, "Uncovered shaders", uncovered, "Unique shader hashes")
@@ -787,15 +828,21 @@ priv fn report_write_page(file: std.sys.AtomicFile, mut run: ReportRun) needs { 
     let name = report_escape(report_name(run.gallery.root))
     let zones = Set.new<str>()
     for row in run.rows { let _ = zones.insert(row.zone.clone()) }
-    let baseline = report_escape(report_name(builds[0]))
-    let candidate = report_escape(report_name(builds[1]))
-    let titles = ["$baseline vs $candidate · FPS", "GPU pass breakdown · µs per frame", "NVR activation rates",
+    let heading = if builds.is_empty() { "FPS" } else if builds.len() == 1 { "${report_escape(builds[0])} · FPS" }
+        else { "${report_escape(builds[0])} vs ${report_escape(builds[1])} · FPS" }
+    let titles = [heading, "GPU pass breakdown · µs per frame", "NVR activation rates",
                   "Uncovered Zone-Specific Shader Hotspots", "Visual Diff · 2× nearest neighbor"]
     let ids = ["fps", "gpu", "activation", "shaders", "visual"]
     let head = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
     head.push("<title>NieR DevBench · $name</title><style>$REPORT_STYLE</style></head>\n")
     head.push("<body><main><header><div><small>NIER / DEVBENCH</small><h1>Renderer benchmark</h1></div>\n")
-    head.push("<span>$name · ${zones.len()} locations</span></header>\n<div class=\"cards\">")
+    head.push("<span>$name · ${zones.len()} locations</span></header>\n")
+    if !run.issues.is_empty() {
+        head.push("<aside><strong>Exploratory only</strong><ul>")
+        for issue in run.issues { head.push("<li>${report_escape(issue)}</li>") }
+        head.push("</ul></aside>")
+    }
+    head.push("<div class=\"cards\">")
     head.push(report_cards(run, builds))
     head.push("</div>\n<nav>")
     for i in 0..5u64 {
