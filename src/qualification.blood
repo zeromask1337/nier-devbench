@@ -1,0 +1,346 @@
+namespace devbench
+
+@derive(Copy, cli.Command, std.Json)
+priv struct QualificationPolicy {
+    @cli.Command(default: "3", help: "Minimum independent sweeps or complete A/B/B/A blocks (at least 2)")
+    min_repeats: u64
+    @cli.Command(default: "3", help: "Maximum FPS range as a percentage of the lowest FPS")
+    max_fps_spread_pct: f64
+    @cli.Command(default: "1", help: "Maximum range of per-window P99s in milliseconds")
+    max_p99_spread_ms: f64
+    @cli.Command(help: "Also require every window's P99 to meet this frame budget")
+    budget_ms: Option<f64>
+    @cli.Command(help: "Require observed scene comparability even for legacy summaries")
+    require_scene: bool
+}
+
+priv fn require_unique(items: Vec<str>, kind: str) fails { DevError } {
+    if items.is_empty() { fail value_err("Expected at least one $kind") }
+    let seen = Set.new<str>()
+    for item in items {
+        if seen.contains(item) { fail value_err("Duplicate $kind '$item'") }
+        let _ = seen.insert_str_view(item)
+    }
+}
+
+priv fn validate_qualification(command: str, controls: Vec<str>, policy: QualificationPolicy) fails { DevError } {
+    if command != "sweep" && command != "abba" { fail value_err("Qualify only sweep or abba timing controls") }
+    require_unique(controls, "control evidence ID")?
+    for id in controls {
+        if !is_hex64(id) { fail value_err("Expected a DevBench control evidence ID") }
+    }
+    if policy.min_repeats < 2 { fail value_err("--min-repeats must be at least 2") }
+    for limit in [policy.max_fps_spread_pct, policy.max_p99_spread_ms] {
+        if !is_finite_f64(limit) || limit < 0.0 { fail value_err("Expected finite nonnegative spread limits") }
+    }
+    if policy.budget_ms is .Some(ms) && (!is_finite_f64(ms) || ms <= 0.0) {
+        fail value_err("Expected a positive finite --budget-ms")
+    }
+}
+
+// Compare the effective plan reconstructed from the verified argv. Output
+// directories, session caps and the number of complete blocks may differ.
+@derive(std.Json, Eq)
+priv struct ControlConfiguration {
+    build: str
+    build_evidence: str
+    options: Map<str, str>
+    locations: Vec<str>
+    motions: Vec<str>
+    seconds: f64
+    warmup: f64
+    stabilize: bool
+    profile: bool
+    profile_draws: bool
+    capture: bool
+    capture_once: bool
+    keep_steam: bool
+}
+
+priv fn control_configuration(record: CommandRecord, plan: BenchmarkPlan, catalog: Map<str, LocationSpec>,
+    paths: RunnerPaths) -> ControlConfiguration needs { std.sys.Fs, HostBridge } fails { DevError } {
+    require_unique(plan.locations, "location")?
+    require_unique(plan.motions, "motion")?
+    for location in plan.locations {
+        validate_benchmark_location(location, catalog)?
+        let spec = catalog.get_view(location) ?? fail value_err("Missing location")
+        for motion in plan.motions {
+            if !spec.motion_presets.contains(motion) { fail value_err("Unsupported motion $motion at $location") }
+        }
+    }
+    for i in 1..plan.builds.len() {
+        if plan.builds[i] != plan.builds[0] || plan.arm_options[i] != plan.arm_options[0] {
+            fail value_err("A/A controls require the same build and effective renderer options for both arms")
+        }
+    }
+    // load_record checks the run. stage_record additionally checks the indexed
+    // build receipt and staged tree. Unpinned aliases cannot establish A/A.
+    let stage = stage_record(plan.builds[0], paths)?
+    if stage.evidence.is_empty() { fail value_err("Qualification requires a staged build with build-nvr evidence") }
+    let expected = if plan.command == "abba" { 2u64 } else { 1u64 }
+    if record.stages.len() != expected { fail value_err("Missing or unexpected control build evidence") }
+    for used in record.stages {
+        if used.name != stage.name || used.evidence != stage.evidence {
+            fail value_err("Control build differs from the verified stage")
+        }
+    }
+    ControlConfiguration {
+        build: stage.name.clone(), build_evidence: stage.evidence.clone(), options: plan.arm_options[0].clone(),
+        locations: plan.locations.clone(), motions: plan.motions.clone(), seconds: plan.seconds, warmup: plan.warmup,
+        stabilize: plan.stabilize, profile: plan.profile, profile_draws: plan.profile_draws,
+        capture: plan.capture, capture_once: plan.capture_once, keep_steam: plan.keep_steam,
+    }
+}
+
+// Require the recorded integrity outcome explicitly. The writer defaults it
+// to "verified", which would be unsafe as a reader default.
+@derive(std.Json)
+priv struct ControlIntegrity { session: str, protected_paths: str }
+
+@derive(std.Json)
+priv struct ControlScene { comparable: Option<bool> = .None, reasons: Vec<str> = [] }
+
+@derive(Copy, std.Json)
+priv struct ControlProfile { valid: bool }
+
+@derive(std.Json)
+priv struct ControlRow {
+    @std.Json(flatten) stats: Measurement
+    location: str
+    motion: str
+    tag: str
+    build: str
+    session: str
+    arm: Option<str> = .None
+    scene: Option<ControlScene> = .None
+    profile: Option<ControlProfile> = .None
+    capture: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ControlSummary {
+    command: str
+    results: Vec<ControlRow>
+    integrity: Vec<ControlIntegrity>
+    gpu_guard: Vec<GateEvidence>
+    warmup: Vec<WarmupReport> = []
+    vvl_errors: Option<u64> = .None
+}
+
+priv fn control_summary(id: str, record: CommandRecord, paths: RunnerPaths) -> ControlSummary
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let output = read_evidence_text("${receipt_dir(paths)?}/$id.out")?
+    let path = if output.starts_with("/") { output.clone() } else { std.path.join(record.cwd, output) }
+    if text_digest(output) != record.output_sha256 || !path.ends_with("/summary.json") {
+        fail value_err("Expected a verified summary.json output")
+    }
+    let artifact = host_realpath(path)?
+    let digest = record.artifacts.get_view(artifact) ?? fail value_err("Unbound control summary")
+    let json = read_evidence_text(artifact)?
+    if text_digest(json) != digest { fail runtime_err("Changed control summary") }
+    std.json.decode<ControlSummary>(json) catch { e => fail json_to_dev(e) }
+}
+
+priv fn check_control_guard(guard: GateEvidence, tag: str, profile: bool) fails { DevError } {
+    let timing_tag: Option<str> = if profile { .None } else { .Some(tag.clone()) }
+    let profile_tag: Option<str> = if profile { .Some(tag.clone()) } else { .None }
+    if guard.tag != timing_tag || guard.profile != profile_tag || guard.attempts.is_empty() {
+        fail value_err("Missing or mismatched GPU guard for $tag")
+    }
+    // Bounded retries are allowed. Only the final accepted attempt contributes.
+    for i in 0..guard.attempts.len() {
+        let attempt = guard.attempts[i]
+        if attempt.ok != (i + 1 == guard.attempts.len()) { fail value_err("Invalid GPU gate outcome for $tag") }
+        if !attempt.ok { continue }
+        if !attempt.pre.ok || attempt.samples.is_empty() || !(attempt.post is .Some(post) && post.ok) {
+            fail value_err("Incomplete GPU checks for $tag")
+        }
+        for sample in attempt.samples {
+            if !sample.ok { fail value_err("Rejected GPU sample for $tag") }
+        }
+    }
+}
+
+priv fn check_control_window(row: ControlRow, plan: BenchmarkPlan, motion: u64) fails { DevError } {
+    let stats = row.stats
+    let bad = value_err("Invalid timing window for ${row.tag}")
+    for value in [stats.seconds, stats.fps, stats.p99_ms] {
+        if !is_finite_f64(value) || value <= 0.0 { fail bad }
+    }
+    if stats.start_mono_ns < 0 || stats.end_mono_ns <= stats.start_mono_ns || stats.frames == 0 ||
+        stats.last_frame <= stats.first_frame || stats.last_frame - stats.first_frame < stats.frames { fail bad }
+    let ns = (stats.end_mono_ns - stats.start_mono_ns).to_f64()
+    if ns + 1.0 < plan.seconds * 1.0e9 || ns + 1.0 < stats.seconds * 1.0e9 ||
+        std.f64.abs(stats.fps * stats.seconds - stats.frames.to_f64()) > 1.0e-6 ||
+        stats.p99_ms > stats.seconds * 1000.0 + 1.0e-6 { fail bad }
+    if plan.profile != row.profile.is_some() || (row.profile is .Some(profile) && !profile.valid) {
+        fail value_err("Missing, invalid or unexpected profile for ${row.tag}")
+    }
+    if capture_motion(plan, motion) != row.capture.is_some() ||
+        (row.capture is .Some(name) && name != "${row.tag}.png") {
+        fail value_err("Missing or unexpected capture for ${row.tag}")
+    }
+}
+
+@derive(std.Json)
+priv struct ScenarioQualification {
+    location: str
+    motion: str
+    repeats: u64 = 0
+    sessions: u64 = 0
+    scene_checks: u64 = 0
+    min_fps: f64
+    max_fps: f64
+    fps_spread_pct: f64 = 0.0
+    min_p99_ms: f64
+    max_p99_ms: f64
+    p99_spread_ms: f64 = 0.0
+    budget_met: Option<bool> = .None
+    status: str = "inconclusive"
+    reasons: Vec<str> = []
+    eligible: bool = false
+}
+
+priv fn ScenarioQualification.observe(mut cell: ScenarioQualification, row: ControlRow) {
+    cell.sessions += 1
+    cell.min_fps = std.num.min(cell.min_fps, row.stats.fps)
+    cell.max_fps = std.num.max(cell.max_fps, row.stats.fps)
+    cell.min_p99_ms = std.num.min(cell.min_p99_ms, row.stats.p99_ms)
+    cell.max_p99_ms = std.num.max(cell.max_p99_ms, row.stats.p99_ms)
+    if row.scene is .Some(scene) {
+        cell.scene_checks += 1
+        if scene.comparable != .Some(true) {
+            let code = if scene.comparable.is_none() { "scene_unknown" } else { "scene_not_comparable" }
+            if !cell.reasons.contains(code) { cell.reasons.push(code) }
+            for reason in scene.reasons {
+                if !cell.reasons.contains(reason) { cell.reasons.push(reason.clone()) }
+            }
+        }
+    }
+}
+
+priv fn ScenarioQualification.decide(mut cell: ScenarioQualification, policy: QualificationPolicy, stress: bool)
+    fails { DevError } {
+    cell.fps_spread_pct = 100.0 * (cell.max_fps - cell.min_fps) / cell.min_fps
+    cell.p99_spread_ms = cell.max_p99_ms - cell.min_p99_ms
+    if !is_finite_f64(cell.fps_spread_pct) { fail value_err("Invalid FPS spread") }
+    if cell.scene_checks == 0 && policy.require_scene { cell.reasons.push("scene_checks_required") }
+    if cell.scene_checks != 0 && cell.scene_checks != cell.sessions { cell.reasons.push("partial_scene_checks") }
+    let comparable = cell.reasons.is_empty()
+    if stress { cell.reasons.push("combat_free_false") }
+    if cell.repeats < policy.min_repeats { cell.reasons.push("too_few_repeats") }
+    let noisy = cell.fps_spread_pct > policy.max_fps_spread_pct
+    let uneven = cell.p99_spread_ms > policy.max_p99_spread_ms
+    if noisy { cell.reasons.push("fps_spread_exceeded") }
+    if uneven { cell.reasons.push("p99_spread_exceeded") }
+    if policy.budget_ms is .Some(budget) {
+        cell.budget_met = .Some(cell.max_p99_ms <= budget)
+        if cell.max_p99_ms > budget { cell.reasons.push("p99_budget_exceeded") }
+    }
+    cell.status = if stress { "stress-only" }
+        else if !comparable { "inconclusive" }
+        else if cell.repeats < policy.min_repeats { "insufficient" }
+        else if noisy || uneven { "unreliable" }
+        else { "reliable" }
+    cell.eligible = cell.status == "reliable" && cell.budget_met != .Some(false)
+}
+
+@derive(std.Json)
+priv struct QualificationReport {
+    schema_version: u64 = 1
+    command: str
+    controls: Vec<str>
+    configuration: ControlConfiguration
+    policy: QualificationPolicy
+    eligible: bool
+    scenarios: Vec<ScenarioQualification>
+}
+
+priv fn collect_control(summary: ControlSummary, plan: BenchmarkPlan, mut sessions: Set<str>,
+    mut cells: Vec<ScenarioQualification>) fails { DevError } {
+    let launches = work_count(plan.repeats, plan.builds.len())?
+    let width = work_count(plan.locations.len(), plan.motions.len())?
+    let windows = work_count(launches, width)?
+    let guards = if plan.profile { work_count(windows, 2)? } else { windows }
+    if summary.command != plan.command || summary.vvl_errors.is_some() {
+        fail value_err("Expected matching, non-validation timing controls")
+    }
+    if summary.results.len() != windows || summary.integrity.len() != launches ||
+        summary.gpu_guard.len() != guards || summary.warmup.len() != (if plan.warmup > 0.0 { launches } else { 0 }) {
+        fail value_err("Incomplete or unexpected control sessions, windows, GPU guards or warm-ups")
+    }
+    for warmup in summary.warmup {
+        if warmup.requested_s != plan.warmup || warmup.elapsed_s < plan.warmup || warmup.samples == 0 {
+            fail value_err("Missing or inconsistent warm-up")
+        }
+    }
+    // run_benchmark emits in launch, location, motion order. Verify the entire
+    // grid, including every arm in every block, before making any decision.
+    let guard = 0u64
+    for i in 0..launches {
+        let check = summary.integrity[i]
+        let _ = scope_name(check.session, "game")?
+        if check.protected_paths != "verified" || sessions.contains(check.session) {
+            fail value_err("Unverified or duplicate control session")
+        }
+        let _ = sessions.insert_str_view(check.session)
+        let arm = i % plan.builds.len()
+        let expected_arm: Option<str> = try plan.arm_tags.get(arm)
+        let prefix = if i < 10 { "0$i" } else { "$i" }
+        let last_end = 0i64
+        for j in 0..width {
+            let motion = j % plan.motions.len()
+            let location = plan.locations[j / plan.motions.len()]
+            let row = summary.results[i * width + j]
+            let tag = "${prefix}_${location}_${plan.motions[motion]}"
+            if row.location != location || row.motion != plan.motions[motion] || row.tag != tag ||
+                row.session != check.session || row.build != plan.builds[arm] || row.arm != expected_arm {
+                fail value_err("Expected control window $tag in recorded session and arm order")
+            }
+            if row.stats.start_mono_ns < last_end { fail value_err("Overlapping windows at $tag") }
+            last_end = row.stats.end_mono_ns
+            check_control_window(row, plan, motion)?
+            check_control_guard(summary.gpu_guard[guard], tag, false)?
+            guard += 1
+            if plan.profile {
+                check_control_guard(summary.gpu_guard[guard], tag, true)?
+                guard += 1
+            }
+            if j == cells.len() {
+                cells.push(ScenarioQualification { location: row.location.clone(), motion: row.motion.clone(),
+                    min_fps: row.stats.fps, max_fps: row.stats.fps,
+                    min_p99_ms: row.stats.p99_ms, max_p99_ms: row.stats.p99_ms })
+            }
+            cells[j].observe(row)
+            if arm == plan.builds.len() - 1 { cells[j].repeats += 1 }
+        }
+    }
+}
+
+priv fn qualify_controls(command: str, controls: Vec<str>, policy: QualificationPolicy, paths: RunnerPaths)
+    -> QualificationReport needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let catalog = load_locations()?
+    let configuration: Option<ControlConfiguration> = .None
+    let sessions = Set.new<str>()
+    let scenarios = Vec.new<ScenarioQualification>()
+    for id in controls {
+        let record = load_record(id, command, paths)?
+        let cmd = parse_command(record.argv) catch { _ => fail value_err("Invalid control arguments in $id") }
+        if benchmark_preview(cmd) { fail value_err("Cannot qualify a preview") }
+        let plan = benchmark_plan(cmd, catalog, paths)?
+        let config = control_configuration(record, plan, catalog, paths)?
+        if configuration is .Some(previous) && previous != config {
+            fail value_err("Control $id differs in build, settings or scenario grid")
+        }
+        configuration = .Some(move config)
+        collect_control(control_summary(id, record, paths)?, plan, mut sessions, mut scenarios)?
+    }
+    let eligible = !scenarios.is_empty()
+    for i in 0..scenarios.len() {
+        let spec = catalog.get_view(scenarios[i].location) ?? fail value_err("Unknown control location")
+        scenarios[i].decide(policy, spec.combat_free == .Some(false))?
+        if !scenarios[i].eligible { eligible = false }
+    }
+    QualificationReport { command: command.clone(), controls: controls.clone(), policy,
+        configuration: configuration ?? fail value_err("Expected verified controls"), eligible, scenarios }
+}
