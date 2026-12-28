@@ -1,0 +1,557 @@
+namespace devbench
+
+priv const MAX_CONTEXT: u64 = 600
+priv const MAX_GUARD_POLLS: u64 = 256
+priv const MAX_GPU_ROWS: u64 = 4096
+
+// A saved benchmark has one accepted FPS window per tag. The similarly named
+// profile was recorded later, after resetting the camera.
+@derive(std.Json)
+priv struct TimelineWindow {
+    tag: str
+    motion: str
+    location: str
+    start_mono_ns: u64
+    end_mono_ns: u64
+    first_frame: u64
+    last_frame: u64
+    window_cpu_ms: Option<f64>
+}
+
+priv fn timeline_window(doc: std.json.Cursor, tag: str) -> TimelineWindow fails { std.json.Bad, DevError } {
+    let rows = doc.field("results")?
+    let found: Option<TimelineWindow> = .None
+    while rows.next_elem()? is .Some(row) {
+        if row.str_or("tag", "")? != tag { continue }
+        if found.is_some() { fail value_err("Ambiguous FPS window for $tag") }
+        let cpu_ms: Option<f64> = .None
+        if row.opt_field("cpu")? is .Some(cpu) && cpu.opt_field("total")? is .Some(total) {
+            cpu_ms = total.opt_f64("cpu_ms")?
+        }
+        let window = TimelineWindow {
+            tag: tag.clone(), motion: row.str_or("motion", "")?, location: row.str_or("location", "")?,
+            start_mono_ns: row.field("start_mono_ns")?.as_u64()?, end_mono_ns: row.field("end_mono_ns")?.as_u64()?,
+            first_frame: row.field("first_frame")?.as_u64()?, last_frame: row.field("last_frame")?.as_u64()?,
+            window_cpu_ms: cpu_ms,
+        }
+        if window.end_mono_ns <= window.start_mono_ns || window.last_frame <= window.first_frame {
+            fail value_err("Invalid FPS window for $tag")
+        }
+        found = .Some(move window)
+    }
+    found ?? fail value_err("No FPS window for $tag")
+}
+
+// Bound the two JSON sidecars before reading, even if a file grows after stat.
+// Traverse the summary with cursors to avoid materializing shaders or retries.
+priv fn timeline_json(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size > limit { fail value_err("Timeline input exceeds $limit bytes: $path") }
+    std.sys.Fs.read_exact_at(fd, 0, size)?
+}
+
+priv fn timeline_pid(dir: str, pid: Option<u64>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    if pid is .Some(n) { return n }
+    let found: Option<u64> = .None
+    for entry in std.sys.Fs.list(dir)? {
+        let stem = entry.name.strip_suffix(".csv") ?? continue
+        let text = stem.strip_prefix("frames-") ?? continue
+        let n = std.num.parse_u64(text) ?? continue
+        if found.is_some() { fail value_err("Several frame logs in $dir, select one with --pid") }
+        found = .Some(n)
+    }
+    found ?? fail value_err("No frames-PID.csv in $dir")
+}
+
+// Snapshot the file end once and limit the existing buffered reader to 16 KiB
+// per record. A torn final frame is ignored just like 'analyze tail'. The
+// published event CSV can end with a complete row without a newline.
+priv fn timeline_line(mut reader: FrameReader, fd: std.os.Fd, end: u64, published: bool = false)
+    -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    reader.stop = std.num.min(reader.offset + 16384, end)
+    let partial = published && reader.stop == end
+    let line = frame_line(mut reader, fd, partial)?
+    if line.is_none() && reader.stop < end { fail value_err("Timeline CSV record exceeds 16 KiB") }
+    line
+}
+
+priv fn timeline_columns(header: str, required: [str]) -> Vec<ProfileColumn> fails { DevError } {
+    let names = frame_fields(header)
+    let seen = Set.new<str>()
+    for name in names {
+        if !seen.insert_str_view(name) { fail value_err("Duplicate timeline column $name") }
+    }
+    for name in required {
+        if !names.contains(name) { fail value_err("Missing timeline column $name") }
+    }
+    profile_columns(header)
+}
+
+priv fn timeline_frame(line: str, keys: [ProfileColumn]) -> TimelineFrame fails { DevError } {
+    let cells = csv_cells(line, keys.len())
+    if cells.len() != keys.len() { fail value_err("Incomplete timeline frame") }
+    let row = TimelineFrame {}
+    for i in 0..keys.len() {
+        let value: view str = cells[i]
+        if value.is_empty() { fail value_err("Empty timeline frame field") }
+        match keys[i] {
+            .Frame => row.frame = profile_uint(value)?,
+            .MonoNs => row.mono_ns = profile_uint(value)?,
+            .DtMs => row.dt_ms = profile_float(value)?,
+            .PresentMs => row.present_ms = .Some(profile_float(value)?),
+            .Result => row.result = .Some(profile_int(value)?),
+            .Draws => row.draws = .Some(profile_uint(value)?),
+            .Dispatches => row.dispatches = .Some(profile_uint(value)?),
+            .Passes => row.passes = .Some(profile_uint(value)?),
+            .Pipelines => row.pipelines = .Some(profile_uint(value)?),
+            _ => (),
+        }
+    }
+    let present_ms = row.present_ms ?? 0.0
+    if row.dt_ms < 0.0 || present_ms < 0.0 || present_ms > 1.0e9 || row.mono_ns > std.i64.MAX.to_u64() {
+        fail value_err("Invalid frame timing at frame ${row.frame}")
+    }
+    row
+}
+
+@derive(Copy, std.Json)
+priv struct SlowCluster {
+    first_frame: u64 = 0
+    last_frame: u64 = 0
+    frames: u64 = 0
+    overrun_ms: f64 = 0.0
+    peak_frame: u64 = 0
+    peak_ms: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+priv struct TimelineFrame {
+    frame: u64 = 0
+    start_mono_ns: u64 = 0
+    mono_ns: u64 = 0
+    dt_ms: f64 = 0.0
+    present_ms: Option<f64> = .None
+    missed: bool = false
+    @std.Json(omit_empty) result: Option<i64> = .None
+    @std.Json(omit_empty) draws: Option<u64> = .None
+    @std.Json(omit_empty) dispatches: Option<u64> = .None
+    @std.Json(omit_empty) passes: Option<u64> = .None
+    @std.Json(omit_empty) pipelines: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct FrameHistory {
+    intervals: u64 = 0
+    misses: u64 = 0
+    longest_streak: u64 = 0
+    longest_first_frame: Option<u64> = .None
+    longest_last_frame: Option<u64> = .None
+    slowest_frame: u64 = 0
+    slowest_ms: f64 = 0.0
+    worst_cluster: Option<SlowCluster> = .None
+    focus_frame: u64 = 0
+    history: Vec<TimelineFrame> = []
+}
+
+@derive(Copy)
+priv struct FramePosition { offset: u64, start_ns: u64 }
+
+priv fn frame_history(path: str, window: Option<TimelineWindow>, budget: f64, before: u64, after: u64)
+    -> FrameHistory needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.size(fd)?
+    let reader = FrameReader { offset: 0, stop: end }
+    let header = timeline_line(mut reader, fd, end)? ?? fail value_err("Empty frame log")
+    let keys = timeline_columns(header, ["frame", "mono_ns", "dt_ms"])?
+    let history = FrameHistory {}
+    let previous: Option<TimelineFrame> = .None
+    let cluster = SlowCluster {}
+    // Roll byte positions instead of copying the prehistory on each new peak.
+    // Once the winning peak is known, reread only its bounded window on this fd.
+    let ring = Vec.with_capacity<FramePosition>(before + 1)
+    let peak = FramePosition { offset: 0, start_ns: 0 }
+    let winner = peak
+    loop {
+        let offset = reader.offset
+        let .Some(line) = timeline_line(mut reader, fd, end)? else { break }
+        if line.is_empty() { continue }
+        let row = timeline_frame(line, keys)?
+        if window is .Some(w) {
+            if row.mono_ns < w.start_mono_ns { continue }
+            if row.mono_ns > w.end_mono_ns { break }
+            if previous.is_none() && row.frame != w.first_frame { fail value_err("FPS window starts on a different frame") }
+        }
+        // The first present has no in-window predecessor. Its dt crosses
+        // warm-up, even if a previous row exists in the continuous log.
+        let .Some(prev) = previous else { previous = .Some(move row); continue }
+        if row.frame <= prev.frame || row.frame - prev.frame != 1 || row.mono_ns <= prev.mono_ns ||
+           row.dt_ms <= 0.0 || std.f64.abs(row.dt_ms * 1.0e6 - (row.mono_ns - prev.mono_ns).to_f64()) > 1000.0 {
+            fail value_err("Discontinuous frame IDs or timestamps at frame ${row.frame}")
+        }
+        let pos = FramePosition { offset, start_ns: prev.mono_ns }
+        let slot = history.intervals % (before + 1)
+        if ring.len() <= before { ring.push(pos) } else { ring[slot] = pos }
+        let first = ring[(slot + 1) % ring.len()]
+        history.intervals += 1
+        if row.dt_ms > history.slowest_ms {
+            history.slowest_frame = row.frame
+            history.slowest_ms = row.dt_ms
+            if history.misses == 0 {
+                history.focus_frame = row.frame
+                winner = first
+            }
+        }
+        if row.dt_ms > budget {
+            history.misses += 1
+            if cluster.frames == 0 { cluster.first_frame = row.frame }
+            cluster.frames += 1
+            cluster.last_frame = row.frame
+            cluster.overrun_ms += row.dt_ms - budget
+            if row.dt_ms > cluster.peak_ms {
+                cluster.peak_ms = row.dt_ms
+                cluster.peak_frame = row.frame
+                peak = first
+            }
+            if cluster.frames > history.longest_streak {
+                history.longest_streak = cluster.frames
+                history.longest_first_frame = .Some(cluster.first_frame)
+                history.longest_last_frame = .Some(row.frame)
+            }
+            if cluster.overrun_ms > (history.worst_cluster ?? SlowCluster {}).overrun_ms {
+                history.worst_cluster = .Some(cluster)
+                history.focus_frame = cluster.peak_frame
+                winner = peak
+            }
+        } else {
+            cluster = SlowCluster {}
+        }
+        previous = .Some(move row)
+    }
+    let last = previous ?? fail value_err("No complete frames in timeline window")
+    if window is .Some(w) && last.frame != w.last_frame { fail value_err("FPS window ends on a different frame") }
+    if history.intervals == 0 { fail value_err("Need two complete presents for an interval") }
+    let stop = history.focus_frame + std.num.min(after, last.frame - history.focus_frame)
+    reader = FrameReader { offset: winner.offset, stop: end }
+    let start = winner.start_ns
+    while timeline_line(mut reader, fd, end)? is .Some(line) {
+        if line.is_empty() { continue }
+        let row = timeline_frame(line, keys)?
+        row.start_mono_ns = start
+        row.missed = row.dt_ms > budget
+        history.history.push(row)
+        if row.frame == stop { return history }
+        if history.history.len() >= before + after + 1 { break }
+        start = row.mono_ns
+    }
+    fail value_err("Frame log changed during timeline scan")
+}
+
+// Leave absent sensors absent in older exports. The NVML probe and present
+// entry timestamps both come from std.perf.now_ns() on the host.
+@derive(Copy, std.Json)
+priv struct TimelinePoll {
+    mono_ns: u64
+    @std.Json(omit_empty) core_mhz: Option<u32> = .None
+    @std.Json(omit_empty) mem_mhz: Option<u32> = .None
+    @std.Json(omit_empty) gpu_pct: Option<u32> = .None
+    @std.Json(omit_empty) mem_busy_pct: Option<u32> = .None
+    @std.Json(omit_empty) temp_c: Option<u32> = .None
+    @std.Json(omit_empty) power_w: Option<f64> = .None
+    @std.Json(omit_empty) pstate: Option<u32> = .None
+    @std.Json(omit_empty) throttle_mask: Option<u64> = .None
+    @std.Json(omit_empty) vram_mib: Option<u64> = .None
+    @std.Json(omit_empty) probe_ns: Option<u64> = .None
+}
+
+priv struct TimelineGuard {
+    polls: Vec<TimelinePoll> = []
+    preceding: Option<TimelinePoll> = .None
+    following: Option<TimelinePoll> = .None
+    truncated: bool = false
+}
+
+priv fn TimelineGuard.observe(mut guard: TimelineGuard, check: std.json.Cursor, window: TimelineWindow,
+    start: u64, end: u64) fails { std.json.Bad } {
+    let .Some(sample) = check.opt_field("sample")? else { return }
+    let .Some(ns) = sample.opt_u64("mono_ns")? else { return }
+    if ns < window.start_mono_ns || ns > window.end_mono_ns { return }
+    let poll = sample.decode<TimelinePoll>()?
+    if ns < start {
+        if ns >= (guard.preceding ?? poll).mono_ns { guard.preceding = .Some(poll) }
+    } else if ns > end {
+        if ns <= (guard.following ?? poll).mono_ns { guard.following = .Some(poll) }
+    } else if guard.polls.len() < MAX_GUARD_POLLS {
+        guard.polls.push(poll)
+    } else {
+        guard.truncated = true
+    }
+}
+
+priv fn timeline_guard(doc: std.json.Cursor, window: TimelineWindow, rows: [TimelineFrame])
+    -> TimelineGuard fails { std.json.Bad } {
+    let guard = TimelineGuard {}
+    let start = rows[0].start_mono_ns
+    let end = rows[rows.len() - 1].mono_ns
+    let .Some(windows) = doc.opt_field("gpu_guard")? else { return guard }
+    while windows.next_elem()? is .Some(entry) {
+        if entry.str_or("tag", "")? != window.tag || entry.opt_field("profile")?.is_some() { continue }
+        let attempts = entry.field("attempts")?
+        while attempts.next_elem()? is .Some(attempt) {
+            if !attempt.bool_or("ok", false)? { continue }
+            // pre.history repeats the terminal pre sample. Keep it only once.
+            for key in ["pre", "post"] {
+                if attempt.opt_field(key)? is .Some(check) { guard.observe(check, window, start, end)? }
+            }
+            if attempt.opt_field("samples")? is .Some(list) {
+                let samples = list
+                while samples.next_elem()? is .Some(check) { guard.observe(check, window, start, end)? }
+            }
+        }
+    }
+    if guard.preceding is .Some(sample) { guard.polls.push(sample) }
+    if guard.following is .Some(sample) { guard.polls.push(sample) }
+    guard.polls.sort_by { a, b => a.mono_ns.cmp(b.mono_ns) }
+    guard
+}
+
+@derive(std.Json)
+priv struct DeviceRow {
+    event: u64 = 0
+    frame: u64 = 0
+    op: str = ""
+    parent: u64 = 0
+    start_tick: u64 = 0
+    end_tick: u64 = 0
+    bits: u64 = 0
+    available: u64 = 0
+    gpu_us: f64 = 0.0
+}
+
+priv fn device_row(keys: [ProfileColumn], cells: [view str]) -> DeviceRow fails { DevError } {
+    if cells.len() != keys.len() { fail value_err("Incomplete GPU event") }
+    let row = DeviceRow {}
+    for i in 0..keys.len() {
+        let value: view str = cells[i]
+        if value.is_empty() { fail value_err("Empty diagnostic event field") }
+        match keys[i] {
+            .Event => row.event = profile_uint(value)?,
+            .Frame => row.frame = profile_uint(value)?,
+            .Op => row.op = value.to_owned(),
+            .Parent => row.parent = profile_uint(value)?,
+            .StartTick => row.start_tick = profile_uint(value)?,
+            .EndTick => row.end_tick = profile_uint(value)?,
+            .Bits => row.bits = profile_uint(value)?,
+            .Available => row.available = profile_uint(value)?,
+            .GpuUs => row.gpu_us = profile_float(value)?,
+            _ => (),
+        }
+    }
+    row
+}
+
+priv struct DiagnosticEvent {
+    start_us: f64
+    row: DeviceRow
+}
+
+priv struct DiagnosticBurst {
+    status: str = "no completed burst"
+    events: Vec<DiagnosticEvent> = []
+    period_ns: Option<f64> = .None
+    unavailable: u64 = 0
+    truncated: bool = false
+    earliest_us: f64 = 0.0
+}
+
+priv fn timeline_burst(dir: str, tag: str, pid: u64) -> DiagnosticBurst
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, DevError } {
+    let burst = DiagnosticBurst {}
+    if tag.is_empty() { burst.status = "no burst tag selected"; return burst }
+    let base = std.path.join(dir, tag)
+    if !std.sys.Fs.exists("$base.done")? { return burst }
+    let bytes = timeline_json("$base.meta.json", 65536)?
+    let meta = std.json.Cursor.new(bytes)
+    if meta.opt_u64("pid")? != .Some(pid) || meta.str_or("tag", tag)? != tag {
+        fail value_err("GPU burst does not match the selected frame log and tag")
+    }
+    let first = meta.field("first_frame")?.as_u64()?
+    let count = meta.field("frames")?.as_u64()?
+    let period = meta.f64_or("period_ns", 0.0)?
+    if !is_finite_f64(period) || period <= 0.0 {
+        burst.status = "unknown device tick period, GPU slices omitted"
+        return burst
+    }
+    burst.period_ns = .Some(period)
+    burst.status = "diagnostic only, host clock offset unknown"
+    let fd = std.sys.Fs.open("$base.events.csv", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.size(fd)?
+    let reader = FrameReader { offset: 0, stop: end }
+    let header = timeline_line(mut reader, fd, end, true)? ?? fail value_err("Empty GPU events CSV")
+    let keys = timeline_columns(header, ["event", "frame", "op", "start_tick", "end_tick", "bits", "available", "gpu_us"])?
+    let previous_tick = 0u64
+    let previous_bits = 64u64
+    let start = 0.0
+    while timeline_line(mut reader, fd, end, true)? is .Some(line) {
+        if line.is_empty() { continue }
+        if burst.events.len() + burst.unavailable == MAX_GPU_ROWS { burst.truncated = true; break }
+        let cells = csv_cells(line, keys.len())
+        let row = device_row(keys, cells)?
+        if row.available == 0 { burst.unavailable += 1; continue }
+        if row.frame < first || row.frame - first >= count || row.op.is_empty() || row.op.len() > 64 ||
+           row.bits == 0 || row.bits > 64 || row.gpu_us < 0.0 || row.gpu_us > 1.0e12 {
+            fail value_err("Invalid diagnostic event ${row.event}")
+        }
+        // Unwrap neighboring timestamps. The burst itself can span more
+        // than half the device counter range, even multiple rollovers.
+        if !burst.events.is_empty() {
+            let bits = std.num.min(previous_bits, row.bits)
+            start += tick_delta(row.start_tick, previous_tick, bits).to_f64() * period / 1000.0
+        }
+        previous_tick = row.start_tick
+        previous_bits = row.bits
+        if !is_finite_f64(start) || std.f64.abs(start) > 1.0e12 { fail value_err("Invalid device timestamp range") }
+        burst.earliest_us = std.num.min(burst.earliest_us, start)
+        burst.events.push(DiagnosticEvent { start_us: start, row: move row })
+    }
+    burst
+}
+
+// Chrome JSON uses microseconds. IDs here identify synthetic viewer tracks,
+// never OS thread IDs. Subtract the host origin before converting to f64.
+priv fn trace_track(mut w: std.json.Writer, pid: u64, tid: u64, name: str) {
+    w.begin_object()
+    w.field_str("ph", "M")
+    w.field_str("name", if tid == 0 { "process_name" } else { "thread_name" })
+    w.field_u64("pid", pid)
+    w.field_u64("tid", tid)
+    w.key("args")
+    w.begin_object()
+    w.field_str("name", name)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn trace_event<T: std.Json>(mut w: std.json.Writer, pid: u64, tid: u64, name: str,
+    ts: f64, duration: Option<f64>, args: T) {
+    w.begin_object()
+    w.field_u64("pid", pid)
+    w.field_u64("tid", tid)
+    w.field_str("name", name)
+    w.field_f64("ts", ts)
+    if duration is .Some(us) {
+        w.field_str("ph", "X")
+        w.field_f64("dur", us)
+    } else {
+        w.field_str("ph", "I")
+        w.field_str("s", "t")
+    }
+    w.field("args", args)
+    w.end_object()
+}
+
+priv fn timeline_trace(scope: str, rows: [TimelineFrame], polls: [TimelinePoll], burst: DiagnosticBurst)
+    -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("traceEvents")
+    w.begin_array()
+    trace_track(mut w, 1, 0, "Host monotonic / $scope")
+    trace_track(mut w, 1, 11, "Present-to-present intervals")
+    if rows[0].present_ms.is_some() { trace_track(mut w, 1, 12, "Host present calls (elapsed)") }
+    let origin = rows[0].start_mono_ns
+    if !polls.is_empty() {
+        trace_track(mut w, 1, 13, "NVML guard polls")
+        origin = std.num.min(origin, polls[0].mono_ns)
+    }
+    let host_end = 0.0
+    for row in rows {
+        let start = (row.start_mono_ns - origin).to_f64() / 1000.0
+        let present = (row.mono_ns - origin).to_f64() / 1000.0
+        let name = if row.missed { "Over budget" } else { "Within budget" }
+        trace_event(mut w, 1, 11, "$name #${row.frame}", start, .Some(present - start), row)
+        host_end = std.num.max(host_end, present)
+        if row.present_ms is .Some(ms) {
+            trace_event(mut w, 1, 12, "vkQueuePresentKHR #${row.frame}", present, .Some(ms * 1000.0), row)
+            host_end = std.num.max(host_end, present + ms * 1000.0)
+        }
+    }
+    for poll in polls {
+        let ts = (poll.mono_ns - origin).to_f64() / 1000.0
+        trace_event(mut w, 1, 13, "NVML guard poll", ts, .None, poll)
+        host_end = std.num.max(host_end, ts)
+    }
+    if !burst.events.is_empty() {
+        trace_track(mut w, 2, 0, "Diagnostic GPU / device ticks / host offset unknown")
+        trace_track(mut w, 2, 21, "Diagnostic GPU operations")
+        trace_track(mut w, 2, 22, "Diagnostic GPU nested draws")
+        // The 1 ms display gap is arbitrary. No calibration or simultaneity
+        // with host events can be inferred from these separately sampled rows.
+        let base = host_end + 1000.0 - burst.earliest_us
+        for e in burst.events {
+            let tid = if e.row.parent == 0 { 21u64 } else { 22u64 }
+            trace_event(mut w, 2, tid, "${e.row.op} #${e.row.frame}", base + e.start_us, .Some(e.row.gpu_us), e.row)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn timeline_output(dir: str, selected_pid: Option<u64>, summary: Option<str>, tag: str, fps: f64,
+    before: u64, after: u64, trace: Option<str>) -> str
+    needs { std.sys.Fs } fails { DevError, std.sys.IoError, std.json.Bad } {
+    if fps <= 0.0 || !is_finite_f64(fps) { fail value_err("Expected a positive finite FPS") }
+    let budget = 1000.0 / fps
+    if !is_finite_f64(budget) { fail value_err("FPS produces an unrepresentable frame budget") }
+    if before > MAX_CONTEXT || after > MAX_CONTEXT { fail value_err("Timeline context exceeds $MAX_CONTEXT intervals per side") }
+    if summary.is_some() && tag.is_empty() { fail value_err("Select an FPS window with --tag") }
+    if tag.len() > 180 || tag.starts_with(".") || tag.contains("/") { fail value_err("Invalid timeline tag") }
+    let pid = timeline_pid(dir, selected_pid)?
+    let bytes = if summary is .Some(path) { timeline_json(path, 64 * 1024 * 1024)? } else { Vec.new<u8>() }
+    let doc = std.json.Cursor.new(bytes)
+    let window: Option<TimelineWindow> = if summary.is_some() { .Some(timeline_window(doc, tag)?) } else { .None }
+    let scope = if window is .Some(win) { "FPS window $tag / ${win.motion}" } else { "continuous log including setup and diagnostics" }
+    let frames = frame_history(std.path.join(dir, "frames-$pid.csv"), window, budget, before, after)?
+    let guard = if window is .Some(win) { timeline_guard(doc, win, frames.history)? } else { TimelineGuard {} }
+    let burst = timeline_burst(dir, tag, pid)?
+    if trace is .Some(path) {
+        let label = "$scope / $fps FPS target / focus #${frames.focus_frame}"
+        let json = timeline_trace(label, frames.history, guard.polls, burst)
+        // Never replace a source log, summary or previous export.
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        errdefer { let _ = try profiler_unlink(path) }
+        std.sys.Fs.write_all(fd, json)?
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("scope", scope)
+    w.field_u64("pid", pid)
+    w.field("window", window)
+    w.field_f64("target_fps", fps)
+    w.field_f64("budget_ms", budget)
+    w.field("frames", frames)
+    w.field("guard_polls", guard.polls)
+    w.field_bool("guard_truncated", guard.truncated)
+    w.field_str("gpu_status", burst.status)
+    w.field("gpu_period_ns", burst.period_ns)
+    w.field_u64("gpu_events", burst.events.len())
+    w.field_u64("gpu_unavailable", burst.unavailable)
+    w.field_bool("gpu_truncated", burst.truncated)
+    w.field("trace", trace)
+    w.end_object()
+    w.finish()
+}
+
+priv fn analyze_timeline(dir: str, pid: Option<u64>, summary: Option<str>, tag: Option<str>, fps: f64,
+    before: u64, after: u64, trace: Option<str>) -> str needs { std.sys.Fs } fails { DevError } {
+    timeline_output(dir, pid, summary, tag ?? "", fps, before, after, trace) catch {
+        std.sys.IoError { path, kind } => fail io_to_dev(.{ path, kind }),
+        std.json.Bad { at, expected, found, field } => fail json_to_dev(.{ at, expected, found, field }),
+        _ => ?,
+    }
+}
