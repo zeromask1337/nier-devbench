@@ -69,6 +69,10 @@ priv const OP_CmdBeginRenderPass2: u32 = 65
 priv const OP_CmdBeginRenderPass2KHR: u32 = 66
 priv const OP_CmdEndRenderPass2: u32 = 67
 priv const OP_CmdEndRenderPass2KHR: u32 = 68
+priv const OP_CmdBeginQuery: u32 = 69
+priv const OP_CmdEndQuery: u32 = 70
+priv const OP_CmdBeginQueryIndexedEXT: u32 = 71
+priv const OP_CmdEndQueryIndexedEXT: u32 = 72
 
 priv struct Dispatch {
     handle: u64 = 0
@@ -143,6 +147,10 @@ priv struct Dispatch {
     CmdBeginRenderPass2KHR: u64 = 0
     CmdEndRenderPass2: u64 = 0
     CmdEndRenderPass2KHR: u64 = 0
+    CmdBeginQuery: u64 = 0
+    CmdEndQuery: u64 = 0
+    CmdBeginQueryIndexedEXT: u64 = 0
+    CmdEndQueryIndexedEXT: u64 = 0
     DestroyDevice: u64 = 0
     CreateQueryPool: u64 = 0
     DestroyQueryPool: u64 = 0

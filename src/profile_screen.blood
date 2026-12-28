@@ -14,8 +14,8 @@ priv struct DiagnosticRow {
 
 priv const BURST_FRAMES: i64 = 24
 
-// A profile-only sweep has no FPS sample to check the swapchain. Require
-// the layer's matching presents instead of the offline reader's defaults.
+// Check the burst's own presents for diagnostic sweeps and validation.
+// A preceding FPS window cannot guarantee the requested frames were profiled.
 priv fn validate_screen_burst(data: ProfileData, tag: str, draws: bool) fails { DevError } {
     let count = BURST_FRAMES.to_u64()
     let first = profile_field(data.meta, "first_frame") ?? fail runtime_err("Missing first frame for $tag")

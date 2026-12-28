@@ -93,6 +93,14 @@ priv fn save_record(record: CommandRecord, output: str, paths: RunnerPaths) -> s
     id
 }
 
+priv fn verify_artifacts(record: CommandRecord) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    for path in record.artifacts.keys_view() {
+        if !safe_absolute(path)? || host_stat(path)?.is_file == 0 || (record.artifacts.get(path) ?? "") != digest_file(path)? {
+            fail runtime_err("Changed result artifact $path")
+        }
+    }
+}
+
 // Reading a content-addressed envelope alone makes no success claim.
 priv fn read_record(id: str, paths: RunnerPaths) -> CommandRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
@@ -107,11 +115,7 @@ priv fn check_record_files(id: str, record: CommandRecord, paths: RunnerPaths)
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let dir = receipt_dir(paths)?
     if digest_file("$dir/$id.out")? != record.output_sha256 { fail runtime_err("Changed command output $id") }
-    for path in record.artifacts.keys_view() {
-        if !safe_absolute(path)? || (record.artifacts.get(path) ?? "") != digest_file(path)? {
-            fail runtime_err("Changed result artifact $path")
-        }
-    }
+    verify_artifacts(record)?
 }
 
 priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
@@ -201,6 +205,10 @@ priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> Com
     }
     // Check both arms before a benchmark can start Steam or acquire a game session.
     match cmd {
+        .TestNvr { spirv_replay: .Some(spec), .. } => {
+            let replay = parse_spirv_replay(spec, paths.state_root)?
+            for hash in replay.hashes { record.artifacts.insert("${replay.dir}/$hash.spv", hash.clone()) }
+        },
         .Session { action: .Start, build, .. } | .Sweep { build, .. } | .Vvl { build, .. } | .Discover { build, .. } =>
             record.stages.push(stage_record(build, paths)?),
         .Abba { a, b, .. } => {
@@ -229,6 +237,11 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
         },
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } =>
             record_artifact(mut record, output)?,
+        .Analyze(.Spirv { path, sha256 }) => {
+            record.artifacts.insert(expand_home(path), to_lower_ascii(sha256))
+            verify_artifacts(record)?
+        },
+        .TestNvr { spirv_replay: .Some(_), .. } => verify_artifacts(record)?,
         .Diff { out, metrics_only, .. } => {
             record_artifact(mut record, "$out/comparison.json")?
             if !metrics_only {

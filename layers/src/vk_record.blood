@@ -15,6 +15,7 @@ priv struct RecordedCommand {
     one_shot: bool = false
     inside: bool = false
     multi: bool = false
+    game_queries: u32 = 0
 }
 
 @derive(Copy)
@@ -42,6 +43,7 @@ priv struct RecordedSlot {
     pipeline: u64 = 0
     count: u64 = 0
     indexed: bool = false
+    coverage: u32 = 0
 }
 
 priv struct Recording {
@@ -49,6 +51,8 @@ priv struct Recording {
     scopes: Vec<RecordedScope> = Vec.new<RecordedScope>()
     programs: Map<u64, Program> = Map.new<u64, Program>()
     ticks: Vec<u64> = Vec.new<u64>()
+    invocations: Vec<u64> = Vec.new<u64>()
+    samples: Vec<u64> = Vec.new<u64>()
 }
 
 priv struct Recorder {
@@ -72,6 +76,11 @@ priv struct Recorder {
     owners: Map<u64, u32> = Map.new<u64, u32>()
     commands: Map<u64, RecordedCommand> = Map.new<u64, RecordedCommand>()
     retired: Map<u64, u64> = Map.new<u64, u64>()
+    selection: str = ""
+    coverage_features: bool = false
+    coverage: CoveragePools = CoveragePools {}
+    coverage_count: u32 = 0
+    linked: Map<u64, CoveragePools> = Map.new<u64, CoveragePools>()
 }
 
 // A pool no longer in use by the recorder may still be referenced by an
@@ -84,6 +93,7 @@ priv fn release_query_pool(mut r: Recorder, vk: Dispatch, pool: u64) needs { VK 
         r.retired.insert(pool, refs - 1)
     } else {
         let _ = r.retired.remove(pool)
+        if r.linked.remove(pool) is .Some(pair) { destroy_coverage(vk, pair) }
         VK.v3(vk.DestroyQueryPool, vk.handle, pool, 0)
     }
 }
@@ -123,8 +133,15 @@ priv fn retire_active_pool(mut r: Recorder, vk: Dispatch) needs { VK } {
             cmd.scope = 0
         }
     }
-    if refs == 0 { VK.v3(vk.DestroyQueryPool, vk.handle, pool, 0) }
-    else { r.retired.insert(pool, refs) }
+    if refs == 0 {
+        destroy_coverage(vk, r.coverage)
+        VK.v3(vk.DestroyQueryPool, vk.handle, pool, 0)
+    } else {
+        if r.coverage.fs != 0 { r.linked.insert(pool, r.coverage) }
+        r.retired.insert(pool, refs)
+    }
+    r.coverage = CoveragePools {}
+    r.coverage_count = 0
     r.pool = 0
     r.tag = ""
     r.first = 0
@@ -143,6 +160,7 @@ priv fn record_destroy(mut v: Device) needs { VK } {
     for pool in v.rec.retired.keys_view() {
         VK.v3(v.vk.DestroyQueryPool, v.vk.handle, pool, 0)
     }
+    for pair in v.rec.linked.values_view() { destroy_coverage(v.vk, pair) }
     v.rec = Recorder {}
 }
 
@@ -345,7 +363,9 @@ priv fn record_draw(mut v: Device, cmd: u64, indexed: bool, count: u64) -> u32 n
     let event = start_record(mut v.rec, v.vk, cmd, mut b, true)
     if event != 0 {
         let pipeline = v.rec.data.scopes[scope].uses[i].pipeline
-        v.rec.data.slots.push(RecordedSlot { scope: scope.to_u32(), frame: v.rec.frame, pipeline, count, indexed })
+        let targeted = !v.rec.selection.is_empty() && covered_program(v.res, b.graphics)
+        let coverage = if targeted { begin_coverage(mut v.rec, v.vk, cmd, b) } else { 0u32 }
+        v.rec.data.slots.push(RecordedSlot { scope: scope.to_u32(), frame: v.rec.frame, pipeline, count, indexed, coverage })
     }
     event
 }
@@ -393,6 +413,16 @@ priv fn record_timed(mut v: Device, cmd: u64, op: str, x: u32 = 0, y: u32 = 0, z
 
 priv fn record_before(mut v: Device, op: u32, args: [u64]) -> u32 needs { std.Unsafe, VK } {
     let cmd = args[0]
+    if op >= OP_CmdBeginQuery && op <= OP_CmdEndQueryIndexedEXT {
+        if !v.rec.selection.is_empty() {
+            let b = v.rec.commands.get(cmd) ?? return 0
+            if op == OP_CmdBeginQuery || op == OP_CmdBeginQueryIndexedEXT {
+                b.game_queries += 1
+            } else if b.game_queries > 0 { b.game_queries -= 1 }
+            v.rec.commands.insert(cmd, b)
+        }
+        return 0
+    }
     if op == OP_CmdBindPipeline {
         record_bind(mut v, cmd, args[1], args[2])
     } else if op == OP_DestroyCommandPool {
@@ -464,6 +494,10 @@ priv fn record_after(mut v: Device, op: u32, args: [u64], status: i32, event: u3
     if status != 0 { return }
     let cmd = args[0]
     if event != 0 {
+        if v.rec.coverage.fs != 0 {
+            let id = v.rec.data.slots[(event.to_u64() - 1) / 2].coverage
+            end_coverage(v.rec.coverage, v.vk, cmd, id)
+        }
         end_record(v.rec, v.vk, cmd, event)
     } else if op == OP_CmdEndRendering || op == OP_CmdEndRenderingKHR || op == OP_CmdEndRenderPass ||
               op == OP_CmdEndRenderPass2 || op == OP_CmdEndRenderPass2KHR {

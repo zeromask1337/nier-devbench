@@ -74,6 +74,7 @@ priv fn materialize_event(data: Recording, slot: u64) -> BurstEvent {
     let base = slot * 4
     row.start_tick = data.ticks[base]
     row.end_tick = data.ticks[base + 2]
+    if link.coverage != 0 { attach_coverage(mut row, data, link.coverage) }
     if data.ticks[base + 1] != 0 && data.ticks[base + 3] != 0 { row.available = 1 }
     row
 }
@@ -91,7 +92,7 @@ priv fn publish_recording(dir: str, tag: str, info: BurstInfo, data: Recording)
         while slot < data.slots.len() && events < 64 && uses < 64 {
             let e = materialize_event(data, slot)
             if used == 0 {
-                append_event(mut out.events, e, info.period_ns)?
+                append_event(mut out.events, e, info.period_ns, info.overdraw != 0)?
                 out.event_count += 1
                 events += 1
             }
@@ -137,7 +138,10 @@ priv fn record_flush(mut v: Device, force: bool) -> bool needs { std.Unsafe, VK,
             if v.rec.data.ticks[i * 2 + 1] == 0 { missing += 1 }
         }
     }
-    if !force && missing != 0 && v.rec.drain < 64 { return false }
+    let pairs = v.rec.coverage_count.to_u64()
+    let fs_ready = coverage_results(v.vk, v.rec.coverage.fs, pairs, mut v.rec.data.invocations)
+    let samples_ready = coverage_results(v.vk, v.rec.coverage.passed, pairs, mut v.rec.data.samples)
+    if !force && (missing != 0 || !fs_ready || !samples_ready) && v.rec.drain < 64 { return false }
     // A profile is incomplete without the corresponding frame log.
     if v.frames < 0 {
         std.sys.Stdio.eprintln("DevBench frame log failed for ${v.dir}${v.rec.tag}")
@@ -150,6 +154,7 @@ priv fn record_flush(mut v: Device, force: bool) -> bool needs { std.Unsafe, VK,
         requested_frames: v.rec.count, period_ns: v.period, queries: count.to_u32(), missing,
         skipped: v.rec.skipped, result,
         profile_draws: if v.rec.detailed && v.rec.pre_reset { 1 } else { 0 },
+        overdraw: if v.rec.detailed && !v.rec.selection.is_empty() { 1 } else { 0 },
     }
     publish_recording(v.dir, v.rec.tag, info, v.rec.data) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("DevBench could not publish ${v.dir}${v.rec.tag}"),

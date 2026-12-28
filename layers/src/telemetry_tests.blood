@@ -17,6 +17,18 @@ test "shader IDs match little endian SHA and the catalog word fingerprint" {
     assert identify([1, 2, 3], mut output) == 0
 }
 
+test "shader capture requires a bounded list of full lowercase SHA-256 values" {
+    let x = "a".repeat(64)
+    let y = "9".repeat(64)
+    assert requested_module(y, y) && requested_module("$x,$y", y)
+    assert !requested_module(x, y)
+    assert !requested_module("${x[0..63]}", x)
+    assert !requested_module("$x,", x)
+    assert !requested_module("$x,${"/".repeat(64)}", x)
+    let prefix = "$x,".repeat(8)
+    assert !requested_module("$prefix$y", x)
+}
+
 test "shader sample decorations and malformed instructions" {
     assert scan_module(module_words([0x30047, 2, 17])).sample
     assert scan_module(module_words([0x50048, 1, 2, 11, 19])).sample

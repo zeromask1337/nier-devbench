@@ -17,7 +17,7 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
   Reboot-proof state under `~/.local/state/nier-devbench/` (warm Proton 11.0 prefix, persistent DXVK/NVIDIA shader caches, disposable per-run save overlay copied read-only from real Steam saves, reflinked private launch workspace, headless Gamescope 3.17.0 + managed systemd user scopes, dedicated PipeWire null sink with strict teardown verification, automatic headless zero-GPU Steam management, state-driven title bootstrap, 1600×900 stall detection, NVML + `nvidia-smi pmon` GPU clock/throttle/competitor guard, and before/after protected-file SHA-256 integrity checks).
 - **Vulkan profiler and shader auditor** (`layers/src/*.blood`, `src/profiler.blood`, `src/discover.blood`, `src/nvr_counters.blood`)
   Blood handles Vulkan dispatch, synchronization, query pools, recording, shader identification, the sample-shading audit and chunked PPM output. The CLI converts the lossless captures to PNG.
-  `VK_LAYER_LOCAL_nier_devbench` provides always-on lightweight frame/swapchain logging, unlimited repeatable per-location GPU timestamp bursts (fresh `VkQueryPool` per burst, zero residual ticks), Vulkan-spec 8× sample-shading audit, and on-demand lossless 2560×1440 swapchain PNG capture. Native Blood analyzers classify all NieR passes (`R07`, `R08/DR`, `R09`, `R10`, `R11`, `X1`, `C1`, `C2`, `R12–R16`, `R17–R25`, `R26`, `R27`, `R29`, `R32_Motion`, `R32_Effects`, `R34–R49`, `R50`, `R53`, `Barriers`, `Gaps`), cross-reference observed shaders against `nier-vulkan-renderer` (`src/` & `bridge/shading/src/`), and collect per-zone NVR 3.1 activation/fallback counters.
+  `VK_LAYER_LOCAL_nier_devbench` provides always-on lightweight frame/swapchain logging, unlimited repeatable per-location GPU timestamp bursts (fresh `VkQueryPool` per burst, zero residual ticks), sample-shading audits across MSAA layouts, opt-in shader capture and particle overdraw queries, and on-demand lossless 2560×1440 swapchain PNG capture. Native Blood analyzers classify all NieR passes (`R07`, `R08/DR`, `R09`, `R10`, `R11`, `X1`, `C1`, `C2`, `R12–R16`, `R17–R25`, `R26`, `R27`, `R29`, `R32_Motion`, `R32_Effects`, `R34–R49`, `R50`, `R53`, `Barriers`, `Gaps`), cross-reference observed shaders against `nier-vulkan-renderer` (`src/` & `bridge/shading/src/`), and collect per-zone NVR 3.1 activation/fallback counters.
 - **Parallel Visual Diffs, Streaming HTML Reports & Unified CLI (`src/visual.blood`, `src/report.blood`, `src/ipc.blood`, `src/cli.blood`, `src/main.blood`):**
   Zero-dependency Blood RGB MAE / RMSE / PSNR / max-delta metrics, parallelized 2× nearest-neighbor side-by-side comparison crops + 8× diff heatmaps, streaming atomic self-contained HTML multi-location scorecards, and a unified CLI.
 
@@ -38,6 +38,8 @@ On Linux x86-64 the profiler
 uses LLVM and Clang for the idle lookup, then links with the system C driver,
 GNU ld and the GCC atomic support archive. The tested LLVM version is 23.1.5.
 The [Windows cross-build](companion/README.md) uses LLVM, Clang and MinGW-w64.
+The shader inspection command and its tests use `/usr/bin/spirv-val` and
+`/usr/bin/spirv-dis` from SPIRV-Tools.
 Builds use `flock`. Independent ABI tests use C++ clients. See the
 [port and measurements](docs/blood-native.md) for the scope of the rewrite,
 validation limits and performance tradeoffs.
@@ -73,6 +75,10 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --release
 # Requires Vulkan and X11 development headers, G++, glslangValidator,
 # the validation layer, bwrap, Xvfb and xrandr. Uses a private display.
 ./tests/vulkan.sh
+
+# Exercise shader selection and overdraw on the synthetic workload.
+# Requires host query reset, pipeline statistics and precise occlusion.
+DEVBENCH_TEST_OVERDRAW=1 ./tests/vulkan.sh
 
 # Interactive single-session control
 ./bin/devbench session start --build live-v31 --profile --capture
@@ -125,6 +131,127 @@ Saved profiles use the burst's first frame and frame count to seek into
 ordered native layer logs. Other CSV layouts use the sequential reader.
 An unfinished final frame is ignored. The event and shader readers reuse
 field storage across rows.
+
+## Shader diagnostics
+
+`analyze profile` reports the pipeline's `raster_samples` separately from
+the bound first color view's `color_samples` and depth view's `depth_samples`
+on each `shaders[]` row. Use `pass_tag` to find the pass. For example, an
+8× rasterizer with `color_samples=1` and `depth_samples=8` shows mixed
+attachments. Distinct combinations stay separate even for a reused pipeline.
+The analyzer joins existing render events offline, including for previously
+recorded bursts. Missing attachment counts remain unknown and are omitted.
+Use [sample coverage](docs/sample-coverage.md) to require a specific
+layout, shader and image size on the same draw.
+
+### Measure particle overdraw
+
+First use an ordinary draw profile to find the full lowercase SHA-256
+fingerprints of the fragment shaders in the current build. Supply one to
+eight of them in a separate diagnostic run. A shader rewrite changes its
+fingerprint. Use `--profile-only` to keep these probes out of FPS comparisons.
+
+```bash
+DB="$HOME/Projects/nier-devbench/bin/devbench"
+"$DB" sweep --build "$TAG" --locations flooded_city --motion still \
+  --profile-only --warmup 10 --profile-draws --opt NIER_DEVBENCH_OVERDRAW="$SHA1,$SHA2"
+"$DB" verify "$ID" --command sweep --src "$SRC" --build "$TAG"
+"$DB" analyze profile "$HOME/.local/state/nier-devbench/runs/$SESSION/prof/$BURST.done"
+"$DB" verify "$ANALYSIS_ID" --command analyze
+```
+
+In `particle_coverage[]`, check the shader, render extent and raster sample
+count. Require a valid profile, complete coverage and a matching total of
+draws in `shaders[]`. An absent shader has no row. A zero is meaningful
+only when both queries were available. Missing pairs increment `draws_missing`.
+Check each expected shader separately, especially when comparing builds.
+
+* `invocations_per_screen` divides fragment invocations by render pixels
+  and burst frames. It includes repeated work and may include helpers.
+* `passing_screen_equivalents` divides precise occlusion samples by pixels,
+  raster samples and frames. It includes repeated and partial coverage.
+  The difference from the invocation count cannot establish a discard rate.
+* `excess_passing_layers_per_frame` sums samples beyond one full layer
+  separately for each rendering scope and shader, then normalizes to
+  screen equivalents per frame. On a single-layer target covering that
+  extent this is a lower bound on repeated passing samples. It cannot
+  identify unique pixels, visible opacity or removable work.
+* `zero_passed_invocation_fraction` measures how much shading came from
+  draws with no passing samples. `quarter_screen_invocation_fraction`
+  measures the share from draws invoking the shader at least once per
+  four render pixels in aggregate, regardless of spatial distribution.
+* `draw_sequences` and `longest_draw_sequence` describe consecutive draws
+  for the same shader, extent and raster count in each rendering scope.
+  Check `incomplete_draw_scopes` and `scopes_with_clears` before using them.
+  `busiest_sequence_fraction` is the share of all invocations in the
+  heaviest consecutive sequence of each scope, summed across scopes.
+  It is omitted for incomplete groups, missing draws and in-scope clears.
+  Adjacent draws can still use different resources and blend states.
+  `by_sequence` groups them by one-based position for that shader in each
+  rendering scope. Compare measured and targeted counts. An ordinal can
+  correspond to different geometry as the camera moves.
+
+For a separate validation run, use `vvl --profile-draws` with the same
+build, locations and `--opt` selection. Check the [validation log status](docs/sample-coverage.md#validation-logs)
+and `vvl_examples` in the summary.
+
+This opt-in burst brackets eligible one-shot primary draws with fragment
+statistics and precise occlusion queries. It requires enabled pipeline
+statistics, precise occlusion and host query reset. It leaves device
+features unchanged, skips nested application queries and has space for
+32,768 measured draws per burst. Leave `NIER_DEVBENCH_OVERDRAW` unset for
+timing comparisons. Per-draw queries perturb execution. Each sweep burst
+starts at a fresh camera pose and records 24 frames.
+
+### Inspect a selected shader
+
+Use the full lowercase SHA-256 from the profiler's shader list. A profiled sweep
+accepts up to eight comma-separated fingerprints with
+`--opt NIER_DEVBENCH_SPIRV=<SHA-256>[,...]`. Only matching modules created
+during that session are saved. Keep the captures private.
+
+```bash
+DB="$HOME/Projects/nier-devbench/bin/devbench"
+"$DB" sweep --build "$TAG" --locations flooded_city --motion still --profile-only \
+  --opt "NIER_DEVBENCH_SPIRV=$SHA"
+"$DB" verify "$SWEEP_ID" --command sweep --src "$SRC" --build "$TAG"
+FILE="$HOME/.local/state/nier-devbench/runs/$SESSION/prof/$SHA.spv"
+"$DB" analyze spirv "$FILE" --sha256 "$SHA"
+"$DB" verify "$ID" --command analyze
+```
+
+Set `SESSION` to the sweep's session ID and `ID` to the evidence ID printed
+by the analysis. The analyzer accepts regular, non-symlinked `.spv` files
+directly under a session's `prof` directory, up to 16 MiB. It checks the
+digest and validates a private snapshot with SPIRV-Tools for Vulkan 1.3
+with scalar block layout enabled. The disassembly uses numeric IDs and no
+color. Install `spirv-val` and `spirv-dis` under `/usr/bin` for this command
+and its synthetic Blood tests. Verification rechecks the input module and
+disassembly. Verify the sweep separately for the build and run details.
+
+### Replay captured shaders in renderer tests
+
+For renderer revisions that support replay, select one to eight distinct
+lowercase SHA-256 digests from the same private session. Use the 32-character
+lowercase hexadecimal session ID. Keep the original files in place so the
+receipt stays verifiable.
+
+```bash
+DB="$HOME/Projects/nier-devbench/bin/devbench"
+"$DB" test-nvr --src "$SRC" --spirv-replay "$SESSION/$SHA1,$SHA2"
+"$DB" verify "$ID" --command test-nvr --src "$SRC"
+```
+
+DevBench checks each `runs/$SESSION/prof/<sha256>.spv` with the same path,
+size, digest and Vulkan validation as `analyze spirv`. After clearing inherited
+`NVR_TEST_*` settings, it passes the private profile directory as
+`NVR_TEST_SPIRV_REPLAY` and the selected comma-separated digests as
+`NVR_TEST_SPIRV_REPLAY_SHA256` to the tests. The suite must print a separate
+`PASS SPIR-V replay <sha256>` line for each selected module. DevBench rechecks
+each file before reporting success and when verifying the receipt. Replay is
+independent of `--gpu` and `--dxvk`.
+
+## Compare captures
 
 `diff --metrics-only` writes just `comparison.json` and records that file
 in evidence. Existing images in the output directory stay untouched. Use a

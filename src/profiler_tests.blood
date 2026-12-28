@@ -68,7 +68,181 @@ test "profile gaps wrap nested attribution and interpolated percentiles" {
         let doc = std.json.Cursor.new(json)
         assert doc.field("shaders")?.index(0)?.get_field("event")?.is_none()
         assert doc.field("shaders")?.index(0)?.field("fs_fnv")?.as_str()? == "0000000000000001"
+        // This older fixture omits depth and raster counts.
+        assert result.shaders[0].color_samples == .Some(8)
+        assert result.shaders[0].depth_samples.is_none() && result.shaders[0].raster_samples.is_none()
+        assert doc.field("shaders")?.index(0)?.get_field("depth_samples")?.is_none()
+        assert result.particle_coverage.is_empty() && doc.get_field("particle_coverage")?.is_none()
         assert std.json.decode<ProfileAnalysis>(json)?.valid
+    }
+}
+
+test "profile particle coverage joins child probes and distinguishes zero from unavailable results" {
+    provide { std.sys.MemFs } {
+        park_fixture()?
+        std.sys.write_text("/captures/park.events.csv", r#"event,frame,op,parent,gpu_us,w,h,samples,depth_samples,draws,fs_invocations,passed_samples,coverage_status
+1,11,render,0,10,10,5,1,8,3,0,0,0
+3,11,draw,1,2,0,0,0,0,1,100,400,1
+5,11,draw,1,3,0,0,0,0,1,0,0,1
+7,11,draw,1,5,0,0,0,0,1,999,999,2
+9,12,render,0,7,10,5,1,8,0,0,0,0
+"#)?
+        let fs = "f".repeat(64)
+        let header = "event,frame,pipeline,fs_sha,raster_samples,draws"
+        std.sys.write_text("/captures/park.shaders.csv",
+            "$header\n1,11,42,$fs,8,3\n3,11,42,$fs,8,1\n5,11,42,$fs,8,1\n7,11,42,$fs,8,1\n")?
+        let data = load_profile("/captures/park.done", .None)?
+        let result = std.json.decode<ProfileAnalysis>(analyze_profile_json(data)?)?
+        assert result.valid && result.particle_coverage.len() == 1
+        let row = result.particle_coverage[0]
+        assert row.fs_sha == fs && row.width == 10 && row.height == 5 && row.raster_samples == 8
+        assert row.draws_targeted == 3 && row.draws_measured == 2 && row.draws_missing == 1 && !row.complete
+        assert row.fs_invocations == 100 && row.passed_samples == 400
+        assert row.zero_invocation_draws == 1 && row.zero_passed_draws == 1
+        assert row.zero_passed_invocations == 0 && row.zero_passed_invocation_fraction == .Some(0.0)
+        assert row.quarter_screen_draws == 1 && row.quarter_screen_invocations == 100
+        assert row.invocations_per_frame == .Some(50.0) && row.invocations_per_screen == .Some(1.0)
+        assert row.passing_screen_equivalents == .Some(0.5)
+        assert row.excess_passing_layers_per_frame.is_none()
+        assert row.by_sequence.len() == 1 && row.by_sequence[0].targeted == 3 && row.by_sequence[0].measured == 2
+        assert row.busiest_sequence_fraction.is_none()
+        // A missing timestamp does not invalidate a separate pair of counter results.
+        data.events[3].available = 0
+        data.events[3].coverage_status = 1
+        data.events[3].fs_invocations = .Some(300)
+        data.events[3].passed_samples = .Some(0)
+        let complete = analyze_profile(data)?
+        let full = complete.particle_coverage[0]
+        assert !complete.valid && full.complete && full.draws_measured == 3 && full.zero_passed_draws == 2
+        assert full.peak_draw_invocations == 300 && full.peak_draw_fraction == .Some(0.75)
+        assert full.zero_passed_invocations == 300 && full.zero_passed_invocation_fraction == .Some(0.75)
+        assert full.quarter_screen_draws == 2 && full.quarter_screen_invocation_fraction == .Some(1.0)
+        assert full.render_scopes == 1 && full.scopes_over_one_layer == 0
+        assert full.draw_sequences == 1 && full.longest_draw_sequence == 3 && full.incomplete_draw_scopes == 0
+        assert full.sequences_with_invocations == 1 && full.busiest_sequence_fraction == .Some(1.0)
+        assert full.excess_passing_layers_per_frame == .Some(0.0)
+        data.events[3].passed_samples = .Some(200)
+        let overlap = analyze_profile(data)?.particle_coverage[0]
+        assert overlap.scopes_over_one_layer == 1 && overlap.excess_passing_layers_per_frame == .Some(0.25)
+        data.events[3].fs_invocations = .Some(12)
+        assert analyze_profile(data)?.particle_coverage[0].quarter_screen_draws == 1
+        data.events[3].fs_invocations = .Some(13)
+        assert analyze_profile(data)?.particle_coverage[0].quarter_screen_draws == 2
+        assert full.invocations_per_screen == .Some(4.0)
+        data.events[3].passed_samples = .None
+        assert analyze_profile(data)?.particle_coverage[0].draws_missing == 1
+        data.events[2].coverage_status = 0
+        let split = analyze_profile(data)?.particle_coverage[0]
+        assert split.draw_sequences == 2 && split.longest_draw_sequence == 1
+        data.events[3].fs_invocations = .Some(300)
+        data.events[3].passed_samples = .Some(30)
+        let two = analyze_profile(data)?.particle_coverage[0]
+        assert two.sequences_with_invocations == 2 && two.busiest_sequence_fraction == .Some(0.75)
+        assert two.by_sequence.len() == 2 && two.by_sequence[0].invocations == 100
+        assert two.by_sequence[1].ordinal == 2 && two.by_sequence[1].invocations == 300 && two.by_sequence[1].passed_samples == 30
+        data.events[0].clears = 1
+        assert analyze_profile(data)?.particle_coverage[0].busiest_sequence_fraction.is_none()
+        data.events[3].parent = 123
+        assert (try analyze_profile(data)).is_err()
+    }
+}
+
+test "profile particle coverage keeps identical rendering scopes separate for the overlap bound" {
+    let shader = ShaderUse { draws: 1, fs_sha: .Some("b".repeat(64)), raster_samples: .Some(8) }
+    let parent = ProfileEvent { op: "render", w: 10, h: 5 }
+    let draw = ProfileEvent { op: "draw", coverage_status: 1, fs_invocations: .Some(50), passed_samples: .Some(300) }
+    let data = ProfileData {
+        meta: std.json.decode<Map<str, std.json.Value>>(r#"{"frames":1,"missing":0}"#)?,
+        audit: Map.new(),
+        events: [
+            ProfileEvent { event: 1, ..parent.clone() },
+            ProfileEvent { event: 3, parent: 1, ..draw.clone() },
+            ProfileEvent { event: 5, ..parent },
+            ProfileEvent { event: 7, parent: 5, ..draw },
+        ],
+        shaders: [
+            ShaderUse { event: .Some(3), ..shader.clone() },
+            ShaderUse { event: .Some(7), ..shader },
+        ],
+    }
+    let row = analyze_profile(data)?.particle_coverage[0]
+    assert row.render_scopes == 2 && row.passing_screen_equivalents == .Some(1.5)
+    assert row.incomplete_draw_scopes == 2 && row.draw_sequences == 2 && row.longest_draw_sequence == 1
+    assert row.busiest_sequence_invocations == 100 && row.busiest_sequence_fraction.is_none()
+    assert row.by_sequence.len() == 1 && row.by_sequence[0].runs == 2 && row.by_sequence[0].invocations == 100
+    assert row.scopes_over_one_layer == 0 && row.excess_passing_layers_per_frame == .Some(0.0)
+    data.events[1].passed_samples = .Some(600)
+    let over = analyze_profile(data)?.particle_coverage[0]
+    assert over.scopes_over_one_layer == 1 && over.excess_passing_layers_per_frame == .Some(0.5)
+}
+
+test "profile particle coverage splits shaders, dimensions and raster counts without guessing missing data" {
+    let a = ShaderUse { draws: 1, fs_sha: .Some("a".repeat(64)), raster_samples: .Some(8) }
+    let draw = ProfileEvent { op: "draw", parent: 1, coverage_status: 1, fs_invocations: .Some(0), passed_samples: .Some(0) }
+    let data = ProfileData {
+        meta: std.json.decode<Map<str, std.json.Value>>(r#"{"frames":1,"missing":0}"#)?,
+        audit: Map.new(),
+        events: [
+            ProfileEvent { event: 1, op: "render", w: 200, h: 150 },
+            ProfileEvent { event: 3, ..draw.clone() },
+            ProfileEvent { event: 5, ..draw.clone() },
+            ProfileEvent { event: 7, coverage_status: 2, ..draw.clone() },
+            ProfileEvent { event: 9, op: "render", w: 200, h: 75 },
+            ProfileEvent { event: 11, parent: 9, ..draw.clone() },
+            ProfileEvent { event: 13, parent: 9, ..draw },
+        ],
+        shaders: [
+            ShaderUse { event: .Some(3), ..a.clone() },
+            ShaderUse { event: .Some(5), raster_samples: .Some(4), ..a.clone() },
+            ShaderUse { event: .Some(7), fs_sha: .Some("b".repeat(64)), ..a.clone() },
+            ShaderUse { event: .Some(11), ..a.clone() },
+            ShaderUse { event: .Some(13), raster_samples: .None, ..a },
+        ],
+    }
+    let rows = std.json.decode<ProfileAnalysis>(analyze_profile_json(data)?)?.particle_coverage
+    assert rows.len() == 5 && rows[0].raster_samples == 8 && rows[1].raster_samples == 4
+    assert rows[0].peak_draw_fraction.is_none() && rows[0].invocations_per_screen == .Some(0.0)
+    assert rows[0].zero_passed_invocation_fraction.is_none() && rows[0].quarter_screen_invocation_fraction.is_none()
+    assert rows[2].draws_measured == 0 && rows[2].draws_missing == 1 && rows[2].zero_invocation_draws == 0
+    assert rows[2].invocations_per_frame.is_none() && rows[2].passing_screen_equivalents.is_none()
+    assert rows[3].height == 75 && rows[3].passing_screen_equivalents == .Some(0.0)
+    assert rows[4].raster_samples == 0 && rows[4].passing_screen_equivalents.is_none()
+}
+
+test "profile joins bound attachment samples across reused pipelines and nested mixed draws" {
+    provide { std.sys.MemFs } {
+        park_fixture()?
+        std.sys.write_text("/captures/park.events.csv", r#"event,frame,op,parent,gpu_us,w,h,format,samples,depth_format,depth_samples,draws
+1,11,render,0,20,2560,1440,122,8,129,8,12
+3,11,render,0,10,2560,1440,122,1,129,8,12
+5,12,render,0,30,2560,1440,122,1,129,8,2
+7,12,draw,5,12,0,0,0,0,0,0,1
+9,12,dispatch,0,4,0,0,0,8,0,8,0
+"#)?
+        std.sys.write_text("/captures/park.shaders.csv", r#"event,frame,pipeline,fs_sha,raster_samples,draws,dispatches
+1,11,42,lighting,8,12,0
+3,11,42,lighting,8,12,0
+5,12,43,7713bf84f7d4e1ad,8,1,0
+5,12,44,effect,8,1,0
+7,12,43,7713bf84f7d4e1ad,8,1,0
+9,12,45,,0,0,1
+"#)?
+        let json = analyze_profile_json(load_profile("/captures/park.done", .None)?)?
+        let result = std.json.decode<ProfileAnalysis>(json)?
+        assert result.valid && result.shaders.len() == 5
+        let rows = result.shaders
+        assert rows[0].pass_tag == "R26" && rows[1].pass_tag == "R26" && rows[0].pipeline == rows[1].pipeline
+        assert rows[0].color_samples == .Some(8) && rows[0].gpu_us == 20.0
+        assert rows[1].color_samples == .Some(1) && rows[1].gpu_us == 10.0
+        assert rows[2].pass_tag == MOTION && rows[2].attribution == "draw" && rows[2].gpu_us == 12.0
+        assert rows[3].pass_tag == EFFECTS && rows[3].gpu_us == 18.0
+        assert rows[2].color_samples == .Some(1) && rows[3].color_samples == .Some(1)
+        for i in 0..4u64 {
+            assert rows[i].raster_samples == .Some(8) && rows[i].depth_samples == .Some(8)
+        }
+        assert rows[4].color_samples.is_none() && rows[4].depth_samples.is_none()
+        assert result.passes.get("R26")?.get("mean_us")? == 15.0
+        assert result.pass_hotlists.get("R26")?[0].draws == 24
     }
 }
 

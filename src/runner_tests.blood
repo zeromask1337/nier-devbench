@@ -430,7 +430,14 @@ priv layer ScriptedSession: SessionRuntime, SessionControl {
     fn trace() -> SessionTrace { calls.with_mutex { mut c => c.clone() } }
     fn block_stop() { calls.with_mutex { mut c => c.fail_stop = true } }
     fn audio_start(mut audio: AudioSinkGuard) { audio.module_id = .Some(7); audio.default_sink = .Some("hardware") }
-    fn audio_stop(mut _audio: AudioSinkGuard) { calls.with_mutex { mut c => c.audio_stops += 1 } }
+    fn audio_stop(mut audio: AudioSinkGuard) fails { DevError } {
+        calls.with_mutex { mut c => c.audio_stops += 1 }
+        if audio.default_sink == Option.Some("changed") {
+            audio.module_id = .None
+            fail runtime_err("Default sink changed during DevBench session")
+        }
+        if audio.default_sink == Option.Some("busy") { fail runtime_err("Failed to remove owned sink") }
+    }
     fn steam(_paths: RunnerPaths) {}
     fn stop_steam() { calls.with_mutex { mut c => c.steam_stops += 1 } }
     fn gamescope(mut session: SessionInfo, _paths: RunnerPaths) { session.display = .Some(":87"); session.gamescope_pid = .Some(70) }
@@ -476,6 +483,25 @@ test "runner stale cleanup ignores recorded work directory and validates session
         assert (try manager.stop()).is_err()
         assert std.sys.Fs.exists(path)?
         assert std.sys.Fs.read_text("$keep/important")? == "untouched"
+    }
+}
+
+test "runner audio fails the changed-default run but releases only a fully stopped session" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let manager = SessionManager { paths: RunnerPaths { state_root: root.clone() } }
+        let session = runner_fixture(root)
+        session.sink_module_id = .Some(7)
+        session.default_sink = .Some("busy")
+        save_session(session, manager.paths)?
+        assert (try manager.stop()).is_err()
+        assert load_active_session(manager.paths)?.is_some()
+        session.default_sink = .Some("changed")
+        save_session(session, manager.paths)?
+        assert ((try manager.stop()).err() ?? runtime_err("")).message.contains("Default sink")
+        assert load_active_session(manager.paths)?.is_none()
     }
 }
 
