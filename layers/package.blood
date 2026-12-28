@@ -1,6 +1,6 @@
 Package {
     name: "telemetry"
-    version: "0.3.1"
+    version: "0.4.0"
     ffi: Ffi {
         symbols: [
             "vkNegotiateLoaderLayerInterfaceVersion", "db_*", "@indirect",
