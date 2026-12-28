@@ -130,6 +130,10 @@ field storage across rows.
 in evidence. Existing images in the output directory stay untouched. Use a
 fresh directory for a full `diff` when you need the strip and crops for review.
 
+Use [`visual-regression`](docs/visual-regression.md) to compare saved PNGs
+against repeated historical captures, check named regions and flag flicker
+in phase-matched sequences.
+
 ## Budget a benchmark
 
 `sweep`, `abba`, `discover` and `vvl` accept `--dry-run` to preview work

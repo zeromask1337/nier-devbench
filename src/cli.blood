@@ -229,6 +229,13 @@ priv enum DevCommand {
         @cli.Command(default: "4") num_crops: i64
         @cli.Command(help: "Write comparison.json without rendering the strip or crops") metrics_only: bool
     }
+    /// Check phase-matched PNG sets against repeated historical captures
+    VisualRegression {
+        @cli.Command(positional: true, value_name: "BASELINE.json") baseline: str
+        @cli.Command(positional: true, value_name: "CANDIDATE.json") candidate: str
+        @cli.Command(value_name: "NEW_DIR") out: str
+        limits: RegressionLimits
+    }
     /// Analyze saved profiles, coverage, counters or frame logs
     Analyze(AnalysisCommand)
 }
@@ -333,6 +340,7 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
         .Analyze(.Qualify { command, controls, policy, .. }) => validate_qualification(command, controls, policy)?,
         .Diff { crop_size, num_crops, .. } if crop_size < 1 || num_crops < 0 =>
             fail value_err("Expected a positive crop size and nonnegative crop count"),
+        .VisualRegression { limits, .. } => validate_regression_limits(limits)?,
         _ => (),
     }
     cmd
@@ -1224,6 +1232,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             comparison_to_json(compare_images(png_a, png_b, out, ComparisonOptions {
                 label_a: label_a.clone(), label_b: label_b.clone(), crop_size, num_crops, metrics_only,
             })?),
+        .VisualRegression { baseline, candidate, out, limits } => visual_regression(baseline, candidate, out, limits)?,
         .Analyze(action) => analyze_saved(action)?,
     }
 }

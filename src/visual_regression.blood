@@ -1,0 +1,364 @@
+namespace devbench
+
+@derive(Copy, cli.Command, std.Json)
+priv struct RegressionLimits {
+    @cli.Command(default: "2", help: "Allowed RGB channel distance outside the baseline range (0–255)")
+    tolerance: u64
+    @cli.Command(default: "0.1", help: "Fail above this percentage of changed pixels in any region")
+    max_changed_pct: f64
+    @cli.Command(default: "20", help: "Mark a region inconclusive above this percentage of variable baseline pixels")
+    max_variable_pct: f64
+    @cli.Command(help: "Also compare signed RGB changes between consecutive phases")
+    temporal: bool
+}
+
+priv fn validate_regression_limits(limits: RegressionLimits) fails { DevError } {
+    if limits.tolerance > 255 { fail value_err("Expected --tolerance in 0..255") }
+    for pct in [limits.max_changed_pct, limits.max_variable_pct] {
+        if !is_finite_f64(pct) || pct < 0.0 || pct > 100.0 {
+            fail value_err("Expected finite --max-changed-pct and --max-variable-pct in 0..100")
+        }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegressionFrame { phase: str, png: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegressionRepeat { id: str, frames: Vec<RegressionFrame> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegressionRegion { name: str, x: u32, y: u32, width: u32, height: u32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegressionBaseline {
+    scenario: str
+    phases: Vec<str>
+    repeats: Vec<RegressionRepeat>
+    regions: Vec<RegressionRegion> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegressionCandidate { scenario: str, repeats: Vec<RegressionRepeat> }
+
+@derive(std.Json)
+priv struct RegressionInput {
+    role: str
+    repeat_id: str
+    phase: str
+    png: str
+    sha256: str
+}
+
+@derive(std.Json)
+priv struct RegressionStats {
+    rect: RegressionRegion
+    verdict: str = "pass"
+    pixels: u64
+    variable_pixels: u64 = 0
+    variable_pct: f64 = 0.0
+    peak_baseline_span: u64 = 0
+    changed_pixels: u64 = 0
+    changed_pct: f64 = 0.0
+    mean_excess: f64 = 0.0
+    peak_excess: u64 = 0
+    peak_x: u64 = 0
+    peak_y: u64 = 0
+}
+
+@derive(std.Json)
+priv struct RegressionCheck {
+    candidate_id: str
+    phase: str
+    from_phase: Option<str> = .None
+    heatmap: str
+    regions: Vec<RegressionStats> = []
+}
+
+@derive(std.Json)
+priv struct RegressionReport {
+    version: u64 = 1
+    verdict: str = "pass"
+    scenario: str
+    width: u32 = 0
+    height: u32 = 0
+    limits: RegressionLimits
+    baseline_sha256: str
+    candidate_sha256: str
+    inputs: Vec<RegressionInput> = []
+    passed: u64 = 0
+    failed: u64 = 0
+    inconclusive: u64 = 0
+    checks: Vec<RegressionCheck> = []
+}
+
+priv fn regression_path(manifest: str, png: str) -> str {
+    std.path.join(std.path.parent(manifest) ?? ".", png)
+}
+
+priv fn regression_manifest<T: std.Json>(path: str) -> (T, str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if host_stat(path)?.is_file == 0 { fail value_err("Expected a regular visual manifest: $path") }
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+    let plan = std.json.decode_bytes<T>(bytes) catch { e => fail value_err("Invalid visual manifest $path ($e)") }
+    (plan, std.enc.hex_32(std.crypto.sha256(bytes)))
+}
+
+priv fn validate_regression_repeats(role: str, repeats: Vec<RegressionRepeat>, phases: Vec<str>)
+    fails { DevError } {
+    let ids = Set.new<str>()
+    for visit in repeats {
+        if visit.id.trim().is_empty() || !ids.insert(visit.id.clone()) {
+            fail value_err("Empty or duplicate $role repeat ID '${visit.id}'")
+        }
+        if visit.frames.len() != phases.len() {
+            fail value_err("$role ${visit.id}: expected ${phases.len()} phases, got ${visit.frames.len()}")
+        }
+        for i in 0..phases.len() {
+            let frame = visit.frames[i]
+            if frame.phase != phases[i] {
+                fail value_err("$role ${visit.id}: expected phase '${phases[i]}' at index $i, got '${frame.phase}'")
+            }
+            if frame.png.trim().is_empty() { fail value_err("$role ${visit.id}: missing PNG at ${frame.phase}") }
+        }
+    }
+}
+
+priv fn validate_regression_plan(a: RegressionBaseline, b: RegressionCandidate, temporal: bool) fails { DevError } {
+    if a.scenario.trim().is_empty() || a.scenario != b.scenario {
+        fail value_err("Expected matching nonempty scenarios, got '${a.scenario}' and '${b.scenario}'")
+    }
+    if a.repeats.len() < 2 || b.repeats.is_empty() {
+        fail value_err("Expected at least two baseline repeats and one candidate repeat")
+    }
+    if a.phases.is_empty() || (temporal && a.phases.len() < 2) {
+        fail value_err("Expected at least one phase, or two consecutive phases for --temporal")
+    }
+    let names = Set.new<str>()
+    for phase in a.phases {
+        if phase.trim().is_empty() || !names.insert(phase.clone()) {
+            fail value_err("Empty or duplicate phase '$phase'")
+        }
+    }
+    validate_regression_repeats("baseline", a.repeats, a.phases)?
+    validate_regression_repeats("candidate", b.repeats, a.phases)?
+}
+
+priv fn regression_regions(regions: Vec<RegressionRegion>, w: u32, h: u32)
+    -> Vec<RegressionRegion> fails { DevError } {
+    let all: Vec<RegressionRegion> = [RegressionRegion { name: "full", x: 0, y: 0, width: w, height: h }]
+    let names = Set.new<str>()
+    let _ = names.insert("full")
+    for r in regions {
+        if r.name.trim().is_empty() || !names.insert(r.name.clone()) {
+            fail value_err("Empty or duplicate region '${r.name}' ('full' is reserved)")
+        }
+        if r.width == 0 || r.height == 0 || r.x >= w || r.y >= h || r.width > w - r.x || r.height > h - r.y {
+            fail value_err("Region '${r.name}' is empty or outside ${w}×$h")
+        }
+        all.push(r.clone())
+    }
+    all
+}
+
+// Visit one phase at a time. Only temporal checks need to retain the previous phase.
+priv fn load_regression_phase(manifest: str, role: str, repeats: Vec<RegressionRepeat>, index: u64,
+    mut seen: Set<str>, mut report: RegressionReport, mut frames: Vec<image.Image>)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    for visit in repeats {
+        let frame = visit.frames[index]
+        let path = regression_path(manifest, frame.png)
+        let label = "$role ${visit.id} at ${frame.phase} ($path)"
+        let file = host_stat(path)?
+        if file.is_file == 0 { fail value_err("Expected a regular PNG for $label") }
+        if !seen.insert("${file.dev}:${file.ino}") { fail value_err("Capture file reused for $label") }
+        let bytes = std.sys.Fs.read(path) catch { e => fail io_err("Cannot read $label ($e)") }
+        let img = image.png_decode(bytes, image.Caps {}, .Libpng) catch {
+            e => fail value_err("Cannot decode PNG for $label ($e)")
+        }
+        if report.inputs.is_empty() {
+            report.width = img.w
+            report.height = img.h
+        } else if img.w != report.width || img.h != report.height {
+            fail value_err("Expected ${report.width}×${report.height} for $label, got ${img.w}×${img.h}")
+        }
+        report.inputs.push(RegressionInput {
+            role: role.clone(), repeat_id: visit.id.clone(), phase: frame.phase.clone(),
+            png: frame.png.clone(), sha256: std.enc.hex_32(std.crypto.sha256(bytes)),
+        })
+        frames.push(move img)
+    }
+}
+
+@derive(Copy)
+priv struct RegressionDelta { span: u16, excess: u16 }
+
+@inline
+priv fn regression_sample(now: [image.Image], prev: [image.Image], visit: u64, at: u64) -> i32 {
+    let v = now[visit].pixels[at].to_i32()
+    if prev.is_empty() { v } else { v - prev[visit].pixels[at].to_i32() }
+}
+
+// Fit an independent interval per pixel and channel across all A/A visits.
+// Signed temporal differences can span -255..255, so a distance can reach 510.
+priv fn regression_deltas(now: [image.Image], prev: [image.Image], baselines: u64, candidate: u64)
+    -> Vec<RegressionDelta> {
+    let n = now[0].pixels.len() / 4
+    let deltas = Vec.with_capacity<RegressionDelta>(n)
+    for pixel in 0..n {
+        let span = 0i32
+        let excess = 0i32
+        for channel in 0..3u64 {
+            let at = pixel * 4 + channel
+            let low = 255i32
+            let high = -255i32
+            for visit in 0..baselines {
+                let v = regression_sample(now, prev, visit, at)
+                low = std.num.min(low, v)
+                high = std.num.max(high, v)
+            }
+            let v = regression_sample(now, prev, baselines + candidate, at)
+            span = std.num.max(span, high - low)
+            excess = std.num.max(excess, std.num.max(low - v, v - high))
+        }
+        deltas.push(RegressionDelta { span: span.to_u16(), excess: excess.to_u16() })
+    }
+    deltas
+}
+
+priv fn regression_stats(deltas: [RegressionDelta], width: u64, rect: RegressionRegion, limits: RegressionLimits)
+    -> RegressionStats {
+    let pixels = rect.width.to_u64() * rect.height.to_u64()
+    let stats = RegressionStats { rect: rect.clone(), pixels }
+    let sum = 0u64
+    let left = rect.x.to_u64()
+    let top = rect.y.to_u64()
+    for y in top..(top + rect.height.to_u64()) {
+        for x in left..(left + rect.width.to_u64()) {
+            let delta = deltas[y * width + x]
+            let span = delta.span.to_u64()
+            let excess = delta.excess.to_u64()
+            if span > limits.tolerance { stats.variable_pixels += 1 }
+            if excess > limits.tolerance { stats.changed_pixels += 1 }
+            stats.peak_baseline_span = std.num.max(stats.peak_baseline_span, span)
+            if excess > stats.peak_excess {
+                stats.peak_excess = excess
+                stats.peak_x = x
+                stats.peak_y = y
+            }
+            sum += excess
+        }
+    }
+    stats.variable_pct = 100.0 * stats.variable_pixels.to_f64() / pixels.to_f64()
+    stats.changed_pct = 100.0 * stats.changed_pixels.to_f64() / pixels.to_f64()
+    stats.mean_excess = sum.to_f64() / pixels.to_f64()
+    if stats.variable_pct > limits.max_variable_pct {
+        stats.verdict = "inconclusive"
+    } else if stats.changed_pct > limits.max_changed_pct {
+        stats.verdict = "fail"
+    }
+    stats
+}
+
+priv fn regression_heatmap(w: u32, h: u32, deltas: [RegressionDelta]) -> image.Image {
+    let pixels = Vec.filled<u8>(deltas.len() * 4, 0)
+    for i in 0..deltas.len() {
+        // Red shows candidate excess, blue shows natural movement, including
+        // changes below tolerance. Neither masks the other.
+        pixels[i * 4] = std.num.min(255u16, deltas[i].excess * 8).to_u8()
+        pixels[i * 4 + 2] = std.num.min(255u16, deltas[i].span * 8).to_u8()
+        pixels[i * 4 + 3] = 255
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn regression_check(mut report: RegressionReport, regions: Vec<RegressionRegion>, deltas: [RegressionDelta],
+    candidate_id: str, phase: str, move from_phase: Option<str>, out: str)
+    needs { std.sys.Fs } fails { DevError } {
+    let heatmap = "check-${report.checks.len() + 1}.png"
+    visual_save("$out/$heatmap", regression_heatmap(report.width, report.height, deltas))?
+    let check = RegressionCheck { candidate_id: candidate_id.clone(), phase: phase.clone(), from_phase, heatmap }
+    for rect in regions {
+        let stats = regression_stats(deltas, report.width.to_u64(), rect, report.limits)
+        if stats.verdict == "fail" {
+            report.failed += 1
+            report.verdict = "fail"
+        } else if stats.verdict == "inconclusive" {
+            report.inconclusive += 1
+            if report.failed == 0 { report.verdict = "inconclusive" }
+        } else {
+            report.passed += 1
+        }
+        check.regions.push(move stats)
+    }
+    report.checks.push(move check)
+}
+
+priv fn visual_regression(baseline: str, candidate: str, out: str, limits: RegressionLimits)
+    -> str needs { std.sys.Fs, std.sys.Random, HostBridge } fails { DevError } {
+    let (a, baseline_sha256) = regression_manifest<RegressionBaseline>(baseline)?
+    let (b, candidate_sha256) = regression_manifest<RegressionCandidate>(candidate)?
+    validate_regression_plan(a, b, limits.temporal)?
+    let report = RegressionReport {
+        scenario: a.scenario.clone(), limits,
+        baseline_sha256, candidate_sha256,
+    }
+
+    // Stage under a private sibling so a missing late phase never publishes
+    // partial results and reruns cannot mix old and new heatmaps.
+    if out.trim().is_empty() || host_stat(out)?.exists != 0 { fail value_err("Use a new --out directory: $out") }
+    let parent = std.path.parent(out) ?? "."
+    if !parent.is_empty() { make_dirs(parent)? }
+    let temp = std.path.join(parent, ".visual-${uuid_hex()?}")
+    std.sys.Fs.create_dir_mode(temp, 0o700) catch { e => fail io_to_dev(e) }
+    defer remove_runner_tree(temp)?
+    let stage = "$temp/result"
+    std.sys.Fs.create_dir_mode(stage, 0o700) catch { e => fail io_to_dev(e) }
+    let seen = Set.new<str>()
+    let prev = Vec.new<image.Image>()
+    let regions = Vec.new<RegressionRegion>()
+    for i in 0..a.phases.len() {
+        let now = Vec.new<image.Image>()
+        load_regression_phase(baseline, "baseline", a.repeats, i, mut seen, mut report, mut now)?
+        load_regression_phase(candidate, "candidate", b.repeats, i, mut seen, mut report, mut now)?
+        if i == 0 { regions = regression_regions(a.regions, report.width, report.height)? }
+        for j in 0..b.repeats.len() {
+            let id = b.repeats[j].id
+            let spatial = regression_deltas(now, [], a.repeats.len(), j)
+            regression_check(mut report, regions, spatial, id, a.phases[i], .None, stage)?
+            if limits.temporal && i > 0 {
+                let temporal = regression_deltas(now, prev, a.repeats.len(), j)
+                regression_check(mut report, regions, temporal, id, a.phases[i], .Some(a.phases[i - 1].clone()), stage)?
+            }
+        }
+        if limits.temporal { prev = move now }
+    }
+    let output = std.json.encode_pretty(report)
+    write_json_line("$stage/regression.json", output.clone())?
+    rename_runner_path(stage, out)?
+    output
+}
+
+// Compare the receipt against the exact bytes analyzed, even if an input
+// changed between decoding and evidence collection.
+priv fn regression_artifact(mut record: CommandRecord, path: str, sha256: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let file = host_realpath(path)?
+    if digest_file(file)? != sha256 { fail runtime_err("Changed visual regression file: $path") }
+    record.artifacts.insert(file, sha256.clone())
+}
+
+priv fn record_regression_inputs(mut record: CommandRecord, baseline: str, candidate: str, report: RegressionReport)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    regression_artifact(mut record, baseline, report.baseline_sha256)?
+    regression_artifact(mut record, candidate, report.candidate_sha256)?
+    for input in report.inputs {
+        let manifest: view str = if input.role == "baseline" { baseline } else { candidate }
+        regression_artifact(mut record, regression_path(manifest, input.png), input.sha256)?
+    }
+}
