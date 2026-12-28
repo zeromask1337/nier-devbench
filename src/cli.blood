@@ -155,6 +155,13 @@ priv enum DevCommand {
         capture: bool
         @cli.Command(default: "15") warmup: f64
     }
+    /// Run a local JSON plan in order, checkpointing verified A/B/B/A blocks
+    Queue {
+        @cli.Command(help: "Local queue name under DevBench state") name: str
+        @cli.Command(value_name: "FILE") plan: str
+        @cli.Command(help: "Verify and continue an existing queue") resume: bool
+        @cli.Command(conflicts: "resume", help: "Preview all jobs without creating state or launching Steam") dry_run: bool
+    }
     /// Compare two benchmark runs or an ABBA summary
     Compare {
         @cli.Command(positional: true) run_a: str
@@ -981,6 +988,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let arm: Option<str> = if idx < plan.arm_tags.len() { .Some(plan.arm_tags[idx].clone()) } else { .None }
                 let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl",
                     keep_steam: true, options }
+                let earliest = if reserved.is_some() { std.sys.Clock.now().to_i64() } else { 0i64 }
                 let first = summary.results.len()
                 summary.phase_timing.checkpoint(plan.out, "setup $build")?
                 let session = timed_session(mut summary.phase_timing, mut manager, "setup", build,
@@ -994,6 +1002,9 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let saved = try summary.phase_timing.checkpoint(plan.out, "teardown ${session.id}")
                 let stopped = timed_session(mut summary.phase_timing, mut manager, "teardown", session.id, stop)
                 collected?
+                if reserved.is_some() && stopped.is_ok() {
+                    validate_queue_times(summary, first, earliest, std.sys.Clock.now().to_i64())?
+                }
                 stopped?
                 saved?
                 summary.integrity.push(IntegrityCheck { session: session.id.clone() })
@@ -1106,6 +1117,20 @@ priv fn cli_paths() -> RunnerPaths needs { std.sys.Fs } {
     paths
 }
 
+priv fn run_live_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, paths: RunnerPaths,
+    reserved: Option<view Option<TimingReservation>> = .None) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
+            SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
+    let (path, comparison) = run_benchmark(plan, catalog, paths,
+        { => try check_benchmark_load() },
+        { mut manager, build, opts => try manager.start(build, opts) },
+        { session, arm, timing, mut summary => try live_windows(session, arm, plan, catalog, timing, mut summary) },
+        { mut manager => try stop_benchmark(mut manager) },
+        { keep => try release_steam_scope(keep) }, reserved)?
+    if comparison is .Some(report) { std.sys.Stdio.eprintln(format_compare_report(report)) }
+    path
+}
+
 priv fn dispatch(cmd: DevCommand) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
@@ -1129,6 +1154,8 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 .Status => std.json.encode(manager.status()?),
             }
         },
+        .Queue { name, plan, resume, dry_run } => run_queue(name, plan, resume, dry_run, cli_paths(),
+            { block, catalog, paths, timing => try run_live_benchmark(block, catalog, paths, .Some(timing)) })?,
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } => {
             let catalog = load_locations()?
             let paths = cli_paths()
@@ -1137,14 +1164,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 for id in plan.locations { validate_benchmark_location(id, catalog, plan.strict_scene, plan.stabilize)? }
                 return benchmark_workload(plan)?
             }
-            let (path, comparison) = run_benchmark(plan, catalog, paths,
-                { => try check_benchmark_load() },
-                { mut manager, build, opts => try manager.start(build, opts) },
-                { session, arm, timing, mut summary => try live_windows(session, arm, plan, catalog, timing, mut summary) },
-                { mut manager => try stop_benchmark(mut manager) },
-                { keep => try release_steam_scope(keep) })?
-            if comparison is .Some(report) { std.sys.Stdio.eprintln(format_compare_report(report)) }
-            path
+            run_live_benchmark(plan, catalog, paths)?
         },
         .Compare { run_a, run_b, json, strict } =>
             compare_runs(run_a, run_b, json, if strict { .Strict } else { .AllowExploratory })?,
