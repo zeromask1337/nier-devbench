@@ -19,6 +19,10 @@ pub fn IntegrityGuard.protected(paths: RunnerPaths) -> IntegrityGuard {
 
 priv fn digest_file(path: str) -> str needs { std.sys.Fs } fails { DevError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail io_to_dev(e) }
+    digest_fd(move fd)?
+}
+
+priv fn digest_fd(move fd: std.os.Fd) -> str needs { std.sys.Fs } fails { DevError } {
     defer std.sys.Fs.close_quiet(move fd)
     let digest = std.crypto.Sha256.new()
     let buf = std.bytes.Bytes.with_capacity(262144)

@@ -109,6 +109,7 @@ priv struct QueueState {
     version: u64
     plan_sha256: str
     inputs_sha256: str
+    @std.Json(omit_empty) devbench_sha256: str = ""
     sealed: Vec<QueueSeal>
 }
 
@@ -124,12 +125,36 @@ priv fn checkpoint(path: str, state: QueueState) needs { std.sys.Fs } fails { De
     write_json_line(path, std.json.encode_pretty(journal))?
 }
 
+// Publish only a complete first journal. Even a process death during the
+// write can leave at most a hidden staging directory, never a reserved name.
+@inline
+priv fn create_queue(root: str, name: str, write_first: (str) -> Result<(), DevError>)
+    needs { std.sys.Fs, HostBridge, std.sys.Random } fails { DevError } {
+    let parent = state_dir(root, ["queues"])?
+    let dir = "$parent/$name"
+    if host_stat(dir)?.exists != 0 { fail value_err("Queue $name already exists. Use --resume or a new name.") }
+    let stage = "$parent/.queue-${uuid_hex()?}"
+    std.sys.Fs.create_dir_mode(stage, 0o700) catch { e => fail io_to_dev(e) }
+    let published = false
+    defer { if !published { remove_runner_tree(stage)? } }
+    write_first("$stage/journal.json")?
+    rename_runner_path(stage, dir)?
+    published = true
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) catch { e => fail io_to_dev(e) }
+}
+
 priv fn load_checkpoint(path: str, expected: QueueState, blocks: u64) -> QueueState
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let json = read_evidence_text(path)?
     let saved = std.json.decode<QueueJournal>(json) catch { e => fail json_to_dev(e) }
+    if saved.state.version == 1 {
+        fail runtime_err("Legacy queue has no DevBench executable digest. Start with a new queue name.")
+    }
     if saved.sha256 != text_digest(std.json.encode(saved.state)) || saved.state.version != expected.version ||
         saved.state.sealed.len() > blocks { fail runtime_err("Invalid queue checkpoint $path") }
+    if saved.state.devbench_sha256 != expected.devbench_sha256 {
+        fail runtime_err("DevBench executable changed. Use the original binary or a new queue name.")
+    }
     if saved.state.plan_sha256 != expected.plan_sha256 { fail runtime_err("Queue plan changed") }
     if saved.state.inputs_sha256 != expected.inputs_sha256 { fail runtime_err("Queue builds or measurement inputs changed") }
     move saved.state
@@ -263,15 +288,15 @@ priv fn run_queue(name: str, path: str, resume: bool, dry_run: bool, paths: Runn
     defer close_timing_reservation(move timing)
     let dir = "${paths.state_root}/queues/$name"
     let journal = "$dir/journal.json"
-    let state = QueueState { version: 1, plan_sha256: text_digest(std.json.encode(plan)),
-        inputs_sha256: queue_inputs(plan, paths, catalog_hash)?, sealed: [] }
+    // Hash the running image once. Its installed path can be replaced while
+    // this process still uses the original executable.
+    let cli = std.sys.Fs.open("/proc/self/exe", .Read) catch { e => fail io_to_dev(e) }
+    let state = QueueState { version: 2, devbench_sha256: digest_fd(move cli)?,
+        plan_sha256: text_digest(std.json.encode(plan)), inputs_sha256: queue_inputs(plan, paths, catalog_hash)?, sealed: [] }
     if resume {
         state = load_checkpoint(journal, state, blocks)?
     } else {
-        let _ = state_dir(paths.state_root, ["queues"])?
-        if host_stat(dir)?.exists != 0 { fail value_err("Queue $name already exists. Use --resume or a new name.") }
-        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail io_to_dev(e) }
-        checkpoint(journal, state)?
+        create_queue(paths.state_root, name, { target => try checkpoint(target, state) })?
     }
     let index = 0u64
     for job in plan.jobs {
