@@ -278,7 +278,14 @@ priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Resul
     }
     record.output_sha256 = text_digest(output)
     record.finished_ns = std.time.wall_ns()
-    let id = save_record(record, output, paths)?
+    let id = save_record(record, output, paths) catch {
+        storage => {
+            if result is .Err(original) {
+                fail err(original.kind, "${original.message}\nFailed to save DevBench evidence: ${storage.message}")
+            }
+            fail storage
+        },
+    }
     std.sys.Stdio.eprintln("DevBench evidence $id")
     id
 }

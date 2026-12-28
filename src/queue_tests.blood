@@ -124,6 +124,87 @@ priv fn fake_queue(paths: RunnerPaths, resume: bool, mut trace: QueueTrace, name
     }
 }
 
+test "queue resume requires the running DevBench binary even with valid seals" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        let trace = QueueTrace { interrupt: 6 }
+        assert (try fake_queue(paths, false, mut trace)).is_err()
+        let journal = "$root/state/queues/bench/journal.json"
+        let original = std.sys.Fs.read_text(journal)?
+        let state = std.json.decode<QueueJournal>(original)?.state
+        assert state.sealed.len() == 1
+        assert state.devbench_sha256 == std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read("/proc/self/exe")?))
+        // Both journals have valid checksums. Neither proves the same CLI measured the sealed block.
+        for digest in [text_digest("different DevBench build"), ""] {
+            state.devbench_sha256 = digest.clone()
+            if digest.is_empty() { state.version = 1 }
+            checkpoint(journal, state)?
+            let saved = std.sys.Fs.read_text(journal)?
+            let .Err(e) = try fake_queue(paths, true, mut trace) else { fail runtime_err("Expected binary mismatch") }
+            assert e.message.contains("DevBench executable") && trace.starts.len() == 6
+            assert std.sys.Fs.read_text(journal)? == saved && can_bench("", false)
+        }
+        fixture_file(journal, original)?
+        assert fake_queue(paths, true, mut trace)? == journal && trace.starts.len() == 14
+    } }
+}
+
+test "queue keeps the block error when its receipt also fails and never seals without evidence" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        // Stock arms need no build receipt, so this first fails while saving the result.
+        fixture_file("$root/plan.json", r#"{"version":1,"max_sessions":4,"jobs":[
+            {"a":"stock","b":"stock","locations":"desert_center"}]}"#)?
+        let evidence = "$root/state/evidence"
+        rename_runner_path(evidence, "$root/parked")?
+        fixture_file(evidence, "blocked")?
+        let trace = QueueTrace { interrupt: 1 }
+        let .Err(both) = try fake_queue(paths, false, mut trace) else { fail runtime_err("Expected dual failure") }
+        assert both.kind == "RuntimeError" && both.message.contains("injected interruption")
+        assert both.message.contains("Unsafe DevBench state directory") && both.message.contains(evidence)
+        let journal = "$root/state/queues/bench/journal.json"
+        let saved = std.sys.Fs.read_text(journal)?
+        assert std.json.decode<QueueJournal>(saved)?.state.sealed.is_empty() && trace.stops == 1
+        let .Err(write) = try fake_queue(paths, true, mut trace) else { fail runtime_err("Expected receipt failure") }
+        assert write.kind == "ValueError" && write.message.contains(evidence) && trace.stops == 5
+        assert std.sys.Fs.read_text(journal)? == saved && can_bench("", false)
+        std.sys.Fs.remove(evidence)?
+        rename_runner_path("$root/parked", evidence)?
+        assert fake_queue(paths, true, mut trace)? == journal && trace.stops == 9
+    } }
+}
+
+test "queue name stays free if the first checkpoint fails" {
+    provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Env.Test.set("NVR_BENCH_LOCK", "$root/lock")
+        let paths = queue_fixture(root)?
+        let dir = "$root/state/queues/bench"
+        let result = try create_queue(paths.state_root, "bench", { path =>
+            try {
+                fixture_file(path, "partial journal")?
+                assert host_stat(dir)?.exists == 0
+                fail io_err("injected checkpoint failure")
+            }
+        })
+        let .Err(e) = result else { fail runtime_err("Expected checkpoint failure") }
+        assert e.message == "injected checkpoint failure" && list_strict("$root/state/queues")?.is_empty()
+        let trace = QueueTrace {}
+        assert fake_queue(paths, false, mut trace)? == "$dir/journal.json"
+        assert trace.starts.len() == 12 && can_bench("", false)
+    } }
+}
+
 test "queue refuses a stale timing window and tears down before the next arm" {
     provide { std.sys.Host, HostBridge } { provide { std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?

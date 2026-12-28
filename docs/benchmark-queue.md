@@ -77,6 +77,11 @@ between blocks. Each block repeats preflight and uses the ordinary timing
 guards, cleanup, protected-file checks and evidence writer. A busy lock stops
 the worker before it creates queue state.
 
+DevBench writes the first checkpoint in a private staging directory and
+renames it to the queue name before launching a session. If the first write
+fails, fix the storage problem and start again with the same name. If the
+queue already has a journal, use `--resume`.
+
 After an interruption, check `"$DB" session status`. If an interrupted session
 still owns the prefix, use `"$DB" session stop` and resolve any cleanup or
 integrity error. Then run the same plan with `--resume`.
@@ -86,12 +91,19 @@ integrity error. Then run the same plan with `--resume`.
 ```
 
 On resume the worker compares the parsed plan, including job order and budget,
-and checks the measurement inputs. These include the location catalog, game
-executable, save contents, High preset, profiler, companion, staged build
-receipts and their tree digests, and the copied runtime files for `live-v31`
-when used. A changed input, invalid checkpoint or missing or altered sealed
-artifact stops the queue before any new session. Use a fresh name for changed
-inputs. Keep machine conditions and driver settings consistent across runs.
+and checks the measurement inputs. Journal version 2 records the SHA-256 of
+the running DevBench executable in `.state.devbench_sha256`. Resume requires
+identical executable bytes, even if a rebuild kept the same version number.
+Version 1 journals lack that digest, so this release requires a fresh queue
+name for those plans. The plan format remains version 1 and existing block
+receipts can still be verified.
+
+Other inputs include the location catalog, game executable, save contents,
+High preset, profiler, companion, staged build receipts and their tree digests,
+and the copied runtime files for `live-v31` when used. A changed input, invalid
+checkpoint or missing or altered sealed artifact stops the queue before any
+new session. Use a fresh name for changed inputs. Keep machine conditions and
+driver settings consistent across runs.
 
 ## Inspect the results
 
@@ -122,3 +134,7 @@ attempt that wrote a summary just before interruption is ignored until sealed.
 Partial attempts remain for diagnosis. A completed queue can be resumed to
 recheck its evidence without launching any sessions. Compare each block
 separately. The queue never merges timings across attempts.
+
+If a block fails and DevBench cannot save its failure receipt, the CLI
+reports both errors. Fix the storage problem before resuming. A block
+without a verified receipt always runs again from its first A.
