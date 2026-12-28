@@ -1195,8 +1195,16 @@ priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInf
     let audio = AudioSinkGuard.new(session.id)?
     audio.module_id = session.sink_module_id
     audio.default_sink = session.default_sink.clone()
-    SessionRuntime.audio_stop(mut audio) catch { e => errors.push("$e") }
-    if errors.is_empty() {
+    let scopes_stopped = errors.is_empty()
+    // stop_with clears ownership only after checking that the private
+    // sink is gone. A later change of the desktop default still invalidates
+    // the run but must not strand the prefix or force a device switch.
+    let audio_gone = true
+    SessionRuntime.audio_stop(mut audio) catch { e => {
+        audio_gone = session.sink_module_id.is_some() && audio.module_id.is_none()
+        errors.push("$e")
+    } }
+    if scopes_stopped && audio_gone {
         remove_session_files(session, manager.paths) catch { e => errors.push("$e") }
     }
     if session.integrity is .Some(snapshot) {
