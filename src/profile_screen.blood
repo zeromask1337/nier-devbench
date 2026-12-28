@@ -1,0 +1,53 @@
+namespace devbench
+
+// A diagnostic replay has no measured presentation range, FPS or counter attribution.
+@derive(std.Json)
+priv struct DiagnosticRow {
+    location: str
+    motion: str
+    tag: str
+    build: str
+    session: str
+    profile: ProfileAnalysis
+    @std.Json(omit_empty) capture: Option<str> = .None
+}
+
+priv const BURST_FRAMES: i64 = 24
+
+// A profile-only sweep has no FPS sample to check the swapchain. Require
+// the layer's matching presents instead of the offline reader's defaults.
+priv fn validate_screen_burst(data: ProfileData, tag: str, draws: bool) fails { DevError } {
+    let count = BURST_FRAMES.to_u64()
+    let first = profile_field(data.meta, "first_frame") ?? fail runtime_err("Missing first frame for $tag")
+    if first > std.u64.MAX - count || profile_field(data.meta, "frames") != .Some(count) ||
+        profile_field(data.meta, "requested_frames") != .Some(count) || data.frames.len() != count ||
+        (data.meta.get("tag") ?? .Null).as_str() != .Some(tag.clone()) {
+        fail runtime_err("Missing or mismatched profile frames for $tag")
+    }
+    if draws && profile_field(data.meta, "profile_draws") != .Some(1) {
+        fail runtime_err("Missing requested draw profiling for $tag")
+    }
+    for i in 0..count {
+        let row = data.frames[i]
+        if row.frame != first + i || (row.result != 0 && row.result != 1000001003) ||
+            row.swap_w != FRAME_WIDTH || row.swap_h != FRAME_HEIGHT ||
+            row.mono_ns == 0 || (i > 0 && row.mono_ns <= data.frames[i - 1].mono_ns) {
+            fail runtime_err("Expected consecutive successful 1440p presents for $tag")
+        }
+    }
+}
+
+priv fn validate_screen_summary(summary: RunSummary) fails { DevError } {
+    let count = summary.diagnostics.len()
+    let expected = (summary.phase_timing.plan.get("profile_bursts") ?? .Null).as_u64()
+    if count == 0 || expected != .Some(count) || !summary.results.is_empty() || summary.gpu_guard.len() != count {
+        fail runtime_err("Expected one guarded diagnostic per motion and no FPS samples")
+    }
+    for i in 0..count {
+        let gate = summary.gpu_guard[i]
+        if gate.profile != .Some(summary.diagnostics[i].tag.clone()) || gate.attempts.is_empty() ||
+            !gate.attempts[gate.attempts.len() - 1].ok || !summary.diagnostics[i].profile.valid {
+            fail runtime_err("Incomplete diagnostic profile")
+        }
+    }
+}
