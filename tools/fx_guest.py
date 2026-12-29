@@ -8,6 +8,16 @@ import re
 import shutil
 import subprocess as sp
 import tempfile
+import sys
+
+
+def error(kind, _value, traceback):
+    while traceback.tb_next:
+        traceback = traceback.tb_next
+    print(f"guest {kind.__name__} at line {traceback.tb_lineno}")
+
+
+sys.excepthook = error
 
 share = Path("/home/steamos/MacShare")
 home = Path("/home/steamos")
@@ -42,6 +52,16 @@ run = sp.run([*cli, *args], text=True, capture_output=True)
 ids = re.findall(r"^DevBench evidence ([0-9a-f]{64})$", run.stderr, re.M)
 if run.returncode or len(ids) != 1:
     # Never relay session logs, the Steam environment or arbitrary child output.
+    for reason in ("Guest busy", "Expected", "Missing", "FX", "Cannot", "Invalid", "Unsafe", "Failed", "No "):
+        if "devbench: " + reason in run.stderr:
+            # Only select known messages, never print arbitrary child text.
+            for message in ("Guest busy", "FX companion", "FX game service", "FX slot", "Expected title",
+                            "No matching FX", "Guest busy during warmup", "FX Steam", "Missing FX", "Cannot acquire",
+                            "FX guard", "Missing or unsafe evidence", "Invalid FX telemetry", "Expected 1440p"):
+                if message in run.stderr:
+                    reason = message
+            print("guest benchmark: " + reason.strip())
+            break
     raise SystemExit("Guest benchmark failed")
 receipt, = ids
 verified = sp.run([*cli, "verify", receipt, "--command", args[0]], timeout=60,

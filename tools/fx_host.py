@@ -224,7 +224,9 @@ class Machine:
                 os.replace(pending.name, target)
             time.sleep(.5)
         receipt = self.remote.stdout.read().strip()
-        require(self.remote.returncode == 0, f"FX guest failed (status {self.remote.returncode}, post-run observation {published is not None})")
+        if self.remote.returncode:
+            detail = receipt.decode() if re.fullmatch(rb"guest [A-Za-z0-9 :]{1,60}", receipt) else "no diagnostic"
+            raise RuntimeError(f"FX guest failed (status {self.remote.returncode}, {detail})")
         require(re.fullmatch(rb"[0-9a-f]{64}", receipt) and published is not None, "Missing FX receipt or observation")
         require(not any(log_events(self.log).values()), "Critical FX VM log event")
         return receipt.decode(), published
