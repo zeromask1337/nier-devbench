@@ -72,6 +72,8 @@ priv enum AnalysisCommand {
         src: str
         @cli.Command(positional: true) directory: str
     }
+    /// Convert a lossless profiler PPM readback to PNG
+    Capture { @cli.Command(positional: true) path: str, out: str }
     /// Analyze a saved profiler burst
     Profile {
         @cli.Command(positional: true) path: str
@@ -421,6 +423,12 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str) -> str
                 copy_regular("$root/$name", "$dir/$name")?
             }
             legacy_reader(src, "analyze", [dir.clone()])?
+        },
+        .Capture { path, out } => {
+            if std.sys.Fs.exists(out) catch { e => fail io_to_dev(e) } {
+                fail value_err("Capture output already exists: $out")
+            }
+            ppm_to_png(path, out)?
         },
         .Profile { path, tag, require_layout, require_fs, require_color_extent } => {
             let target = profile_target(require_layout, require_fs, require_color_extent)?

@@ -22,6 +22,14 @@ recorded() {
     [[ -f ${NVR_DEVBENCH_STATE_ROOT:-$HOME/.local/state/nier-devbench}/evidence/$id.json ]]
     "$cli" verify "$id" --command "$1" > "$1.verified"
 }
+printf 'P6\n1 1\n255\nabc' > frame.ppm
+recorded analyze capture frame.ppm --out frame.png
+grep -q 'frame.png' analyze.verified
+printf 'changed' >frame.png
+if "$cli" verify "$(awk '/^DevBench evidence / {print $3}' receipt)" --command analyze 2>/dev/null; then
+    echo 'Verification accepted a changed PNG' >&2
+    exit 1
+fi
 png=$base/assets/nier-devbench.png
 recorded diff "$png" "$png" --metrics-only --out metrics
 [[ -s metrics/comparison.json && $(find metrics -type f) == metrics/comparison.json ]]
@@ -41,4 +49,4 @@ recorded compare run --strict
 grep -q '+20.00%' compare.out
 recorded report run
 grep -q '+20.00%' "$(cat report.out)"
-echo 'Offline help, metrics, counters, comparison, HTML and four verified receipts passed'
+echo 'Offline help, PNG conversion, metrics, counters, comparison, HTML and five verified receipts passed'

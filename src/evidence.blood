@@ -238,6 +238,7 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
         },
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } =>
             record_artifact(mut record, output)?,
+        .Analyze(.Capture { .. }) => record_artifact(mut record, output)?,
         .Analyze(.Spirv { path, sha256 }) => {
             record.artifacts.insert(expand_home(path, home), to_lower_ascii(sha256))
             verify_artifacts(record)?

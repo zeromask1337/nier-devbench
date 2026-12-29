@@ -432,6 +432,18 @@ test "cli diff and report dispatch" {
     } }
 }
 
+test "cli converts a saved profiler readback without replacing existing files" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        provide { std.sys.MemFs } {
+            let args: Vec<str> = ["analyze", "capture", "/frame.ppm", "--out", "/frame.png"]
+            std.sys.write_text("/frame.ppm", "P6\n1 1\n255\nabc")?
+            assert dispatch(parse_command(args)?)? == "/frame.png"
+            assert std.bytes.load_u32_le(visual_load("/frame.png")?.pixels, 0) == 0xff636261
+            assert (try dispatch(parse_command(args)?)).is_err()
+        }
+    } }
+}
+
 test "cli analyze dispatch across saved bursts logs and frames" {
     provide { std.Unsafe } { provide { DevbenchRuntime } {
         provide { std.sys.MemFs } {
