@@ -32,7 +32,9 @@ host key file private and bind both forwards to loopback. On exit the script
 stops its user service, requests shutdown, terminates its VM and helper
 groups if necessary, and removes the clone. The output stays in an ignored
 `build/fx-result.*` directory. Command receipts are verified on the machine
-that produced them. Guest receipts disappear with the VM.
+that produced them. The original guest state disappears with the VM.
+The [managed backend test](#managed-guest-backend) also saves copies of
+the verified guest receipts.
 
 **Pass the bundled layer explicitly.** With only the clone as an explicit
 disk, the initramfs reported bare Frame userspace. Only Freedreno was
@@ -182,12 +184,55 @@ and `--metrics-only`. The exploratory comparison covered 2560×1440 with
 zero maximum channel delta and zero RGB RMSE. The harness verifies each
 receipt's command, arguments and status before accepting its output.
 
-- Phase 3 should reuse the guest user session and Steam client, preserve
-  the prefix boundary, and gate input on game PID, focus and title state.
-  Avoid NVIDIA-specific readiness checks. Xvfb was present but a separate
-  trial stopped at 1600×900. Only the Gamescope route reached gameplay.
-- Phase 4 should own the VM, both loopback forwards, teardown and private
-  output directory. Set `DEVBENCH_IPC_PORT=17920` explicitly on both ends
-  so a stale active session cannot redirect IPC. Keep the master alive
-  through the last camera check. Verify guest receipts before shutdown.
-  The Mac can analyze the saved files after guest teardown.
+## Managed guest backend
+
+After the builds above, run `./tests/fx-smoke.sh --clone-only --backend`
+on macOS. This mode uses the same APFS, read-only layer, private share,
+SSH and teardown safeguards. The [managed test](../tests/fx-backend.py)
+uses the CLI for launch, title navigation and cleanup. It checks slot zero,
+Flooded City, camera control, a four-frame burst, lossless PNG conversion
+and a separate sweep with a 24-frame draw burst. It verifies the command
+receipts, checks that Steam and Gamescope survive both launches, and checks
+for leftover game units and prefixes. It copies receipts, command outputs,
+the PNG and sweep directory to the ignored private result directory.
+Verify in the guest before shutdown. The copies preserve guest paths and
+cannot be reverified in place on the Mac.
+
+The [guest CLI examples](../README.md#choosing-an-execution-backend) assume
+an already booted, logged-in clone. The backend never manages the VM.
+It always loads the companion and profiler, including for a plain
+`session start`, because the frame log identifies the process that owns the
+game window. Wine can create several windows with the same class and PID.
+Require the exact game title too. During cleanup restore the previous
+Gamescope base layer only if the override still points at 524220.
+A separate Xvfb trial stalled at 1600×900.
+
+For `--build fx-msaa`, the backend copies `nier.json` and `nier.so` into
+the session, verifies the relative manifest path and AArch64 ELF header,
+and checks the game process mapped the staged library. Receipts bind the
+two file digests. This is a guest distribution, with no renderer source
+or build qualification. The managed smoke runs stock only.
+
+### Guest checks and evidence
+
+Before launch and during guarded windows the guest checks for active
+compilers, a one-minute load average no higher than twice the number of
+logical CPUs, and at least 512 MiB of available memory. These are local
+screening thresholds. They do not measure host contention. Guest samples
+and warmup records contain no GPU clock, temperature, P-state or throttle
+readings. Optional `DEVBENCH_HOST_TELEMETRY` names a regular file at an
+absolute, symlink-free path in the guest. The caller must finish publishing
+it before the sweep or ABBA command completes. DevBench binds its digest
+as an attachment without interpreting it or changing the tier.
+
+The receipt and summary identify `fx-steamos`, `linux-arm64-venus-apple-m4`,
+`qualification_tier=exploratory`, `nvml_available=false` and `msaa_max=4`.
+Keep the Venus timestamp, deferred tiling and pipeline statistics caveats
+above in mind. The backend selector is recorded separately from the
+command-first `argv`. Queue journals bind the backend and executable.
+History excludes foreign receipts and never selects an FX release baseline.
+
+Phase 4 can manage the VM and both loopback forwards. Set
+`DEVBENCH_IPC_PORT=17920` explicitly on both ends and keep the SSH master
+alive through the last camera check. The Mac can analyze copied files
+after guest teardown.
