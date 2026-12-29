@@ -1,0 +1,60 @@
+namespace devbench
+
+priv fn prepare_nvidia(mut session: SessionInfo, opts: StartOptions, source: Option<str>, paths: RunnerPaths)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    for name in ["dxvk", "nvidia", "vessel"] {
+        let _ = state_dir(paths.state_root, ["cache", name.clone()])?
+    }
+    prepare_prefix(opts.high, paths)?
+    session.prefix_ready = true
+    save_session(session, paths)?
+    copy_game(session, paths)?
+    let work = session.work_dir.clone()
+    if source is .Some(src) {
+        let nvr_dir = "${paths.state_root}/sessions/${session.id}/nvr"
+        copy_runtime(src, nvr_dir, .None, .None, paths.live)?
+        if src != paths.live {
+            let stage = stage_record(session.build, paths)?
+            let record = load_record(stage.evidence, "build-nvr", paths)?
+            if tree_digest(nvr_dir, false)? != record.stage_sha256 {
+                fail runtime_err("Staged renderer changed during session preparation")
+            }
+        }
+        if fsr_needs_menu(opts.options) {
+            if opts.options.get_view("NIER_FSR") is .Some(mode) {
+                std.sys.write_text("$nvr_dir/fsr-mode.txt", mode.to_owned()) catch { e => fail io_to_dev(e) }
+            }
+        }
+    } else if session.highfps {
+        for item in FPS_FILES {
+            let leaf = std.path.file_name(item) ?? ""
+            copy_regular("${paths.live}/$item", "$work/$leaf")?
+        }
+    }
+}
+
+// Wire the live session under the root runtime together with the private display bindings.
+pub layer LiveSessionRuntime: SessionRuntime needs {
+    std.sys.ProcSys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
+    HostBridge, X11Api, WindowIO, CompanionReader
+} {
+    fn backend() -> Backend { .Nvidia }
+    fn preflight() fails { DevError } { check_benchmark_load()? }
+    fn workspace(mut session: SessionInfo, opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError } {
+        prepare_nvidia(mut session, opts, source, paths)?
+    }
+    fn command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) -> RunnerCommand fails { DevError } {
+        game_command(session, opts, paths)?
+    }
+    fn audio_start(mut audio: AudioSinkGuard) fails { DevError } { audio.start()? }
+    fn audio_stop(mut audio: AudioSinkGuard) fails { DevError } { audio.stop()? }
+    fn steam(paths: RunnerPaths) fails { DevError } { ensure_steam(paths)? }
+    fn stop_steam() fails { DevError } { stop_steam_scope()? }
+    fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError } { start_gamescope(mut session, paths)? }
+    fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError } { spawn_scope(session, "game", launch)? }
+    fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError } { bootstrap(mut session, opts)? }
+    fn stop(_session: SessionInfo, unit: str, child: u64) fails { DevError } {
+        if !scope_members(unit)?.is_empty() { stop_active_scope(unit)? }
+        reap_scope(child)?
+    }
+}

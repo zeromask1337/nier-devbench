@@ -10,14 +10,16 @@ priv struct SourceRecord {
     sha256: str
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 priv struct StageRecord {
+    @std.Json(omit_empty) layer_sha256: str = ""
     name: str
     evidence: str
 }
 
 @derive(std.Json)
 priv struct CommandRecord {
+    @std.Json(flatten) identity: Platform
     version: u64 = 1
     argv: Vec<str>
     cwd: str
@@ -29,6 +31,7 @@ priv struct CommandRecord {
     stages: Vec<StageRecord> = []
     stage_path: str = ""
     stage_sha256: str = ""
+    @std.Json(omit_empty) host_telemetry: Option<str> = .None
     artifacts: Map<str, str> = Map.new()
     output_sha256: str = ""
 }
@@ -121,10 +124,21 @@ priv fn check_record_files(id: str, record: CommandRecord, paths: RunnerPaths)
 priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let record = read_record(id, paths)?
+    check_platform(record.identity, backend_platform(paths.backend))?
     if record.version != 1 || record.argv.is_empty() || record.argv[0] != command || record.exit_code != 0 {
         fail runtime_err("Evidence $id does not show a successful $command")
     }
     check_record_files(id, record, paths)?
+    if runner_has(["sweep", "abba", "discover", "vvl"], command) {
+        for file in record.artifacts.keys_view() {
+            if file.ends_with("/summary.json") {
+                let json = read_evidence_text(file)?
+                if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
+                let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
+                check_platform(summary_platform(doc)?, record.identity)?
+            }
+        }
+    }
     if command == "build-nvr" {
         let path = record.stage_path
         let name = validate_stage_name(std.path.file_name(path) ?? "")?
@@ -138,6 +152,13 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
 
 priv fn stage_record(build: str, paths: RunnerPaths) -> StageRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if paths.backend == .Fx {
+        if build == "stock" { return StageRecord { name: build.clone(), evidence: "" } }
+        if build == "fx-msaa" {
+            return StageRecord { name: build.clone(), evidence: "", layer_sha256: fx_layer_digest("${paths.live}/build")? }
+        }
+        fail value_err("Expected stock or fx-msaa on FX SteamOS")
+    }
     if build == "stock" || build == "live-v31" { return StageRecord { name: build.clone(), evidence: "" } }
     let path = expand_home(build, paths.home)
     let name = validate_stage_name(std.path.file_name(path) ?? "")?
@@ -169,7 +190,7 @@ priv fn verified_record(id: str, command: str, src: Option<str>, build: Option<s
     }
     for stage in record.stages {
         let current = stage_record(stage.name, paths)?
-        if current.evidence != stage.evidence { fail runtime_err("Build changed since the run: ${stage.name}") }
+        if current != stage { fail runtime_err("Build changed since the run: ${stage.name}") }
         if build is .Some(wanted) && stage.name == wanted {
             matched = true
             if !stage.evidence.is_empty() {
@@ -194,7 +215,7 @@ priv fn verified_record(id: str, command: str, src: Option<str>, build: Option<s
 
 priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> CommandRecord
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
-    let record = CommandRecord { argv: argv.clone(), cwd: host_realpath(".")?, started_ns: std.time.wall_ns() }
+    let record = CommandRecord { identity: backend_platform(paths.backend), argv: argv.clone(), cwd: host_realpath(".")?, started_ns: std.time.wall_ns() }
     match cmd {
         .BuildNvr { src, .. } | .TestNvr { src, .. } | .Discover { src, .. } |
         .Analyze(.Discover { src, .. }) | .Analyze(.Paired { src, .. }) |
@@ -236,8 +257,21 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
             record.stage_path = output.clone()
             record.stage_sha256 = tree_digest(output, false)?
         },
-        .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } =>
-            record_artifact(mut record, output)?,
+        .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } => {
+            record_artifact(mut record, output)?
+            if record.identity.backend == "fx-steamos" && (cmd is .Sweep { .. } || cmd is .Abba { .. }) {
+                let json = profile_text(output)?
+                let summary = std.json.decode<RunSummary>(json) catch { e => fail json_to_dev(e) }
+                check_platform(summary.identity, record.identity)?
+                let dir = std.path.parent(output) ?? "."
+                for row in summary.results {
+                    if row.capture is .Some(image) { record_artifact(mut record, "$dir/$image")? }
+                }
+                for row in summary.diagnostics {
+                    if row.capture is .Some(image) { record_artifact(mut record, "$dir/$image")? }
+                }
+            }
+        },
         .Analyze(.Capture { .. }) => record_artifact(mut record, output)?,
         .Analyze(.Spirv { path, sha256 }) => {
             record.artifacts.insert(expand_home(path, home), to_lower_ascii(sha256))
@@ -272,7 +306,7 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     // create evidence that could be mistaken for an executed benchmark.
     // The queue records each abba independently, including failed attempts.
     if cmd is .Verify { .. } || cmd is .Queue { .. } || benchmark_preview(cmd) { return dispatch(cmd)? }
-    let paths = cli_paths()
+    let paths = cli_paths(SessionRuntime.backend())
     let record = begin_record(cmd, argv, paths)?
     let expected = if record.source is .Some(snapshot) { snapshot.sha256.clone() } else { "" }
     let cache = NvrCacheReport {}
@@ -286,7 +320,17 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
 }
 
 priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Result<str, DevError>, paths: RunnerPaths)
-    -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostBridge, std.sys.Stdio } fails { DevError } {
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, HostBridge, std.sys.Stdio } fails { DevError } {
+    if result.is_ok() && paths.backend == .Fx {
+        if (cmd is .Sweep { .. } || cmd is .Abba { .. }) && std.sys.Env.var("DEVBENCH_HOST_TELEMETRY") is .Some(path) {
+            if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Unsafe host telemetry attachment") }
+            record_artifact(mut record, path)?
+            record.host_telemetry = .Some(path.clone())
+        }
+        for stage in record.stages {
+            if stage_record(stage.name, paths)? != stage { fail runtime_err("FX layer changed during execution") }
+        }
+    }
     let output: view str = match result {
         .Ok(value) => { record_result(cmd, mut record, value, paths.home)?; value },
         .Err(e) => e.message,

@@ -582,6 +582,7 @@ priv fn ReportGallery.add(mut g: ReportGallery, folder: str, comp: std.json.Valu
 }
 
 priv struct ReportRun {
+    identity: Option<Platform> = .None
     rows: Vec<ReportRow>
     shaders: Vec<std.json.Value>
     gallery: ReportGallery
@@ -607,6 +608,12 @@ priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) ne
     let stem = name[0..name.len() - 5].clone()
     let fallback = if stem == "summary" || stem == "result" { report_name(folder) } else { stem.clone() }
     let root = folder == run.gallery.root && name == "summary.json"
+    if doc.get_view("results").is_some() {
+        let identity = summary_platform(doc)?
+        if run.identity is .Some(prior) { check_platform(identity, prior)? }
+        if identity.backend == "fx-steamos" && !run.issues.contains(FX_CAVEAT) { run.issues.push(FX_CAVEAT.clone()) }
+        run.identity = .Some(move identity)
+    }
     if root && report_get(doc, "command", "") == "abba" {
         // Only the root summary defines timing windows. Still collect visual,
         // discovery and audit artifacts from the rest of the directory.
@@ -862,7 +869,10 @@ priv fn report_write_page(file: std.sys.AtomicFile, mut run: ReportRun) needs { 
         }
         report_write(file, "</section>")?
     }
-    report_write(file, "\n<footer id=\"audit\"><h2><em>06</em>Environment &amp; integrity audit</h2>\n<p class=\"empty\">GPU clocks · P0 residency · throttle checks · protected paths</p>\n")?
+    let checks = if run.identity is .Some(identity) && identity.backend == "fx-steamos" {
+        "Guest load · available memory · compilers · protected paths"
+    } else { "GPU clocks · P0 residency · throttle checks · protected paths" }
+    report_write(file, "\n<footer id=\"audit\"><h2><em>06</em>Environment &amp; integrity audit</h2>\n<p class=\"empty\">$checks</p>\n")?
     report_write(file, if run.audits.is_empty() { REPORT_EMPTY } else { run.audits })?
     report_write(file, "</footer></main></body></html>")?
 }

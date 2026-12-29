@@ -1,0 +1,133 @@
+namespace devbench
+
+priv const FX_CAVEAT: str = "FX SteamOS on virtualized Apple M4 (Venus), no NVML, at most 4× MSAA, no pipeline statistics. Deferred tiling limits per-draw interpretation."
+
+@derive(Copy, Eq)
+pub enum Backend { Nvidia, Fx }
+
+priv fn backend_name(b: Backend) -> str {
+    match b { .Nvidia => "linux-nvidia", .Fx => "fx-steamos" }
+}
+
+// Absence of the entire identity is the original x86-64 receipt format.
+// A partial or contradictory FX identity must never fall back to that cohort.
+@derive(std.Json, Eq)
+priv struct Platform {
+    backend: str = "linux-nvidia"
+    platform: str = "linux-x86_64"
+    qualification_tier: str = "nvml"
+    @std.Json(omit_empty) nvml_available: Option<bool> = .None
+    @std.Json(omit_empty) msaa_max: Option<u64> = .None
+}
+
+priv fn backend_platform(b: Backend) -> Platform {
+    if b == .Fx {
+        return Platform { backend: backend_name(b), platform: "linux-arm64-venus-apple-m4",
+            qualification_tier: "exploratory", nvml_available: .Some(false), msaa_max: .Some(4) }
+    }
+    Platform {}
+}
+
+priv fn check_platform(actual: Platform, expected: Platform) fails { DevError } {
+    if actual != expected { fail value_err("Incompatible DevBench platform or qualification tier: ${actual.backend} vs ${expected.backend}") }
+}
+
+priv fn summary_platform(doc: std.json.Value) -> Platform fails { DevError } {
+    let fields = std.json.object()
+    for key in ["backend", "platform", "qualification_tier", "nvml_available", "msaa_max"] {
+        if doc.get_view(key) is .Some(value) { fields.push(key, value) }
+    }
+    let identity = std.json.decode<Platform>(fields.finish().encode()) catch { e => fail json_to_dev(e) }
+    let backend: Backend = if identity.backend == "fx-steamos" { .Fx } else { .Nvidia }
+    check_platform(identity, backend_platform(backend))?
+    for key in ["results", "diagnostics"] {
+        let .Some(rows) = doc.get_view(key) else { continue }
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { continue }
+            if row.get_view("backend") is .Some(tag) && tag.as_str() != .Some(identity.backend.clone()) {
+                fail value_err("Mixed backend rows in $key")
+            }
+        }
+    }
+    // Old runs have no guest probes. A stripped or swapped summary header
+    // must not turn a guest sample into a native baseline.
+    if doc.get_view("gpu_guard") is .Some(gates) {
+        for i in 0..gates.len() {
+            let .Some(gate) = gates.at_view(i) else { continue }
+            let .Some(attempts) = gate.get_view("attempts") else { continue }
+            for j in 0..attempts.len() {
+                let .Some(attempt) = attempts.at_view(j) else { continue }
+                for name in ["pre", "post"] {
+                    if attempt.get_view(name) is .Some(check) { check_probe_platform(check, backend)? }
+                }
+                if attempt.get_view("samples") is .Some(samples) {
+                    for k in 0..samples.len() {
+                        if samples.at_view(k) is .Some(check) { check_probe_platform(check, backend)? }
+                    }
+                }
+            }
+        }
+    }
+    identity
+}
+
+priv fn check_probe_platform(check: std.json.Value, backend: Backend) fails { DevError } {
+    if (backend == .Nvidia && check.get_view("guest").is_some()) ||
+        (backend == .Fx && check.get_view("sample").is_some()) {
+        fail value_err("Incompatible guest and NVML probes")
+    }
+}
+
+priv fn backend_args(args: Vec<str>, env: Option<str>, linux: bool, cpu: Option<std.os.CpuArch>, fx: bool)
+    -> (Backend, Vec<str>) fails { DevError } {
+    let requested = env.clone()
+    let skip = 0u64
+    if !args.is_empty() {
+        if args[0] == "--backend" {
+            requested = .Some(args.get(1) ?? fail value_err("Expected --backend linux-nvidia|fx-steamos"))
+            skip = 2
+        } else if args[0].starts_with("--backend=") {
+            requested = .Some(args[0][10..args[0].len()].clone())
+            skip = 1
+        }
+    }
+    let guest = linux && cpu == .Some(.Aarch64) && fx
+    let backend: Backend = if guest { .Fx } else { .Nvidia }
+    if requested is .Some(name) {
+        if name != "fx-steamos" && name != "linux-nvidia" { fail value_err("Unknown backend '$name'") }
+        if name != backend_name(backend) || (!guest && (!linux || cpu != .Some(.X86_64))) {
+            fail value_err("Backend '$name' is incompatible with this host")
+        }
+    }
+    (backend, args.slice(skip, args.len()))
+}
+
+// Keep recorded argv verbatim after the global selector. History applies
+// the same platform-specific default when replaying the parser.
+priv fn parse_backend_command(args: Vec<str>, backend: Backend) -> DevCommand fails { cli.Usage, DevError } {
+    if backend == .Fx && !args.is_empty() && args[0] == "session" &&
+        args.find_index({ s => s == "--build" || s.starts_with("--build=") }).is_none() {
+        let tokens = args.clone()
+        tokens.push("--build=stock")
+        return parse_command(tokens)?
+    }
+    parse_command(args)?
+}
+
+priv fn check_execution(cmd: DevCommand, backend: Backend) fails { DevError } {
+    if benchmark_preview(cmd) || cmd is .Queue { dry_run: true, .. } { return }
+    if backend == .Fx {
+        match cmd {
+            .BuildNvr { .. } | .TestNvr { .. } | .Vvl { .. } | .Session { vvl: true, .. } =>
+                fail value_err("FX supports stock and fx-msaa without the x86-64 build or validation tools"),
+            .Analyze(.Qualify { .. }) => fail value_err("FX exploratory evidence cannot qualify a release"),
+            _ => (),
+        }
+    } else if !std.os.linux() || std.os.host_arch_raw() != .Some(.X86_64) {
+        match cmd {
+            .Session { .. } | .Sweep { .. } | .Abba { .. } | .Queue { .. } | .Discover { .. } | .Vvl { .. } =>
+                fail value_err("Managed execution requires Linux x86-64 NVIDIA or an FX SteamOS ARM64 guest"),
+            _ => (),
+        }
+    }
+}

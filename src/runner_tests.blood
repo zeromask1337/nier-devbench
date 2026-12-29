@@ -429,10 +429,18 @@ priv service SessionControl {
     fn block_stop()
 }
 
-priv layer ScriptedSession: SessionRuntime, SessionControl {
+priv layer ScriptedSession: SessionRuntime, SessionControl needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge } {
     let calls: std.sync.Shared<std.sync.Mutex<SessionTrace>> = std.sync.Shared.new_mutex<SessionTrace>(SessionTrace {})
     fn trace() -> SessionTrace { calls.with_mutex { mut c => c.clone() } }
     fn block_stop() { calls.with_mutex { mut c => c.fail_stop = true } }
+    fn backend() -> Backend { .Nvidia }
+    fn preflight() {}
+    fn workspace(mut session: SessionInfo, opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError } {
+        prepare_nvidia(mut session, opts, source, paths)?
+    }
+    fn command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) -> RunnerCommand fails { DevError } {
+        game_command(session, opts, paths)?
+    }
     fn audio_start(mut audio: AudioSinkGuard) { audio.module_id = .Some(7); audio.default_sink = .Some("hardware") }
     fn audio_stop(mut audio: AudioSinkGuard) fails { DevError } {
         calls.with_mutex { mut c => c.audio_stops += 1 }
@@ -449,7 +457,7 @@ priv layer ScriptedSession: SessionRuntime, SessionControl {
     fn navigate_game(mut _session: SessionInfo, _opts: BootstrapOptions) fails { DevError } {
         if calls.with_mutex({ mut c => c.games }) == 1 { fail timeout_err("First bootstrap timed out") }
     }
-    fn stop(unit: str, _child: u64) fails { DevError } {
+    fn stop(_session: SessionInfo, unit: str, _child: u64) fails { DevError } {
         calls.with_mutex { mut c =>
             c.stops.push(unit.clone())
             if c.fail_stop { fail runtime_err("Still running") }

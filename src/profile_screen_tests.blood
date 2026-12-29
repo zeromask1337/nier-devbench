@@ -179,7 +179,7 @@ test "profile only retains the strict competitor guard and its rejection record"
         for only in [true, false] {
             let plan = BenchmarkPlan { command: "sweep", builds: ["stock"], locations: [spec.id.clone()],
                 profile_only: only, profile: true, out: dir.clone() }
-            let summary = RunSummary { command: "sweep", profile_only: only, phase_timing: PhaseTiming.start(plan)? }
+            let summary = RunSummary { identity: Platform {}, command: "sweep", profile_only: only, phase_timing: PhaseTiming.start(plan)? }
             let .Err(error) = try run_window(ctx, held, plan, spec, "still", mut summary)
                 else { fail runtime_err("Expected guard rejection") }
             let role = if only { "profile" } else { "timing" }

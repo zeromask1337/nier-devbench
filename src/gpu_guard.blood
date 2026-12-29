@@ -164,10 +164,17 @@ priv fn check_benchmark_load() needs { std.sys.Fs, std.sys.Process, std.sys.Cloc
 pub struct GateSampleReport {
     ok: bool
     reasons: Vec<str>
-    sample: NvmlSample
+    @std.Json(omit_empty) sample: Option<NvmlSample> = .None
+    @std.Json(omit_empty) guest: Option<GuestSample> = .None
     competitors: Vec<PmonEntry>
     compilers: Vec<str>
     retryable: bool
+}
+
+priv fn GateSampleReport.timestamp(report: GateSampleReport) -> i64 {
+    if report.guest is .Some(g) { return g.mono_ns }
+    if report.sample is .Some(n) { return n.mono_ns }
+    0
 }
 
 pub fn validate_sample(sample: NvmlSample, competitors: Vec<PmonEntry> = [], compilers: Vec<str> = [])
@@ -182,7 +189,7 @@ pub fn validate_sample(sample: NvmlSample, competitors: Vec<PmonEntry> = [], com
     let retryable = !reasons.is_empty() && compilers.is_empty() &&
         competitors.find_index { entry => !desktop_competitor(entry.command) }.is_none()
     GateSampleReport {
-        ok: reasons.is_empty(), reasons, sample, competitors: competitors.clone(),
+        ok: reasons.is_empty(), reasons, sample: .Some(sample), competitors: competitors.clone(),
         compilers: compilers.clone(), retryable,
     }
 }
@@ -223,7 +230,7 @@ pub fn warmup_gpu(seconds: f64, sample_interval_s: f64 = 0.5) -> WarmupReport
     let duration = std.f64.ceil(seconds * 1.0e9).to_u64()
     let interval = std.f64.ceil(std.num.min(seconds, sample_interval_s) * 1.0e9).to_u64()
     let start = std.sys.Clock.now()
-    let first = GpuProbe.sample(false)?.sample
+    let first = GpuProbe.sample(false)?.sample ?? fail runtime_err("Missing NVML warmup sample")
     let report = WarmupReport {
         requested_s: seconds, elapsed_s: 0.0, samples: 1,
         start_core_mhz: first.core_mhz, end_core_mhz: first.core_mhz,
@@ -237,7 +244,7 @@ pub fn warmup_gpu(seconds: f64, sample_interval_s: f64 = 0.5) -> WarmupReport
     let elapsed = std.sys.Clock.now() - start
     while elapsed < duration {
         std.sys.Clock.sleep(std.time.nanos(std.num.min(interval, duration - elapsed)))
-        let current = GpuProbe.sample(false)?.sample
+        let current = GpuProbe.sample(false)?.sample ?? fail runtime_err("Missing NVML warmup sample")
         report.samples += 1
         report.min_core_mhz = std.num.min(report.min_core_mhz, current.core_mhz)
         report.max_core_mhz = std.num.max(report.max_core_mhz, current.core_mhz)
@@ -281,7 +288,8 @@ pub layer LiveGpuProbe(move state: GpuDevice): GpuProbe
 pub struct GatePre {
     ok: bool
     reasons: Vec<str>
-    sample: NvmlSample
+    @std.Json(omit_empty) sample: Option<NvmlSample> = .None
+    @std.Json(omit_empty) guest: Option<GuestSample> = .None
     competitors: Vec<PmonEntry>
     compilers: Vec<str>
     retryable: bool
@@ -295,6 +303,19 @@ pub struct GateAttempt {
     @std.Json(omit_empty) samples: Vec<GateSampleReport> = []
     @std.Json(omit_empty) post: Option<GateSampleReport> = .None
     @std.Json(omit_empty) retryable: Option<bool> = .None
+}
+
+priv fn gate_matches(attempt: GateAttempt, backend: Backend) -> bool {
+    let guest = backend == .Fx
+    if attempt.pre.guest.is_some() != guest || attempt.pre.sample.is_some() == guest { return false }
+    if attempt.post is .Some(post) && (post.guest.is_some() != guest || post.sample.is_some() == guest) { return false }
+    for sample in attempt.samples {
+        if sample.guest.is_some() != guest || sample.sample.is_some() == guest { return false }
+    }
+    for sample in attempt.pre.history {
+        if sample.guest.is_some() != guest || sample.sample.is_some() == guest { return false }
+    }
+    true
 }
 
 pub struct GateWindow<T> {
@@ -400,8 +421,8 @@ pub fn GpuGate.pre_window(g: GpuGate, mut phases: PhaseTiming) -> GatePre
         let report = phases.during("guard_pre") { => GpuProbe.sample(true)? }?
         if !report.retryable || attempt == g.retries {
             history.push(report.clone())
-            let GateSampleReport { ok, reasons, sample, competitors, compilers, retryable } = move report
-            return GatePre { ok, reasons, sample, competitors, compilers, retryable, history }
+            let GateSampleReport { ok, reasons, sample, guest, competitors, compilers, retryable } = move report
+            return GatePre { ok, reasons, sample, guest, competitors, compilers, retryable, history }
         }
         history.push(move report)
         attempt += 1
@@ -492,7 +513,7 @@ pub fn TimingReservation.run_window<T>(lease: TimingReservation, mut phases: Pha
         samples.append_move(slow?)
         let final_fast = boundary ?? fail runtime_err("Missing boundary sample")
         samples.push(final_fast?)
-        samples.sort_by { a, b => a.sample.mono_ns.cmp(b.sample.mono_ns) }
+        samples.sort_by { a, b => a.timestamp().cmp(b.timestamp()) }
         let post = phases.during("guard_post") { => GpuProbe.sample(true)? }?
         let ok = post.ok
         let transient = post.ok || post.retryable

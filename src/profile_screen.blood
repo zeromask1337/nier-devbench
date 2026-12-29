@@ -3,6 +3,7 @@ namespace devbench
 // A diagnostic replay has no measured presentation range, FPS or counter attribution.
 @derive(std.Json)
 priv struct DiagnosticRow {
+    @std.Json(omit_empty) backend: str = ""
     location: str
     motion: str
     tag: str

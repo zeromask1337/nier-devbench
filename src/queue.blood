@@ -106,6 +106,7 @@ priv struct QueueSeal {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct QueueState {
+    backend: str = "linux-nvidia"
     version: u64
     plan_sha256: str
     inputs_sha256: str
@@ -152,6 +153,7 @@ priv fn load_checkpoint(path: str, expected: QueueState, blocks: u64) -> QueueSt
     }
     if saved.sha256 != text_digest(std.json.encode(saved.state)) || saved.state.version != expected.version ||
         saved.state.sealed.len() > blocks { fail runtime_err("Invalid queue checkpoint $path") }
+    if saved.state.backend != expected.backend { fail runtime_err("Queue backend changed") }
     if saved.state.devbench_sha256 != expected.devbench_sha256 {
         fail runtime_err("DevBench executable changed. Use the original binary or a new queue name.")
     }
@@ -176,7 +178,13 @@ priv fn queue_inputs(plan: QueuePlan, paths: RunnerPaths, catalog_hash: str) -> 
         "${paths.project}/layers/devbench_prof.json"]
     let proxy = resolve_companion(.Auto, paths)? ?? fail value_err("Missing benchmark companion")
     files.push(move proxy)
-    for name in ["Graphic.ini", "SystemData.dat", "GameData.dat"] { files.push("${paths.lab}/opts/high/$name") }
+    if paths.backend == .Fx {
+        if stages.contains("fx-msaa") {
+            for name in ["nier.json", "nier.so"] { files.push("${paths.live}/build/$name") }
+        }
+    } else {
+        for name in ["Graphic.ini", "SystemData.dat", "GameData.dat"] { files.push("${paths.lab}/opts/high/$name") }
+    }
     if stages.contains("live-v31") {
         for name in RUNTIME_FILES { files.push("${paths.live}/$name") }
         for name in FPS_FILES { files.push("${paths.live}/$name") }
@@ -186,12 +194,12 @@ priv fn queue_inputs(plan: QueuePlan, paths: RunnerPaths, catalog_hash: str) -> 
     text_digest(std.json.encode(hashes))
 }
 
-priv fn queue_gate_ok(gate: GateEvidence, tag: str, profile: bool) -> bool {
+priv fn queue_gate_ok(gate: GateEvidence, tag: str, profile: bool, backend: Backend) -> bool {
     if gate.attempts.is_empty() || gate.profile.is_some() != profile || gate.tag.is_some() == profile { return false }
     if (gate.profile ?? gate.tag ?? "") != tag { return false }
     let last = gate.attempts[gate.attempts.len() - 1]
     let .Some(post) = last.post else { return false }
-    if !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
+    if !gate_matches(last, backend) || !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
     for sample in last.samples { if !sample.ok { return false } }
     true
 }
@@ -212,16 +220,18 @@ priv fn validate_queue_times(summary: RunSummary, first: u64, start: i64, stop: 
 // The benchmark writer emits one timing gate, then an optional profile gate,
 // for each row in arm/location/motion order. A successful process alone is
 // insufficient if the expected independent sessions or windows are missing.
-priv fn validate_queue_block(block: BenchmarkPlan, output: str) -> Vec<str>
+priv fn validate_queue_block(block: BenchmarkPlan, output: str, backend: Backend) -> Vec<str>
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let bad = runtime_err("Incomplete or incompatible A/B/B/A block at ${block.out}")
     if output != "${block.out}/summary.json" { fail bad }
     let contents = read_evidence_text(output)?
     let summary = std.json.decode<RunSummary>(contents) catch { e => fail json_to_dev(e) }
+    check_platform(summary.identity, backend_platform(backend))?
+    let warmups = if backend == .Fx { summary.guest_warmup.len() } else { summary.warmup.len() }
     let rows = 4 * block.locations.len() * block.motions.len()
     if summary.command != "abba" || summary.integrity.len() != 4 || summary.results.len() != rows ||
         summary.gpu_guard.len() != rows * (if block.profile { 2 } else { 1 }) ||
-        summary.warmup.len() != (if block.warmup > 0.0 { 4 } else { 0 }) { fail bad }
+        warmups != (if block.warmup > 0.0 { 4 } else { 0 }) { fail bad }
     let sessions = Vec.new<str>()
     let files = Vec.new<str>()
     let index = 0u64
@@ -229,7 +239,10 @@ priv fn validate_queue_block(block: BenchmarkPlan, output: str) -> Vec<str>
     for arm in 0..4u64 {
         let check = summary.integrity[arm]
         if check.protected_paths != "verified" || check.session.is_empty() || sessions.contains(check.session) { fail bad }
-        if block.warmup > 0.0 && summary.warmup[arm].requested_s != block.warmup { fail bad }
+        if block.warmup > 0.0 {
+            let requested = if backend == .Fx { summary.guest_warmup[arm].requested_s } else { summary.warmup[arm].requested_s }
+            if requested != block.warmup { fail bad }
+        }
         sessions.push(check.session.clone())
         for id in block.locations {
             for m in 0..block.motions.len() {
@@ -244,10 +257,10 @@ priv fn validate_queue_block(block: BenchmarkPlan, output: str) -> Vec<str>
                     if name != "$tag.png" { fail bad }
                     files.push("${block.out}/$name")
                 }
-                if !queue_gate_ok(summary.gpu_guard[gate], tag, false) { fail bad }
+                if !queue_gate_ok(summary.gpu_guard[gate], tag, false, backend) { fail bad }
                 gate += 1
                 if block.profile {
-                    if !queue_gate_ok(summary.gpu_guard[gate], tag, true) { fail bad }
+                    if !queue_gate_ok(summary.gpu_guard[gate], tag, true, backend) { fail bad }
                     gate += 1
                 }
                 index += 1
@@ -264,7 +277,7 @@ priv fn verify_block(id: str, argv: Vec<str>, block: BenchmarkPlan, paths: Runne
     if record.argv != argv || record.stages.len() != 2 || record.stages[0].name != block.builds[0] ||
         record.stages[1].name != block.builds[1] || !record.artifacts.contains(summary) ||
         record.output_sha256 != text_digest(summary) { fail runtime_err("Wrong evidence for queue block $id") }
-    for capture in validate_queue_block(block, summary)? {
+    for capture in validate_queue_block(block, summary, paths.backend)? {
         if !record.artifacts.contains(capture) { fail runtime_err("Missing capture in queue evidence $id") }
     }
 }
@@ -293,7 +306,7 @@ priv fn run_queue(name: str, path: str, resume: bool, dry_run: bool, paths: Runn
         std.sys.Process.self_path() catch { e => fail io_to_dev(e) }
     }
     let cli = std.sys.Fs.open(image, .Read) catch { e => fail io_to_dev(e) }
-    let state = QueueState { version: 2, devbench_sha256: digest_fd(move cli)?,
+    let state = QueueState { backend: backend_name(paths.backend), version: 2, devbench_sha256: digest_fd(move cli)?,
         plan_sha256: text_digest(std.json.encode(plan)), inputs_sha256: queue_inputs(plan, paths, catalog_hash)?, sealed: [] }
     if resume {
         state = load_checkpoint(journal, state, blocks)?
@@ -321,7 +334,7 @@ priv fn run_queue(name: str, path: str, resume: bool, dry_run: bool, paths: Runn
                 std.sys.Fs.create_dir_mode(out, 0o700) catch { e => fail io_to_dev(e) }
                 let result = try {
                     let output = execute(block, catalog, paths, timing)?
-                    for file in validate_queue_block(block, output)? {
+                    for file in validate_queue_block(block, output, paths.backend)? {
                         if !safe_absolute(file)? { fail value_err("Unsafe queue capture $file") }
                         record_artifact(mut record, file)?
                     }

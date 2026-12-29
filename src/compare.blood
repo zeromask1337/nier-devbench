@@ -413,6 +413,9 @@ priv fn CompareInputs.check_views(mut c: CompareInputs, split: bool) {
 priv fn compare_inputs(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
     label_a: str = "", label_b: str = "") -> CompareInputs fails { DevError } {
     let c = CompareInputs {}
+    let identity = summary_platform(doc_a)?
+    if doc_b is .Some(other) { check_platform(summary_platform(other)?, identity)? }
+    if identity.backend == "fx-steamos" { c.issues.push(FX_CAVEAT.clone()) }
     c.a.label = label_a.clone()
     c.b.label = label_b.clone()
     if doc_b is .Some(other) {
