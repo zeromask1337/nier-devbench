@@ -10,37 +10,56 @@ vm='/Applications/FX Steam Launcher.app/Contents/MacOS/steamac-vm'
 layer='/Applications/FX Steam Launcher.app/Contents/Resources/steamac-layer.img'
 source_disk="$HOME/Library/Application Support/es.fxgam.steamac/steamos.img"
 [[ -x $vm && -f $layer && -f $source_disk && ! -L $source_disk && ! $source_disk -ef $layer ]]
+if pgrep -x steamac-vm >/dev/null 2>&1; then
+    echo 'Stop the running FX Steam Launcher before cloning steamos.img.' >&2
+    exit 1
+fi
 for tool in python3 sshpass ssh timeout; do command -v "$tool" >/dev/null; done
 tmp=$(mktemp -d /private/tmp/fx-smoke.XXXXXXXX)
 disk=$tmp/steamos-smoke.img
 share=$tmp/share
 control=$tmp/control
 pid=
+groups=()
 remote() { ssh -F /dev/null -S "$control" -o BatchMode=yes -o ProxyCommand=false steamos@127.0.0.1 "$@"; }
+capture_groups() {
+    local group existing
+    [[ -n $pid ]] || return 0
+    while read -r group; do
+        [[ -n $group ]] || continue
+        for existing in ${groups[@]+"${groups[@]}"}; do
+            [[ $existing == "$group" ]] && continue 2
+        done
+        groups+=("$group")
+    done < <(ps -axo pid=,ppid=,pgid= | awk -v vm="$pid" '$1 == vm || $2 == vm {if ($1 == $3) print $3}')
+}
 cleanup() {
     trap - EXIT
     trap '' INT TERM HUP
     set +eu
-    # FX starts gvproxy in its own process group. Capture only this VM's groups.
-    groups=()
-    if [[ -n $pid ]]; then
-        while read -r group; do groups+=("$group"); done < <(
-            ps -axo pid=,ppid=,pgid= | awk -v vm="$pid" '$1 == vm || $2 == vm {if ($1 == $3) print $3}')
-    fi
+    local graceful=0
+    capture_groups
     if [[ -S $control ]]; then
+        graceful=1
         remote 'timeout 5 systemctl --user stop fx-smoke; systemctl poweroff --no-block' </dev/null >/dev/null 2>&1
         ssh -F /dev/null -S "$control" -O exit steamos@127.0.0.1 >/dev/null 2>&1
     fi
     if [[ -n $pid ]]; then
-        for signal in TERM KILL; do
+        if (( graceful )); then
             for _ in {1..24}; do kill -0 "$pid" 2>/dev/null || break; sleep .25; done
-            kill -"$signal" "$pid" 2>/dev/null
-            for group in "${groups[@]}"; do kill -"$signal" -- "-$group" 2>/dev/null; done
-        done
+        fi
+        capture_groups
+        kill -TERM "$pid" 2>/dev/null
+        for group in "${groups[@]}"; do kill -TERM -- "-$group" 2>/dev/null; done
+        for _ in {1..24}; do kill -0 "$pid" 2>/dev/null || break; sleep .25; done
+        capture_groups
+        kill -KILL "$pid" 2>/dev/null
+        for group in "${groups[@]}"; do kill -KILL -- "-$group" 2>/dev/null; done
         wait "$pid" 2>/dev/null
     fi
     rm -rf -- "$tmp" || exit 1
     for group in "${groups[@]}"; do
+        for _ in {1..8}; do kill -0 -- "-$group" 2>/dev/null || break; sleep .25; done
         if kill -0 -- "-$group" 2>/dev/null; then
             echo "VM helper group $group still present" >&2
             exit 1
@@ -78,14 +97,16 @@ pid=$!
 echo "Booting private clone $tmp (pid $pid)"
 for _ in {1..45}; do
     kill -0 "$pid"
-    if SSHPASS=$password timeout 10 sshpass -e ssh -F /dev/null -M -S "$control" -fN \
+    capture_groups
+    if timeout 10 sshpass -d 3 ssh -F /dev/null -M -S "$control" -fN \
         -o ConnectTimeout=3 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
         -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \
         -o UserKnownHostsFile="$tmp/known_hosts" -o PreferredAuthentications=password \
-        -L 127.0.0.1:17920:127.0.0.1:17920 -p "$port" steamos@127.0.0.1 2>/dev/null; then break; fi
+        -L 127.0.0.1:17920:127.0.0.1:17920 -p "$port" steamos@127.0.0.1 3<<<"$password" 2>/dev/null; then break; fi
     sleep 1
 done
 unset password
+capture_groups
 [[ -S $control ]] || { echo 'SSH startup failed' >&2; exit 1; }
 remote 'timeout 285 bash -s' < tests/fx-guest.sh
 if grep -Eiq '(timestamp|counter).*heap.*(overflow|exhausted|full)' "$tmp/vm.log"; then

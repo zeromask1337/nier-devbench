@@ -66,6 +66,7 @@ def load_slot(pid):
     x = ctypes.CDLL("libX11.so.6")
     xt = ctypes.CDLL("libXtst.so.6")
     x.XOpenDisplay.restype = ctypes.c_void_p
+    x.XStringToKeysym.restype = ctypes.c_ulong
     display = ctypes.c_void_p(x.XOpenDisplay(b":1"))
     require(display.value, "No game display")
 

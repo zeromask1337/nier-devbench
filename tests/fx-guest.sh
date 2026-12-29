@@ -21,6 +21,7 @@ systemctl --user is-active gamescope-session.service
 # steam.pipe can predate the boot. Wait for the running client's own login.
 boot=$(date -d "@$(awk '/^btime / {print $2}' /proc/stat)" '+%F %T')
 logged_on() {
+    [[ -f "$steam/logs/connection_log.txt" ]] || return 1
     awk -v boot="$boot" 'substr($0,2,19) >= boot && /Logged On/ {ready=1} END{exit !ready}' "$steam/logs/connection_log.txt"
 }
 for _ in {1..45}; do logged_on && break; sleep 1; done
@@ -65,7 +66,7 @@ cp -a --reflink=auto "$steam/steamapps/compatdata/524220" prefix
 save="$root/prefix/pfx/drive_c/users/steamuser/Documents/My Games/NieR_Automata"
 [[ $(realpath "$save") == "$save" && -f $save/SlotData_0.dat ]]
 # This image's old menu settings crash even stock Proton at the title transition.
-if [[ $(sha256sum "$save/GameData.dat" | cut -d' ' -f1) == ac0ad6597b5a79e91f267c26e37843de88575cd5bb5dd2510b7a18932759911e ]]; then
+if [[ -f $save/GameData.dat && $(sha256sum "$save/GameData.dat" | cut -d' ' -f1) == ac0ad6597b5a79e91f267c26e37843de88575cd5bb5dd2510b7a18932759911e ]]; then
     echo "Regenerating known incompatible menu data in the private prefix"
     mv "$save/GameData.dat" "$root/old-GameData.dat"
 fi

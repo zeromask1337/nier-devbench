@@ -111,7 +111,11 @@ Both reported zero missing, skipped or residual ticks. The exact counts
 vary with scene activity. No counter exhaustion or device loss was
 observed at these sizes. This
 does not establish the maximum heap capacity. The analyzer's residual flag
-tracks missing queries. It does not prove a calibrated GPU clock.
+tracks missing queries. It does not prove a calibrated GPU clock. Apple M4
+TBDR/KosmicKrisp deferred-tiling semantics also limit per-draw `profile_draws`
+interpretability inside render passes, stock Proton only exercised 1× MSAA
+(M4 caps MSAA at 4× with no `pipelineStatisticsQuery`), and NVML is absent
+in the guest.
 
 ## C · Private stock game and companion
 
