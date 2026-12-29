@@ -49,7 +49,10 @@ binds its guest layer digest and has no renderer source qualification.
    private share at `/home/steamos/MacShare`. The SSH master uses an ephemeral
    port, private known-hosts file and pipe to `sshpass -d`. Its IPC forward
    binds 127.0.0.1:17920. The controller passes arguments as data through the
-   share and sets `DEVBENCH_IPC_PORT=17920` in the guest.
+   share and sets `DEVBENCH_IPC_PORT=17920` in the guest. The controller
+   waits for Steam login and allows up to 90 seconds for initial boot load
+   to pass the normal guest guard before starting the first session.
+   Session, warmup and measurement thresholds stay unchanged.
 3. After the last session stops, the guest requests a post-run observation.
    The Mac publishes `host-telemetry.json` by rename. The guest waits up to
    45 seconds, binds the digest via `DEVBENCH_HOST_TELEMETRY`, then verifies

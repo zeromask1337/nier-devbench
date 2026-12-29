@@ -25,12 +25,17 @@ test "guest guard records real load and memory only, without driver services" {
         fixture_file("/proc/loadavg", "3.9 1.0 0.1 0/1 22")?
         let sample = GpuProbe.sample(true)?
         assert sample.ok && sample.sample.is_none() && sample.guest.is_some()
+        provide { std.sys.Clock.Test } { await_guest_idle()? }
         let json = std.json.encode(sample)
         for key in ["pstate", "mhz", "throttle_mask", "temp_c", "power_w", "sample"] { assert !json.contains(key) }
         fixture_file("/proc/53/comm", "clang\n")?
         assert !GpuProbe.sample(false)?.ok && (try check_guest_load()).is_err()
         std.sys.Fs.remove("/proc/53/comm")?
         fixture_file("/proc/loadavg", "4.01")?
+        provide { std.sys.Clock.Test } {
+            let start = runner_ms()
+            assert (try await_guest_idle()).is_err() && runner_ms() - start == 90000
+        }
         assert GpuProbe.sample(false)?.reasons == ["load_1m"]
         fixture_file("/proc/meminfo", "MemAvailable: 2 kB")?
         assert GpuProbe.sample(true)?.reasons == ["load_1m", "available_kib"]

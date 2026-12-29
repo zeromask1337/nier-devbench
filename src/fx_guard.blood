@@ -55,6 +55,18 @@ priv fn check_guest_load() needs { std.sys.Fs } fails { DevError } {
     if !report.ok { fail runtime_err("Guest busy: ${std.json.encode(report)}") }
 }
 
+// SSH can accept connections in the middle of the SteamOS boot spike.
+// Wait only before starting the first session. Never retry a measured window.
+priv fn await_guest_idle() needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+    let start = runner_ms()
+    loop {
+        let report = probe_guest()?
+        if report.ok { return }
+        if runner_ms() - start >= 90000 { fail timeout_err("Guest busy after boot: ${std.json.encode(report)}") }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
 @derive(Copy, std.Json)
 priv struct GuestWarmup { requested_s: f64, elapsed_s: f64, samples: u64 }
 

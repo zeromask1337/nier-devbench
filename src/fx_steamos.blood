@@ -155,10 +155,15 @@ priv fn fx_service(session: SessionInfo, launch: RunnerCommand) -> Vec<str> fail
 }
 
 priv layer FxSessionRuntime: SessionRuntime needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, HostBridge, X11Api, std.Unsafe, WindowIO, CompanionReader
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, HostBridge, X11Api, std.Unsafe, WindowIO, CompanionReader
 } {
     fn backend() -> Backend { .Fx }
-    fn preflight() fails { DevError } { check_guest_load()? }
+    fn preflight() fails { DevError } {
+        if std.sys.Env.var("DEVBENCH_HOST_HANDSHAKE") == .Some("1") {
+            fx_steam()?
+            await_guest_idle()?
+        } else { check_guest_load()? }
+    }
     fn workspace(mut session: SessionInfo, _opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError } {
         prepare_fx_prefix(session, paths)?
         session.prefix_ready = true
