@@ -7,8 +7,9 @@ import platform
 import re
 import shutil
 import subprocess as sp
-import tempfile
 import sys
+import tempfile
+import time
 
 
 def error(kind, _value, traceback):
@@ -23,9 +24,16 @@ share = Path("/home/steamos/MacShare")
 home = Path("/home/steamos")
 os.umask(0o077)
 if (platform.machine() != "aarch64" or Path.home() != home
-        or not Path("/usr/lib/steamac/layer-release").is_file()
-        or sp.check_output(["findmnt", "-no", "FSTYPE", "--target", share]).strip() != b"virtiofs"):
-    raise SystemExit("Expected an FX SteamOS guest with the private share")
+        or not Path("/usr/lib/steamac/layer-release").is_file()):
+    raise SystemExit("Expected an FX SteamOS guest")
+# The SSH server can become ready before the virtio-fs mount.
+for _ in range(40):
+    if ((share / "request.json").is_file()
+            and sp.check_output(["findmnt", "-no", "FSTYPE", "--target", share]).strip() == b"virtiofs"):
+        break
+    time.sleep(.25)
+else:
+    raise SystemExit("Expected a private virtio-fs share")
 
 root = Path(tempfile.mkdtemp(dir=home, prefix="fx-run."))
 os.chdir(root)

@@ -1303,8 +1303,10 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             run_live_benchmark(plan, catalog, paths)?
         },
         .Compare { run_a, run_b, json, strict } => {
-            let (text, input) = compare_with_platform(run_a, run_b, json, if strict { .Strict } else { .AllowExploratory })?
-            if std.os.macos() && input == backend_platform(.Fx) { identity = controller_platform() }
+            let policy: ComparePolicy = if strict { .Strict } else { .AllowExploratory }
+            if !std.os.macos() { return compare_runs(run_a, run_b, json, policy)? }
+            let (text, input) = compare_with_platform(run_a, run_b, json, policy)?
+            if input == backend_platform(.Fx) { identity = controller_platform() }
             text
         },
         .BuildNvr { src, name, dxvk, dxvk_cache, no_ccache } => {

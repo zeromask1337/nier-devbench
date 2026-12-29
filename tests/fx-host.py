@@ -79,7 +79,7 @@ class HostTest(unittest.TestCase):
         machine.close()
         self.assertEqual(machine.groups, {40, 41})
         self.assertEqual(ps.call_count, 3)
-        self.assertEqual(machine.vm.wait.call_count, 3)
+        self.assertEqual(machine.vm.wait.call_count, 2)
         for group in (40, 41):
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 kill.assert_any_call(group, sig)
@@ -95,9 +95,22 @@ class HostTest(unittest.TestCase):
         machine.control.is_socket.return_value = True
         machine.control_command = Mock()
         machine.close()
-        self.assertEqual(machine.vm.wait.call_count, 4)
+        self.assertEqual(machine.vm.wait.call_count, 3)
         machine.control_command.assert_any_call(fx.USER, "systemctl poweroff --no-block")
         machine.control_command.assert_any_call("-O", "exit", fx.USER)
+
+    @patch.object(fx, "alive", return_value=False)
+    @patch.object(fx.os, "killpg")
+    def test_snapshot_failure_still_reaps_known_groups(self, kill, _):
+        machine = fx.Machine(self.root)
+        machine.groups.add(40)
+        machine.vm = Mock(pid=40)
+        machine.capture_groups = Mock(side_effect=OSError())
+        with self.assertRaises(RuntimeError):
+            machine.close()
+        kill.assert_any_call(40, signal.SIGTERM)
+        kill.assert_any_call(40, signal.SIGKILL)
+        machine.vm.wait.assert_called_with(timeout=3)
 
     @patch.object(fx.time, "sleep")
     @patch.object(fx, "alive", return_value=True)

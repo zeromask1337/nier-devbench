@@ -147,11 +147,14 @@ class Machine:
         self.groups = set()
 
     def capture_groups(self):
-        if self.vm.poll() is not None:
+        # sshpass creates a separate session for ssh. Remember its PGID
+        # too in case the control socket disappears during authentication.
+        parents = {child.pid for child in (self.vm, self.master) if child and child.poll() is None}
+        if not parents:
             return
         for line in output("/bin/ps", "-axo", "pid=,ppid=,pgid=").splitlines():
             pid, parent, group = map(int, line.split())
-            if (pid == self.vm.pid or parent == self.vm.pid) and pid == group:
+            if (pid == self.vm.pid or parent in parents) and pid == group:
                 self.groups.add(group)
 
     def start(self, disk):
@@ -234,40 +237,48 @@ class Machine:
     def close(self):
         if self.vm is None:
             return
-        try:
-            self.capture_groups()
-            if self.control.is_socket():
-                self.control_command(USER, "systemctl poweroff --no-block")
-                self.control_command("-O", "exit", USER)
-                try:
-                    self.vm.wait(timeout=6)
-                except sp.TimeoutExpired:
-                    pass
-        finally:
+        # A failed process snapshot or SSH shutdown must not skip the
+        # remaining signals, waits or clone removal. Fail the run afterwards.
+        errors = []
+
+        def attempt(operation, *args):
             try:
-                stop_child(self.remote)
-                stop_child(self.master)
-            finally:
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        self.capture_groups()
-                    finally:
-                        for group in self.groups:
-                            try:
-                                os.killpg(group, sig)
-                            except ProcessLookupError:
-                                pass
-                    try:
-                        self.vm.wait(timeout=6)
-                    except sp.TimeoutExpired:
-                        pass
-                self.vm.wait(timeout=3)
-                for _ in range(12):
-                    if not any(map(alive, self.groups)):
-                        break
-                    time.sleep(.25)
-                else:
-                    raise RuntimeError("FX helper group still present")
+                operation(*args)
+            except (OSError, sp.SubprocessError, ValueError) as error:
+                errors.append(type(error).__name__)
+
+        def wait_vm():
+            try:
+                self.vm.wait(timeout=6)
+            except sp.TimeoutExpired:
+                pass
+
+        attempt(self.capture_groups)
+        if self.control.is_socket():
+            self.control_command(USER, "systemctl poweroff --no-block")
+            self.control_command("-O", "exit", USER)
+            wait_vm()
+        attempt(stop_child, self.remote)
+        attempt(stop_child, self.master)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            attempt(self.capture_groups)
+            for group in self.groups:
+                try:
+                    os.killpg(group, sig)
+                except ProcessLookupError:
+                    pass
+                except OSError as error:
+                    errors.append(type(error).__name__)
+            if sig == signal.SIGTERM:
+                wait_vm()
+        self.vm.wait(timeout=3)
+        for _ in range(12):
+            if not any(map(alive, self.groups)):
+                break
+            time.sleep(.25)
+        else:
+            raise RuntimeError("FX helper group still present")
+        require(not errors, "FX teardown incomplete: " + ", ".join(errors))
 
 
 def main(out, bundle, args):
@@ -290,6 +301,7 @@ def main(out, bundle, args):
             shutil.copy(src, dest)
             require(hashlib.sha256(dest.read_bytes()).hexdigest() == digest, "Changed FX input")
         require(os.access(machine.share / "db/bin/devbench", os.X_OK), "Missing guest CLI")
+        regular(Path(__file__).with_name("fx_guest.py"))
         (machine.share / "request.json").write_text(json.dumps(dict(bundle=bundle, argv=args)))
         disk, source, clone = private_clone(tmp)
         try:
