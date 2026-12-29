@@ -2,7 +2,8 @@
 # Opt-in compatibility probe. Never accept disk, share or VM overrides.
 set +x
 set -euo pipefail
-[[ $# == 1 && $1 == --clone-only ]] || { echo "Usage: $0 --clone-only" >&2; exit 2; }
+[[ ${1:-} == --clone-only && ( $# == 1 || ( $# == 2 && $2 == --backend ) ) ]] ||
+    { echo "Usage: $0 --clone-only [--backend]" >&2; exit 2; }
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || exit 2
 cd "$(dirname "$0")/.."
 umask 077
@@ -21,6 +22,7 @@ share=$tmp/share
 control=$tmp/control
 pid=
 groups=()
+managed=${2:-}
 remote() { ssh -F /dev/null -S "$control" -o BatchMode=yes -o ProxyCommand=false steamos@127.0.0.1 "$@"; }
 capture_groups() {
     local group existing
@@ -41,7 +43,8 @@ cleanup() {
     capture_groups
     if [[ -S $control ]]; then
         graceful=1
-        remote 'timeout 5 systemctl --user stop fx-smoke; systemctl poweroff --no-block' </dev/null >/dev/null 2>&1
+        if [[ -z $managed ]]; then remote 'timeout 5 systemctl --user stop fx-smoke' </dev/null >/dev/null 2>&1; fi
+        remote 'systemctl poweroff --no-block' </dev/null >/dev/null 2>&1
         ssh -F /dev/null -S "$control" -O exit steamos@127.0.0.1 >/dev/null 2>&1
     fi
     if [[ -n $pid ]]; then
@@ -108,7 +111,11 @@ done
 unset password
 capture_groups
 [[ -S $control ]] || { echo 'SSH startup failed' >&2; exit 1; }
-remote 'timeout 285 bash -s' < tests/fx-guest.sh
+if [[ $# == 2 ]]; then
+    remote 'timeout 600 python3 -u -' < tests/fx-backend.py
+else
+    remote 'timeout 285 bash -s' < tests/fx-guest.sh
+fi
 if grep -Eiq '(timestamp|counter).*heap.*(overflow|exhausted|full)' "$tmp/vm.log"; then
     echo 'Timestamp heap exhaustion in VM console' >&2
     exit 1
@@ -116,4 +123,4 @@ fi
 out=$(mktemp -d "$PWD/build/fx-result.XXXXXXXX")
 cp -R "$share/result/." "$out/"
 echo "Private output $out"
-python3 -u tests/fx-probe.py host "$out"
+if [[ $# == 1 ]]; then python3 -u tests/fx-probe.py host "$out"; fi
