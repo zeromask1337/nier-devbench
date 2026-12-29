@@ -9,7 +9,7 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 ## Architecture
 
 - **Blood CLI and host services** (`package.blood`, `src/*.blood`, `bin/devbench`)
-  The CLI, isolated runner, GPU guard, renderer operations and analyzers build into a single Linux x86-64 executable. Blood uses the system libc directly for files, locks, timestamps and pipes. NVML, X11 and XTest are resolved on demand in `src/host_nvml.blood` and `src/host_x11.blood`. Offline commands need no GPU driver or display.
+  The Linux x86-64 executable includes the isolated runner, GPU guard, renderer operations and analyzers. The same CLI builds for offline use on macOS ARM64 and Linux ARM64. Blood uses the system libc directly for files, locks, timestamps and pipes. NVML, X11 and XTest are resolved on demand in `src/host_nvml.blood` and `src/host_x11.blood`. Offline commands need no GPU driver or display.
 - **[Companion IPC DLL](companion/README.md)** (`companion/core/src/*.blood`)
   Blood implements the Windows loader, XInput forwarding, IPC, numeric formatting, synchronization, engine calls and camera controls.
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 23 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
@@ -38,11 +38,54 @@ On Linux x86-64 the profiler
 uses LLVM and Clang for the idle lookup, then links with the system C driver,
 GNU ld and the GCC atomic support archive. The tested LLVM version is 23.1.5.
 The [Windows cross-build](companion/README.md) uses LLVM, Clang and MinGW-w64.
-The shader inspection command and its tests use `/usr/bin/spirv-val` and
-`/usr/bin/spirv-dis` from SPIRV-Tools.
-Builds use `flock`. Independent ABI tests use C++ clients. See the
+Shader inspection looks for SPIRV-Tools (`spirv-val` and `spirv-dis`) in
+`/usr/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then `PATH`.
+Builds use `flock` or Python 3's `fcntl.flock`. Independent ABI tests use C++ clients. See the
 [port and measurements](docs/blood-native.md) for the scope of the rewrite,
 validation limits and performance tradeoffs.
+
+### macOS ARM64 and the Linux ARM64 guest
+
+Install Xcode Command Line Tools, Python 3, Blood 0.0.24 and the locked package
+above. The full tests and guest build also use Homebrew Bash, LLVM and LLD 22,
+MinGW-w64, SPIRV-Tools and Zig (tested with 0.17.1). Keep `blood`, `zig` and
+`x86_64-w64-mingw32-gcc` on `PATH`. The scripts locate Homebrew Bash and the
+LLVM and LLD tools under `/opt/homebrew` or `/usr/local`.
+
+```bash
+export BLOOD_TOOLCHAIN=0.0.24
+./build.sh --cli-only
+./tests/offline.sh
+./companion/build.sh --check
+./build.sh --target linux-arm64
+```
+
+With no arguments, `./build.sh` builds the native CLI on macOS and all three
+components on Linux x86-64. The guest build leaves `bin/devbench` intact.
+It stages a self-contained directory at `build/linux-arm64/` with the following
+relative paths.
+
+- `bin/devbench` is an AArch64 glibc executable. Blood emits target objects
+  with Clang. [The link wrapper](tools/linux-arm64/clang) uses Zig's Linux
+  startup objects and libraries for the final link.
+- `layers/devbench_prof.so` and `layers/devbench_prof.json` stay together.
+  The layer uses a generic ARM64 CPU target and links the atomic helpers
+  statically. The only public symbol is `vkNegotiateLoaderLayerInterfaceVersion`.
+- `companion/build/xinput1_4.dll` is the Windows x64 proxy.
+- `config/locations.json` lets the CLI locate its project from any working directory.
+
+For just the layer, `./layers/build.sh --target linux-arm64` writes to
+`layers/build/linux-arm64/`. On Linux x86-64, `./layers/build.sh --target linux-x64`
+is the default and still publishes `layers/devbench_prof.so`.
+The guest build prepares binaries for testing. Live game control still requires
+the Linux x86-64 NVIDIA runner.
+
+State and evidence default to `$HOME/.local/state/nier-devbench`. To isolate
+an offline run, set `NVR_DEVBENCH_STATE_ROOT` to an absolute, normalized
+directory without symlink components. On macOS use `pwd -P` to resolve
+temporary paths. Keep the same setting when calling `verify`.
+
+### Build cache and Linux runner
 
 Unchanged builds verify the saved compiler outputs before reusing them.
 Keep [the shared build helper](tools/build-cache.sh) with the component
@@ -61,6 +104,7 @@ SRC="$HOME/Projects/nier-vulkan-renderer"
 ./build.sh
 
 # Test all three packages. Root tests alone do not include the two nested suites.
+export BLOOD_TOOLCHAIN=0.0.24
 blood check
 blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test --release
@@ -377,5 +421,5 @@ to establish the provenance of its inputs.
 
 ## Guardrails
 
-- Builds and benchmark sessions leave `/home/flippy/.local/share/Steam/steamapps/common/NieRAutomata/`, real Steam saves, `/home/flippy/.local/share/nier-vulkan-2.1`, and `/home/flippy/Projects/nier-vulkan-renderer` unchanged.
-- All persistent caches, warm prefixes, staged builds, and run outputs live under `/home/flippy/.local/state/nier-devbench/`.
+- Builds and benchmark sessions leave `$HOME/.local/share/Steam/steamapps/common/NieRAutomata/`, real Steam saves, `$HOME/.local/share/nier-vulkan-2.1`, and `$HOME/Projects/nier-vulkan-renderer` unchanged.
+- By default, persistent caches, warm prefixes, staged builds, and run outputs live under `$HOME/.local/state/nier-devbench/`.

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Blood 0.0.24 calls BLOOD_CC for both IR compilation and the executable
+# link. Keep LLVM for the former. Zig supplies the guest CRT, libc and LLD.
+set -euo pipefail
+case "$1" in
+    @*) ;; # Blood's link response file contains the compiled objects.
+    *) exec clang "$@" ;;
+esac
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --target=aarch64-unknown-linux-gnu|--ld-path=*) ;;
+        # Zig selects its own linker and does not accept these LLD options.
+        -Wl,--no-dependent-libraries|-Wl,--push-state|-Wl,--pop-state|\
+        -Wl,--icf=safe|-Wl,-z,nopack-relative-relocs) ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec zig cc -target aarch64-linux-gnu -pie "${args[@]}"
