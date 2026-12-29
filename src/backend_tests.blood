@@ -224,3 +224,41 @@ test "FX layer names require a nonempty ASCII word suffix" {
         }
     }
 }
+
+test "qualify dispatch keeps the guest backend even with native evidence paths" {
+    provide { std.sys.Host, HostBridge } {
+        let action = AnalysisCommand.Qualify { command: "sweep", controls: [], strict: false,
+            policy: QualificationPolicy { min_repeats: 2, max_fps_spread_pct: 3.0, max_p99_spread_ms: 1.0,
+                budget_ms: .None, require_scene: false } }
+        let .Err(error) = try analyze_saved(action, "/unused", .Fx) else { fail value_err("Qualified FX control") }
+        assert error.message.contains("Only NVIDIA")
+    }
+}
+
+test "queue rejects foreign warmups and probes hidden in an earlier attempt" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = host_realpath(tmp.path())?
+        let out = "$dir/summary.json"
+        let block = BenchmarkPlan { out: dir.clone(), command: "abba", builds: ["stock", "stock", "stock", "stock"],
+            arm_tags: ["a", "b", "b", "a"], locations: ["flooded_city"] }
+        let summary = RunSummary { identity: Platform {}, command: "abba" }
+        for i in 0..4u64 {
+            let session = SessionInfo { id: "session-$i", build: "stock", log_dir: dir.clone() }
+            provide { std.sys.Clock.Test } { fake_queue_windows(block, session, .Some(block.arm_tags[i].clone()), mut summary)? }
+            summary.integrity.push(IntegrityCheck { session: session.id.clone() })
+        }
+        fixture_file(out, std.json.encode(summary))?
+        assert validate_queue_block(block, out, .Nvidia)?.is_empty()
+        summary.guest_warmup.push(GuestWarmup { requested_s: 1.0, elapsed_s: 1.0, samples: 1 })
+        fixture_file(out, std.json.encode(summary))?
+        assert (try validate_queue_block(block, out, .Nvidia)).is_err()
+        summary.guest_warmup.clear()
+        let attempt = summary.gpu_guard[0].attempts[0].clone()
+        summary.gpu_guard[0].attempts.push(attempt)
+        summary.gpu_guard[0].attempts[0].pre.history.push(guest_sample("0", "MemAvailable: 999999 kB", "cpu0 1", [], 10)?)
+        fixture_file(out, std.json.encode(summary))?
+        assert (try validate_queue_block(block, out, .Nvidia)).is_err()
+    }
+}
