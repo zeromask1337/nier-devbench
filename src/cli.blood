@@ -154,6 +154,8 @@ priv enum DevCommand {
         keep_steam: bool
         @cli.Command(value_name: "KEY=VAL") opt: Vec<str>
     }
+    /// Run fx sweep or fx abba on a disposable macOS ARM64 clone (--out selects a new host directory)
+    Fx
     /// Benchmark a build across locations
     Sweep {
         build: str
@@ -1273,6 +1275,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     match cmd {
+        .Fx => fail value_err("Expected fx sweep or fx abba"),
         .State => cli_client()?.state()?.encode(),
         .Camera(action) => camera_command(cli_client()?, action)?.encode(),
         .Warp { location, pos } => warp_location(cli_client()?, get_location(location)?, pos)?.encode(),

@@ -1,0 +1,248 @@
+namespace devbench
+
+priv const FX_TELEMETRY: str = "/home/steamos/MacShare/host-telemetry.json"
+priv const FX_BUNDLE: [str; 5] = ["bin/devbench", "layers/devbench_prof.so", "companion/build/xinput1_4.dll",
+    "layers/devbench_prof.json", "config/locations.json"]
+
+priv fn controller_platform() -> Platform {
+    Platform { backend: "macos-fx", platform: "macos-fx-steamos-arm64", qualification_tier: "exploratory",
+        nvml_available: .Some(false), msaa_max: .Some(4) }
+}
+
+// Called only after run_benchmark has stopped its last game and published
+// summary.json. The host publishes the complete attachment by atomic rename.
+priv fn await_fx_telemetry(path: str) needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    if path != FX_TELEMETRY || !safe_absolute(path)? || host_stat(path)?.exists != 0 ||
+        host_stat("$path.ready")?.exists != 0 { fail value_err("Invalid FX telemetry handoff") }
+    std.sys.Fs.write_atomic("$path.ready", "ready") catch { e => fail io_to_dev(e) }
+    let start = runner_ms()
+    while host_stat(path)?.exists == 0 {
+        if runner_ms() - start > 45000 { fail timeout_err("No FX post-run observation") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+@derive(std.Json, Eq)
+priv struct FxLauncher {
+    version: str
+    revision: str
+    kosmickrisp: str
+}
+
+@derive(std.Json)
+priv struct FxObservation {
+    time_ns: i64
+    free_bytes: u64
+    compressed_bytes: u64
+    swap_used_mib: f64
+    swap_total_mib: f64
+    memory_free_pct: u64
+    thermal: str
+}
+
+@derive(std.Json)
+priv struct FxTelemetry {
+    macos: str
+    chip: str
+    cores: u64
+    ram_bytes: u64
+    launcher: FxLauncher
+    vm_flags: Vec<str>
+    pre: FxObservation
+    post: FxObservation
+    timestamp_heap_exhausted: bool
+    critical_error: bool
+}
+
+@derive(std.Json)
+priv struct FxShutdown {
+    source_inode: u64
+    clone_inode: u64
+    source_unchanged: bool
+    clone_removed: bool
+    groups_reaped: bool
+    ssh_closed: bool
+    guest_receipt_sha256: str
+}
+
+@derive(std.Json)
+priv struct FxController {
+    export_dir: str
+    controller_sha256: str
+    bundle_sha256: Map<str, str>
+    launcher: FxLauncher
+    host_telemetry_sha256: str
+    guest_receipt_sha256: str
+}
+
+priv fn fx_telemetry(json: str) -> FxTelemetry fails { DevError } {
+    let obs = std.json.decode<FxTelemetry>(json) catch { e => fail json_to_dev(e) }
+    let bad = value_err("Invalid FX host observation or critical VM log event")
+    if obs.timestamp_heap_exhausted || obs.critical_error || obs.macos.is_empty() || obs.chip.is_empty() ||
+        obs.cores == 0 || obs.ram_bytes == 0 || obs.launcher.version.is_empty() || obs.launcher.revision.is_empty() ||
+        obs.launcher.kosmickrisp.is_empty() || obs.pre.time_ns <= 0 || obs.post.time_ns <= obs.pre.time_ns ||
+        !obs.vm_flags.contains("--headless") || !obs.vm_flags.contains("kosmickrisp") { fail bad }
+    for sample in [obs.pre.clone(), obs.post.clone()] {
+        if sample.thermal.is_empty() || sample.free_bytes > obs.ram_bytes || sample.compressed_bytes > obs.ram_bytes ||
+            sample.memory_free_pct > 100 || sample.swap_used_mib < 0.0 || sample.swap_used_mib > sample.swap_total_mib { fail bad }
+    }
+    obs
+}
+
+priv fn fx_shutdown(json: str) -> FxShutdown fails { DevError } {
+    let vm = std.json.decode<FxShutdown>(json) catch { e => fail json_to_dev(e) }
+    if !vm.source_unchanged || vm.source_inode == 0 || vm.clone_inode == 0 || vm.source_inode == vm.clone_inode ||
+        !vm.clone_removed || !vm.groups_reaped || !vm.ssh_closed || !is_hex64(vm.guest_receipt_sha256) {
+        fail runtime_err("Incomplete FX clone isolation or teardown")
+    }
+    vm
+}
+
+priv fn fx_bundle(root: str) -> Map<str, str> needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let hashes = Map.new<str, str>()
+    for file in FX_BUNDLE {
+        let path = "$root/$file"
+        if !safe_absolute(path)? || host_stat(path)?.is_file == 0 || host_stat(path)?.size == 0 {
+            fail value_err("Missing or unsafe $path. Run ./build.sh --target linux-arm64")
+        }
+        hashes.insert(file.clone(), digest_file(path)?)
+    }
+    hashes
+}
+
+// Parse with the regular benchmark parser on both sides. --out belongs
+// exclusively to the host. No host paths or shell command strings cross SSH.
+priv fn fx_request(argv: Vec<str>) -> (Vec<str>, Option<str>, Vec<str>) fails { DevError } {
+    let bad = value_err("Expected fx sweep or fx abba with stock or fx-msaa")
+    if argv.len() < 2 || argv[0] != "fx" || !runner_has(["sweep", "abba"], argv[1]) { fail bad }
+    let args = Vec.new<str>()
+    let out: Option<str> = .None
+    let i = 1u64
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "--out" || arg.starts_with("--out=") {
+            if out.is_some() { fail bad }
+            if arg == "--out" {
+                i += 1
+                out = .Some(argv.get(i) ?? fail bad)
+            } else { out = .Some(arg[6..arg.len()].clone()) }
+        } else { args.push(arg.clone()) }
+        i += 1
+    }
+    let cmd = parse_command(args) catch { _ => fail bad }
+    let builds: Vec<str> = match cmd {
+        .Sweep { build, run, .. } if run.out.is_none() => [build.clone()],
+        .Abba { a, b, run, .. } if run.out.is_none() => [a.clone(), b.clone()],
+        _ => fail bad,
+    }
+    for build in builds { if build != "stock" && build != "fx-msaa" { fail bad } }
+    (args, out, builds)
+}
+
+priv fn fx_bound(record: CommandRecord, path: str) -> str needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let json = read_evidence_text(path)?
+    if record.artifacts.get_view(path) != .Some(text_digest(json)) { fail runtime_err("Unbound FX file $path") }
+    json
+}
+
+// Recheck the original guest envelope without editing its content-addressed
+// bytes or trying to open a guest absolute path on macOS.
+priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    check_platform(record.identity, controller_platform())?
+    let bad = value_err("Invalid FX controller evidence")
+    let .Some(c) = record.controller else { fail bad }
+    let dir = c.export_dir
+    if record.version != 1 || record.exit_code != 0 || record.source.is_some() || !safe_absolute(dir)? ||
+        record.output_sha256 != text_digest("$dir/result/summary.json") || !is_hex64(c.controller_sha256) { fail bad }
+    for file in FX_BUNDLE { if !is_hex64(c.bundle_sha256.get(file) ?? "") { fail bad } }
+    let (args, _, builds) = fx_request(record.argv)?
+    if build is .Some(wanted) && !builds.contains(wanted) { fail value_err("Expected build was not used") }
+    let vm = fx_shutdown(fx_bound(record, "$dir/vm.json")?)?
+    let id = vm.guest_receipt_sha256
+    let telemetry = fx_bound(record, "$dir/host-telemetry.json")?
+    if c.guest_receipt_sha256 != id || c.host_telemetry_sha256 != text_digest(telemetry) ||
+        c.launcher != fx_telemetry(telemetry)?.launcher || record.host_telemetry != .Some("$dir/host-telemetry.json") { fail bad }
+    let json = fx_bound(record, "$dir/guest/$id.json")?
+    if text_digest(json) != id { fail bad }
+    let guest = std.json.decode<CommandRecord>(json) catch { e => fail json_to_dev(e) }
+    check_platform(guest.identity, backend_platform(.Fx))?
+    let output = fx_bound(record, "$dir/guest/$id.out")?
+    if guest.version != 1 || guest.exit_code != 0 || guest.argv != args || guest.stages.len() != builds.len() ||
+        guest.host_telemetry != .Some(FX_TELEMETRY) || guest.artifacts.get_view(FX_TELEMETRY) != .Some(c.host_telemetry_sha256) ||
+        guest.output_sha256 != text_digest(output) || !output.starts_with("/home/steamos/") ||
+        !std.path.is_normalized(output) || !output.ends_with("/summary.json") { fail bad }
+    for i in 0..builds.len() {
+        let stage = guest.stages[i]
+        if stage.name != builds[i] || !stage.evidence.is_empty() ||
+            (stage.name == "fx-msaa" && !is_hex64(stage.layer_sha256)) { fail bad }
+    }
+    let base = std.path.parent(output) ?? fail bad
+    for path in guest.artifacts.keys_view() {
+        if path == FX_TELEMETRY { continue }
+        let name = std.path.file_name(path) ?? fail bad
+        if path != "$base/$name" || (name != "summary.json" && !name.ends_with(".png")) ||
+            guest.artifacts.get_view(path) != record.artifacts.get_view("$dir/result/$name") { fail bad }
+    }
+    let summary = fx_bound(record, "$dir/result/summary.json")?
+    if guest.artifacts.get_view(output) != .Some(text_digest(summary)) { fail bad }
+    let doc = std.json.Value.parse(summary) catch { e => fail json_to_dev(e) }
+    check_platform(summary_platform(doc)?, guest.identity)?
+    if report_get(doc, "command", "") != args[0] { fail bad }
+    for key in ["results", "diagnostics"] {
+        let .Some(rows) = doc.get_view(key) else { continue }
+        for i in 0..rows.len() {
+            let row = rows.at_view(i) ?? fail bad
+            if row.get_view("capture") is .Some(image) {
+                let name = image.as_str() ?? fail bad
+                if name.contains("/") || !guest.artifacts.contains("$base/$name") { fail bad }
+            }
+        }
+    }
+}
+
+priv fn run_macos_fx(argv: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, HostBridge } fails { DevError } {
+    let (args, out, _) = fx_request(argv)?
+    if !std.os.macos() || std.os.host_arch_raw() != .Some(.Aarch64) { fail value_err("fx requires macOS ARM64") }
+    let paths = cli_paths()
+    let cmd = parse_command(args) catch { _ => fail value_err("Invalid FX request") }
+    let catalog = load_locations()?
+    let plan = benchmark_plan(cmd, catalog, paths)?
+    for id in plan.locations { validate_benchmark_location(id, catalog, plan.strict_scene, plan.stabilize)? }
+    let workload = benchmark_workload(plan)?
+    if benchmark_preview(cmd) { return workload }
+    let root = host_realpath(paths.project)?
+    let cwd = host_realpath(".")?
+    let started = std.time.wall_ns()
+    let target = out ?? "$root/build/fx-$started"
+    let dir = if target.starts_with("/") { target.clone() } else { std.path.join(cwd, target) }
+    if target.is_empty() || !safe_absolute(dir)? || host_stat(dir)?.exists != 0 { fail value_err("Expected a new FX export directory") }
+    let bundle = fx_bundle("$root/build/linux-arm64")?
+    let image = std.sys.Process.self_path() catch { e => fail io_to_dev(e) }
+    let digest = digest_file(image)?
+    let helper = "$root/tools/fx_host.py"
+    if !safe_absolute(helper)? || host_stat(helper)?.is_file == 0 { fail value_err("Missing FX host helper") }
+    let invocation = runner_command(["python3", "-I", helper, dir.clone(), std.json.encode(bundle), std.json.encode(args)], root, Map.new())
+    std.sys.Stdio.eprintln("Starting FX clone for ${args[0]}. Export directory $dir")
+    let _ = checked_run(invocation)?
+    let vm = fx_shutdown(read_evidence_text("$dir/vm.json")?)?
+    let telemetry = read_evidence_text("$dir/host-telemetry.json")?
+    let controller = FxController { export_dir: dir.clone(), controller_sha256: digest, bundle_sha256: bundle,
+        guest_receipt_sha256: vm.guest_receipt_sha256, host_telemetry_sha256: text_digest(telemetry),
+        launcher: fx_telemetry(telemetry)?.launcher }
+    let output = "$dir/result/summary.json"
+    let record = CommandRecord { identity: controller_platform(), argv: argv.clone(), cwd, started_ns: started,
+        finished_ns: std.time.wall_ns(), controller: .Some(controller), host_telemetry: .Some("$dir/host-telemetry.json"),
+        exit_code: 0, output_sha256: text_digest(output) }
+    for path in ["$dir/vm.json", "$dir/host-telemetry.json"] { record_artifact(mut record, path)? }
+    for sub in ["guest", "result"] {
+        for entry in list_strict("$dir/$sub")? {
+            if !(entry.kind is .File) { fail value_err("Unexpected FX export entry") }
+            record_artifact(mut record, "$dir/$sub/${entry.name}")?
+        }
+    }
+    verify_fx_export(record, .None)?
+    let id = save_record(record, output, paths)?
+    std.sys.Stdio.eprintln("DevBench evidence $id")
+    output
+}

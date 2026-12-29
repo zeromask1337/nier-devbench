@@ -31,6 +31,7 @@ priv struct CommandRecord {
     stages: Vec<StageRecord> = []
     stage_path: str = ""
     stage_sha256: str = ""
+    @std.Json(omit_empty) controller: Option<FxController> = .None
     @std.Json(omit_empty) host_telemetry: Option<str> = .None
     artifacts: Map<str, str> = Map.new()
     output_sha256: str = ""
@@ -175,6 +176,13 @@ priv fn stage_record(build: str, paths: RunnerPaths) -> StageRecord
 
 priv fn verify_evidence(id: str, command: str, src: Option<str>, build: Option<str>, paths: RunnerPaths) -> str
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    if command == "fx" {
+        if src.is_some() || !std.os.macos() { fail value_err("FX controller evidence requires macOS and has no renderer source") }
+        let record = read_record(id, paths)?
+        check_record_files(id, record, paths)?
+        verify_fx_export(record, build)?
+        return std.json.encode_pretty(record)
+    }
     std.json.encode_pretty(verified_record(id, command, src, build, paths)?)
 }
 
@@ -300,6 +308,7 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
 priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
+    if cmd is .Fx { return run_macos_fx(argv)? }
     // History queries must never add a receipt to the store they inspect.
     if cmd is .History { .. } { return dispatch(cmd)? }
     // A plan has neither results nor verified candidates. Never let a preview
@@ -332,6 +341,7 @@ priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Resul
     if result.is_ok() && paths.backend == .Fx {
         if (cmd is .Sweep { .. } || cmd is .Abba { .. })
             && telemetry_path(std.sys.Env.var("DEVBENCH_HOST_TELEMETRY"))? is .Some(path) {
+            if std.sys.Env.var("DEVBENCH_HOST_HANDSHAKE") == .Some("1") { await_fx_telemetry(path)? }
             if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Unsafe host telemetry attachment") }
             record_artifact(mut record, path)?
             record.host_telemetry = .Some(path.clone())

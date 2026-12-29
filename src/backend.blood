@@ -115,6 +115,10 @@ priv fn backend_args(args: Vec<str>, env: Option<str>, linux: bool, cpu: Option<
 // Keep recorded argv verbatim after the global selector. History applies
 // the same platform-specific default when replaying the parser.
 priv fn parse_backend_command(args: Vec<str>, backend: Backend) -> DevCommand fails { cli.Usage, DevError } {
+    if args.len() > 1 && args[0] == "fx" && (args[1] == "sweep" || args[1] == "abba") {
+        let _ = parse_command(args.slice(1, args.len()))?
+        return .Fx
+    }
     if backend == .Fx && !args.is_empty() && args[0] == "session" &&
         args.find_index({ s => s == "--build" || s.starts_with("--build=") }).is_none() {
         let tokens = args.clone()
