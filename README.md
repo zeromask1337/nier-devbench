@@ -77,8 +77,9 @@ relative paths.
 For just the layer, `./layers/build.sh --target linux-arm64` writes to
 `layers/build/linux-arm64/`. On Linux x86-64, `./layers/build.sh --target linux-x64`
 is the default and still publishes `layers/devbench_prof.so`.
-The guest build prepares binaries for testing. Live game control still requires
-the Linux x86-64 NVIDIA runner.
+The [opt-in FX SteamOS smoke test](docs/fx-steamos-smoke.md) exercises the
+guest binaries and companion on an APFS clone. Managed benchmark sessions
+still require the Linux x86-64 NVIDIA runner.
 
 State and evidence default to `$HOME/.local/state/nier-devbench`. To isolate
 an offline run, set `NVR_DEVBENCH_STATE_ROOT` to an absolute, normalized
@@ -148,6 +149,7 @@ DEVBENCH_TEST_OVERDRAW=1 ./tests/vulkan.sh
 
 # Offline analysis of saved profiler bursts, shader coverage, counter logs, and frame logs
 ./bin/devbench analyze profile <path/to/burst.done>
+./bin/devbench analyze capture frame.ppm --out frame.png
 ./bin/devbench analyze discover --src "$SRC" --prof-dir <prof_dir>
 ./bin/devbench analyze counters --dxvk <d3d11.log> --stderr <steam-524220.log>
 

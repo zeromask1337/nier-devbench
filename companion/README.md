@@ -49,7 +49,9 @@ The Windows check uses a temporary home and prefix without a display or
 inherited game flags. It loads the DLL under a distinct filename, checks
 lazy XInput lookup and confirms that the enabled proxy rejects the synthetic
 test host before opening a listener. These tests run without Steam or the
-game. Live engine calls and installation on a supported game remain untested.
+game. The separate [FX SteamOS smoke test](../docs/fx-steamos-smoke.md)
+exercises the installed proxy, both callbacks and the loopback protocol on
+the supported Steam image under Proton ARM64EC/FEX.
 
 ## Windows build boundary
 
