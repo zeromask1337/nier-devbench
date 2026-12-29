@@ -94,6 +94,7 @@ test "guest staging preserves unrelated menu settings and rejects redirected sav
 }
 
 test "guest input requires the interactive title step and both X focus edges" {
+    assert (try fx_atom(0)).is_err() && fx_atom(42)? == 42
     assert fx_prompt(CompanionState { title_state: 2, title_step: 6 }, 2, 6)
     assert !fx_prompt(CompanionState { title_state: 2, title_step: 5 }, 2, 6)
     assert !fx_prompt(CompanionState { title_state: 3, title_step: 2, is_loading: true }, 3, 2)

@@ -125,7 +125,12 @@ priv fn check_record_files(id: str, record: CommandRecord, paths: RunnerPaths)
 priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let record = read_record(id, paths)?
-    check_platform(record.identity, backend_platform(paths.backend))?
+    if record.controller.is_some() || command == "fx" { fail value_err("Use verify --command fx for controller evidence") }
+    // Offline macOS derivatives retain the FX warning, without becoming
+    // benchmark controls or impersonating a guest measurement.
+    if std.os.macos() && runner_has(["compare", "report"], command) && record.identity.backend == "macos-fx" {
+        check_platform(record.identity, controller_platform())?
+    } else { check_platform(record.identity, backend_platform(paths.backend))? }
     if record.version != 1 || record.argv.is_empty() || record.argv[0] != command || record.exit_code != 0 {
         fail runtime_err("Evidence $id does not show a successful $command")
     }
@@ -319,7 +324,7 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     let record = begin_record(cmd, argv, paths)?
     let expected = if record.source is .Some(snapshot) { snapshot.sha256.clone() } else { "" }
     let cache = NvrCacheReport {}
-    let result = try dispatch_with_cache(cmd, expected, mut cache)
+    let result = try dispatch_with_cache(cmd, expected, mut cache, mut record.identity)
     match cmd {
         .BuildNvr { .. } | .TestNvr { .. } => record.cache = .Some(move cache),
         _ => (),

@@ -2,10 +2,14 @@ namespace devbench
 
 priv const NIER_APP: u64 = 524220
 
+priv fn fx_atom(atom: u64) -> u64 fails { DevError } {
+    if atom == 0 { fail runtime_err("Cannot intern Gamescope property") }
+    atom
+}
+
 priv fn fx_change(c: X11Connection, wid: u64, name: std.ffi.CStr, value: u64)
     needs { X11Api } fails { DevError } {
-    let atom = X11Api.atom(c.atom, c.display, name, 0)
-    if atom == 0 { fail runtime_err("Cannot intern Gamescope property") }
+    let atom = fx_atom(X11Api.atom(c.atom, c.display, name, 0))?
     if value == 0 {
         let _ = X11Api.delete(x11_symbol(c.x11, c"XDeleteProperty")?, c.display, wid, atom)
     } else {

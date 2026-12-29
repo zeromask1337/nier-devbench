@@ -127,3 +127,27 @@ test "FX export verifies original guest bytes and cannot qualify or enter native
         assert (try verify_fx_export(record, .None)).is_err()
     }
 }
+
+test "macOS comparison and HTML receipts preserve the exploratory input platform" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let dir = host_realpath(temp.path())?
+        let fx = std.json.encode(backend_platform(.Fx))
+        fixture_file("$dir/summary.json", "${fx[0..fx.len() - 1]},${COMPARE_TOGGLE[1..COMPARE_TOGGLE.len()]}")?
+        let paths = RunnerPaths { state_root: "$dir/state" }
+        for command in ["compare", "report"] {
+            let argv: Vec<str> = [command.clone(), dir.clone()]
+            let cmd = parse_command(argv)?
+            let record = begin_record(cmd, argv, paths)?
+            let cache = NvrCacheReport {}
+            let text = dispatch_with_cache(cmd, "", mut cache, mut record.identity)?
+            record_result(cmd, mut record, text)?
+            record.output_sha256 = text_digest(text)
+            let id = save_record(record, text, paths)?
+            if std.os.macos() { assert record.identity == controller_platform() }
+            assert load_record(id, command, paths)?.identity == record.identity
+            assert (try load_record(id, "abba", paths)).is_err()
+        }
+    } }
+}

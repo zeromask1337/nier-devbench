@@ -1268,10 +1268,11 @@ priv fn dispatch(cmd: DevCommand) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     let cache = NvrCacheReport {}
-    dispatch_with_cache(cmd, "", mut cache)?
+    let identity = backend_platform(SessionRuntime.backend())
+    dispatch_with_cache(cmd, "", mut cache, mut identity)?
 }
 
-priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: NvrCacheReport) -> str
+priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: NvrCacheReport, mut identity: Platform) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     match cmd {
@@ -1301,8 +1302,11 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             }
             run_live_benchmark(plan, catalog, paths)?
         },
-        .Compare { run_a, run_b, json, strict } =>
-            compare_runs(run_a, run_b, json, if strict { .Strict } else { .AllowExploratory })?,
+        .Compare { run_a, run_b, json, strict } => {
+            let (text, input) = compare_with_platform(run_a, run_b, json, if strict { .Strict } else { .AllowExploratory })?
+            if std.os.macos() && input == backend_platform(.Fx) { identity = controller_platform() }
+            text
+        },
         .BuildNvr { src, name, dxvk, dxvk_cache, no_ccache } => {
             let tag = name.clone() ?? ""
             if tag.is_empty() {
@@ -1321,7 +1325,11 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
         },
         .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths(SessionRuntime.backend()))?,
         .History { query } => history(query, cli_paths(SessionRuntime.backend()))?,
-        .Report { run_dir, out } => generate_html_report(run_dir, out)?,
+        .Report { run_dir, out } => {
+            let (file, input) = report_with_platform(run_dir, out)?
+            if std.os.macos() && input == backend_platform(.Fx) { identity = controller_platform() }
+            file
+        },
         .Diff { png_a, png_b, out, label_a, label_b, crop_size, num_crops, metrics_only } =>
             comparison_to_json(compare_images(png_a, png_b, out, ComparisonOptions {
                 label_a: label_a.clone(), label_b: label_b.clone(), crop_size, num_crops, metrics_only,

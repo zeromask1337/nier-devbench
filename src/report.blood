@@ -892,6 +892,12 @@ priv fn report_files(dir: str, mut paths: Vec<str>) needs { std.sys.Fs, HostBrid
 }
 
 priv fn generate_html_report(run_dir: str, out_html: Option<str>) -> str needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let (file, _) = report_with_platform(run_dir, out_html)?
+    file
+}
+
+priv fn report_with_platform(run_dir: str, out_html: Option<str>) -> (str, Platform)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
     let root = host_realpath(run_dir)?
     if host_stat(root)?.is_dir == 0 { fail err("NotADirectoryError", root) }
     let out = if out_html is .Some(path) { path.clone() } else { std.path.join(root, "report.html") }
@@ -916,5 +922,5 @@ priv fn generate_html_report(run_dir: str, out_html: Option<str>) -> str needs {
         fail e
     }
     std.sys.AtomicFile.commit(move file) catch { e => fail io_to_dev(e) }
-    out
+    (out, run.identity ?? Platform {})
 }
