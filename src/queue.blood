@@ -288,9 +288,11 @@ priv fn run_queue(name: str, path: str, resume: bool, dry_run: bool, paths: Runn
     defer close_timing_reservation(move timing)
     let dir = "${paths.state_root}/queues/$name"
     let journal = "$dir/journal.json"
-    // Hash the running image once. Its installed path can be replaced while
-    // this process still uses the original executable.
-    let cli = std.sys.Fs.open("/proc/self/exe", .Read) catch { e => fail io_to_dev(e) }
+    // On Linux open the running inode even after an executable replacement.
+    let image = if std.os.linux() { "/proc/self/exe" } else {
+        std.sys.Process.self_path() catch { e => fail io_to_dev(e) }
+    }
+    let cli = std.sys.Fs.open(image, .Read) catch { e => fail io_to_dev(e) }
     let state = QueueState { version: 2, devbench_sha256: digest_fd(move cli)?,
         plan_sha256: text_digest(std.json.encode(plan)), inputs_sha256: queue_inputs(plan, paths, catalog_hash)?, sealed: [] }
     if resume {

@@ -54,7 +54,7 @@ test "locations verification, types and vectors" {
 }
 
 test "locations duplicate and schema version" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         let path = "locations.json"
         let row = LOCATION_FIXTURE
         std.sys.write_text(path, "{\"schema_version\":1,\"locations\":[$row,$row]}")?

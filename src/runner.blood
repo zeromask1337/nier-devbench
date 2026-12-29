@@ -201,6 +201,7 @@ pub fn is_pid_owned(pid: u64, unit: str) -> bool needs { std.sys.Fs } {
 
 pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevError } {
     let members = Vec.new<u64>()
+    if !std.os.linux() && !(std.sys.Fs.exists("/proc") ?? false) { return members }
     let entries = std.sys.Fs.list("/proc") catch { e => fail io_to_dev(e) }
     for entry in entries {
         let pid = std.num.parse_u64(entry.name) ?? 0
@@ -439,6 +440,8 @@ pub fn discard_saves(paths: RunnerPaths) needs { std.sys.Fs, HostBridge } fails 
     remove_runner_tree(prefix_saves(paths)?)?
 }
 
+priv const CLONE_FLAG: str = if std.os.macos() { "-c" } else { "--reflink=auto" }
+
 pub fn prepare_prefix(high: bool, paths: RunnerPaths)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
     let root = state_dir(paths.state_root, [])?
@@ -447,7 +450,7 @@ pub fn prepare_prefix(high: bool, paths: RunnerPaths)
         let seed = "$root/.seed-${uuid_hex()?}"
         std.sys.Fs.create_dir_mode(seed, 0o700) catch { e => fail io_to_dev(e) }
         defer remove_runner_tree(seed)?
-        let _ = checked_run(runner_command(["cp", "-a", "--reflink=auto", "--", "${paths.lab}/compat", "$seed/prefix"], "", Map.new()))?
+        let _ = checked_run(runner_command(["cp", "-a", CLONE_FLAG, "--", "${paths.lab}/compat", "$seed/prefix"], "", Map.new()))?
         rename_runner_path("$seed/prefix", prefix)?
     }
     if host_stat("$prefix/pfx/drive_c")?.is_dir == 0 { fail runtime_err("Incomplete DevBench Proton prefix") }
@@ -991,7 +994,7 @@ pub struct StartOptions {
 }
 
 pub struct SessionManager {
-    pub paths: RunnerPaths = RunnerPaths {}
+    pub paths: RunnerPaths
     priv children: Map<str, u64> = Map.new()
     priv phases: PhaseTiming = PhaseTiming {}
     priv phase_out: str = ""
@@ -1097,7 +1100,7 @@ priv fn prepare_work(session: SessionInfo, source: Option<str>, options: Map<str
     let work = session.work_dir.clone()
     make_dirs(work)?
     let name = std.path.file_name(paths.exe) ?? "NieRAutomata.exe"
-    let _ = checked_run(runner_command(["cp", "--reflink=auto", "--", paths.exe.clone(), "$work/$name"], "", Map.new()))?
+    let _ = checked_run(runner_command(["cp", CLONE_FLAG, "--", paths.exe.clone(), "$work/$name"], "", Map.new()))?
     for item in ["data", "steam_api64.dll"] { host_symlink("${paths.game}/$item", "$work/$item")? }
     if source is .Some(src) {
         let nvr_dir = "${paths.state_root}/sessions/${session.id}/nvr"

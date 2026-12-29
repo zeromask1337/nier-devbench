@@ -189,7 +189,7 @@ test "history query failures never write a receipt for the query itself" {
         let args = ["history", "--status", "invalid"].to_vec()
         let .Err(error) = try run_recorded(parse_command(args)?, args) else { fail runtime_err("Expected a bad status") }
         assert error.message.contains("Expected verified")
-        assert !std.sys.Fs.exists("$STATE_ROOT/evidence")?
+        assert !std.sys.Fs.exists("${runner_paths().state_root}/evidence")?
     } } }
 }
 

@@ -557,11 +557,11 @@ test "historical analysis uses the selected checkout and preserves input dataset
             fixture_file("$trial/$name", "input")?
         }
         let output = analyze_saved(.Paired { src: src.clone(), directory: trial.clone(),
-            before: .Some("A"), after: .Some("B"), start: .Some(1), stop: .Some(3) })?
+            before: .Some("A"), after: .Some("B"), start: .Some(1), stop: .Some(3) }, "$root/state")?
         assert output.trim() == "$trial|--paired|A|B|--start=1|--stop=3"
         assert (try analyze_saved(.Paired { src: src.clone(), directory: trial.clone(),
-            before: .Some("A"), after: .None, start: .None, stop: .None })).is_err()
-        let grid = analyze_saved(.VerifyResults { src: src.clone(), directory: trial.clone(), partial: true })?
+            before: .Some("A"), after: .None, start: .None, stop: .None }, "$root/state")).is_err()
+        let grid = analyze_saved(.VerifyResults { src: src.clone(), directory: trial.clone(), partial: true }, "$root/state")?
         assert grid.trim() == "--root|$trial|--partial"
         let simulate = "import sys, pathlib\np=pathlib.Path(sys.argv[1])\nassert (p/'nvml.csv').read_text()=='input'\n(p/'nvml.csv').write_text('new')\nprint('ok')\n"
         fixture_file("$src/tools/analyze.py", simulate)?

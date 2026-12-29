@@ -62,7 +62,7 @@ priv fn tree_digest(root: str, source: bool) -> str needs { std.sys.Fs } fails {
 
 priv fn source_record(src: str) -> SourceRecord
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
-    let root = host_realpath(expand_home(src))?
+    let root = host_realpath(src)?
     let rev = checked_run(runner_command(["git", "rev-parse", "--verify", "HEAD"], root, Map.new()))?
     let changes = checked_run(runner_command(["git", "--no-optional-locks", "status", "--porcelain=v1",
         "--no-renames", "--untracked-files=all", "--", "."], root, Map.new()))?
@@ -139,7 +139,7 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
 priv fn stage_record(build: str, paths: RunnerPaths) -> StageRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     if build == "stock" || build == "live-v31" { return StageRecord { name: build.clone(), evidence: "" } }
-    let path = expand_home(build)
+    let path = expand_home(build, paths.home)
     let name = validate_stage_name(std.path.file_name(path) ?? "")?
     let expected = "${paths.state_root}/builds/$name"
     if path != name && path != expected { fail value_err("Use a DevBench build name or its staged path") }
@@ -184,7 +184,8 @@ priv fn verified_record(id: str, command: str, src: Option<str>, build: Option<s
     if !matched { fail runtime_err("Expected build was not used") }
     if src is .Some(root) {
         let .Some(snapshot) = source else { fail runtime_err("No matching renderer source in evidence") }
-        if host_realpath(expand_home(root))? != snapshot.root || source_record(root)? != snapshot {
+        let resolved = host_realpath(expand_home(root, paths.home))?
+        if resolved != snapshot.root || source_record(resolved)? != snapshot {
             fail runtime_err("Renderer source, revision or working tree differs from evidence")
         }
     }
@@ -225,7 +226,7 @@ priv fn record_artifact(mut record: CommandRecord, path: str) needs { std.sys.Fs
     record.artifacts.insert(file.clone(), digest_file(file)?)
 }
 
-priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
+priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, home: str = "")
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     if record.source is .Some(snapshot) && source_record(snapshot.root)? != snapshot {
         fail runtime_err("Renderer source changed while DevBench was running. Repeat with stable inputs.")
@@ -238,7 +239,7 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str)
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } =>
             record_artifact(mut record, output)?,
         .Analyze(.Spirv { path, sha256 }) => {
-            record.artifacts.insert(expand_home(path), to_lower_ascii(sha256))
+            record.artifacts.insert(expand_home(path, home), to_lower_ascii(sha256))
             verify_artifacts(record)?
         },
         .TestNvr { spirv_replay: .Some(_), .. } => verify_artifacts(record)?,
@@ -286,7 +287,7 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
 priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Result<str, DevError>, paths: RunnerPaths)
     -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, HostBridge, std.sys.Stdio } fails { DevError } {
     let output: view str = match result {
-        .Ok(value) => { record_result(cmd, mut record, value)?; value },
+        .Ok(value) => { record_result(cmd, mut record, value, paths.home)?; value },
         .Err(e) => e.message,
     }
     record.output_sha256 = text_digest(output)

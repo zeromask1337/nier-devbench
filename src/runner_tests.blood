@@ -141,10 +141,12 @@ test "runner stock command removes host renderer and desktop settings" {
             "WINEDLLOVERRIDES", "NVR_TEST", "DEVBENCH_X", "LD_PRELOAD", "XAUTHORITY", "DXVK_FOO", "PROTON_FOO"] {
             std.sys.Env.Test.set(key, ":0")
         }
-        let paths = RunnerPaths { state_root: "/test" }
+        std.sys.Env.Test.set("HOME", "/test/home")
+        let paths = runner_paths()
+        paths.state_root = "/test"
         let session = runner_fixture("/test")
         let launch = game_command(session, GameOptions { profiler: false }, paths)?
-        let common = "$STEAM/steamapps/common"
+        let common = "/test/home/.local/share/Steam/steamapps/common"
         let expected: Vec<str> = ["$common/SteamLinuxRuntime_4/run", "--", "$common/Proton 11.0/proton", "run", "/test/game/NieRAutomata.exe"]
         assert launch.argv == expected
         for key in ["WAYLAND_DISPLAY", "NIER_SCENE", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "WINEDLLOVERRIDES",
@@ -161,7 +163,9 @@ test "runner stock command removes host renderer and desktop settings" {
 test "runner proxy highfps and private NVR command" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("PATH", "/bin")
-        let paths = RunnerPaths { state_root: "/test" }
+        std.sys.Env.Test.set("HOME", "/test/home")
+        let paths = runner_paths()
+        paths.state_root = "/test"
         let session = runner_fixture("/test")
         let opts = GameOptions { proxy: .Some("xinput1_4.dll"), highfps: true }
         let stock = game_command(session, opts, paths)?
@@ -178,9 +182,9 @@ test "runner proxy highfps and private NVR command" {
         assert cmd.argv[1] == "bash" && cmd.argv[2] == "-ec"
         assert cmd.argv[3] == "cp -- \"$$1\" ./; shift; exec \"$$@\""
         assert cmd.argv[5] == "/test/game/xinput1_4.dll"
-        assert !std.text.join(cmd.argv, " ").contains(LIVE)
+        assert !std.text.join(cmd.argv, " ").contains(paths.live)
         assert cmd.env.get("VK_INSTANCE_LAYERS")? == "VK_LAYER_LOCAL_nier_devbench:VK_LAYER_KHRONOS_validation"
-        assert cmd.env.get("VK_ADD_LAYER_PATH")? == "${paths.project}/layers:$LAB/validate/vvl"
+        assert cmd.env.get("VK_ADD_LAYER_PATH")? == "${paths.project}/layers:/test/home/.cache/na-render.r0A5gU24/validate/vvl"
         assert cmd.env.get("DEVBENCH_CAPTURE_ENABLE")? == "1"
         assert cmd.env.get("NIER_FPS")? == "unlimited"
         assert cmd.env.get("NIER_FSR_MENU")? == "0"
@@ -275,13 +279,13 @@ test "runner scope and build path injection" {
         let t = std.r#test.TempDir.new()?
         let root = t.path()
         defer std.r#test.TempDir.close(move t)?
-        let paths = RunnerPaths { state_root: root.clone() }
+        let paths = RunnerPaths { state_root: root.clone(), live: "$root/live" }
         assert (try scope_name("../session", "game")).is_err()
         assert (try scope_name("ABCDEF0123456789abcdef0123456789", "gs")).is_err()
         assert (try scope_name(TEST_SID, "custom")).is_err()
         assert scope_name(TEST_SID, "game")? == "nier-devbench-$TEST_SID-game.scope"
         assert resolve_build("stock", paths)?.is_none()
-        assert resolve_build("live-v31", paths)? == Option.Some(LIVE)
+        assert resolve_build("live-v31", paths)? == Option.Some("$root/live")
         fixture_file("$root/live/run.sh", "")?
         fixture_file("$root/builds/demo/run.sh", "")?
         host_symlink("$root/live", "$root/builds/redirect")?
@@ -618,7 +622,7 @@ test "runner detached subprocess inherits ready descriptor and releases it on ex
         let pid = {
             defer close_runner_fd(writer)
             let cmd = std.sys.command("bash")
-            cmd.args = ["-ec", r#"test ! -e "/proc/$$/fd/$2" && printf ':123 gamescope-0\n' >&"$1""#, "devbench", "$writer", "$reader"]
+            cmd.args = ["-ec", r#"test ! -e "/dev/fd/$2" && printf ':123 gamescope-0\n' >&"$1""#, "devbench", "$writer", "$reader"]
             let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .MergeStdout,
                 own_group: false, reset_sigpipe: true, detached: true })?
             detach_runner(move child)?
@@ -634,6 +638,11 @@ test "runner detached subprocess inherits ready descriptor and releases it on ex
 test "runner reads complete cgroup components from proc" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid().to_u64()
+        if !std.os.linux() && !std.sys.Fs.exists("/proc/self/cgroup")? {
+            assert !is_pid_owned(pid, STEAM_SCOPE)
+            assert scope_members(STEAM_SCOPE)?.is_empty()
+            return
+        }
         let memberships = std.sys.Fs.read_text("/proc/self/cgroup")?
         assert !memberships.is_empty()
         for line in memberships.lines() {

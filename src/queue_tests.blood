@@ -137,7 +137,7 @@ test "queue resume requires the running DevBench binary even with valid seals" {
         let original = std.sys.Fs.read_text(journal)?
         let state = std.json.decode<QueueJournal>(original)?.state
         assert state.sealed.len() == 1
-        assert state.devbench_sha256 == std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read("/proc/self/exe")?))
+        assert state.devbench_sha256 == std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(std.sys.Process.self_path()?)?))
         // Both journals have valid checksums. Neither proves the same CLI measured the sealed block.
         for digest in [text_digest("different DevBench build"), ""] {
             state.devbench_sha256 = digest.clone()

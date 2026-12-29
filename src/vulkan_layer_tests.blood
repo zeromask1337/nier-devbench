@@ -180,7 +180,7 @@ test "vulkan layer persistent 21-burst session capture and SyncVal (opt-in DEVBE
     provide { std.sys.Host } {
         if (std.sys.Env.var("DEVBENCH_TEST_VULKAN") ?? "") != "1" { return }
         let root_paths = cli_paths()
-        let base = "/home/flippy/.cache/na-render.r0A5gU24"
+        let base = root_paths.lab.clone()
         let layers = std.path.join(root_paths.project, "layers")
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)

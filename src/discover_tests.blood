@@ -2,11 +2,12 @@ namespace devbench
 
 test "coverage scans complete real NVR source when available" {
     provide { std.sys.Host } {
-        if std.sys.Fs.exists(DEFAULT_SOURCE)? {
-            let catalog = NvrCoverageCatalog.scan(DEFAULT_SOURCE)?
+        let source = "${home_dir()}/Projects/nier-vulkan-renderer"
+        if std.sys.Fs.exists(source)? {
+            let catalog = NvrCoverageCatalog.scan(source)?
             let literal = Set.new<str>()
             for sub in ["src", "bridge/shading/src"] {
-                for item in std.fs_ops.walk_dir(std.path.join(DEFAULT_SOURCE, sub))? {
+                for item in std.fs_ops.walk_dir(std.path.join(source, sub))? {
                     let path = item.path
                     if !(path.ends_with(".hpp") || path.ends_with(".cpp") || path.ends_with(".inc")) { continue }
                     let body = std.sys.Fs.read_text(path)?
@@ -26,7 +27,7 @@ test "coverage scans complete real NVR source when available" {
                 let sha = catalog.entries.keys_view()[i]
                 assert literal.contains(sha)
                 let entry = catalog.entries.values_view()[i]
-                let file = std.path.join(DEFAULT_SOURCE, entry.file)
+                let file = std.path.join(source, entry.file)
                 assert std.sys.Fs.read_text(file)?.contains(sha)
                 assert std.json.decode<Map<str, str>>(std.json.encode(entry))?.len() == 4
             }

@@ -1,14 +1,6 @@
 namespace devbench
 
-pub const HOME: str = "/home/flippy"
-pub const STATE_ROOT: str = "/home/flippy/.local/state/nier-devbench"
-pub const LAB: str = "/home/flippy/.cache/na-render.r0A5gU24"
 priv const ROUTE_FIXTURES: str = "tests/fixtures/routes"
-pub const DEV: str = "/home/flippy/.cache/na-render.r0A5gU24/dev/usr"
-pub const LIVE: str = "/home/flippy/.local/share/nier-vulkan-2.1"
-pub const STEAM: str = "/home/flippy/.local/share/Steam"
-pub const GAME: str = "/home/flippy/.local/share/Steam/steamapps/common/NieRAutomata"
-pub const EXE: str = "/home/flippy/.local/share/Steam/steamapps/common/NieRAutomata/NieRAutomata.exe"
 pub const ROUTES: [str; 2] = ["nvr22/results/pacing/v197Steer_01", "nvr2/results/v193Bmove"]
 pub const RUNTIME_FILES: [str; 13] = [
     "run.sh", "build/nvr.so", "build/nvr.json", "bridge/run.sh",
@@ -23,15 +15,35 @@ pub const LEAK_LIMIT: u64 = 8388608
 
 pub struct RunnerPaths {
     pub expected_source: str = ""
-    pub state_root: str = STATE_ROOT
-    pub game: str = GAME
-    pub exe: str = EXE
-    pub saves: str = "/home/flippy/.local/share/Steam/steamapps/compatdata/524220/pfx/drive_c/users/steamuser/Documents/My Games/NieR_Automata"
-    pub lab: str = LAB
-    pub live: str = LIVE
-    pub steam: str = STEAM
-    pub project: str = "/home/flippy/Projects/nier-devbench"
+    pub home: str = ""
+    pub state_root: str = ""
+    pub game: str = ""
+    pub exe: str = ""
+    pub saves: str = ""
+    pub lab: str = ""
+    pub live: str = ""
+    pub steam: str = ""
+    pub project: str = ""
     pub exe_sha256: str = EXE_SHA256
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    // Keep an absent HOME relative so the absolute state path guard rejects
+    // it instead of writing to /.local on a privileged build host.
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "." } else { home }
+}
+
+priv fn runner_paths() -> RunnerPaths needs { std.sys.Env } {
+    let home = home_dir()
+    let steam = "$home/.local/share/Steam"
+    let game = "$steam/steamapps/common/NieRAutomata"
+    let state = std.sys.Env.var("NVR_DEVBENCH_STATE_ROOT") ?? "$home/.local/state/nier-devbench"
+    RunnerPaths {
+        home: home.clone(), state_root: state, lab: "$home/.cache/na-render.r0A5gU24",
+        live: "$home/.local/share/nier-vulkan-2.1", project: "$home/Projects/nier-devbench",
+        saves: "$steam/steamapps/compatdata/524220/$SAVE_REL", steam, exe: "$game/NieRAutomata.exe", game,
+    }
 }
 
 pub fn is_relative_to(path: str, root: str) -> bool {
@@ -96,9 +108,9 @@ priv fn prepend_env(mut env: Map<str, str>, key: str, path: str) {
     env.insert(key.clone(), if prev.is_empty() { path.clone() } else { "$path:$prev" })
 }
 
-pub fn tool_env(lab: str = LAB) -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+pub fn tool_env(lab: str) -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
     let env = host_environment()
-    let dev = if lab == LAB { DEV } else { "$lab/dev/usr" }
+    let dev = "$lab/dev/usr"
     prepend_env(mut env, "PATH", "$dev/bin")
     prepend_env(mut env, "LD_LIBRARY_PATH", "$dev/lib")
     prepend_env(mut env, "XDG_DATA_DIRS", "$dev/share")
@@ -141,16 +153,17 @@ pub fn validate_dxvk_cache(rebuild: bool, cache: Option<str>) fails { DevError }
     }
 }
 
-priv fn expand_home(path: str) -> str {
-    if path == "~" { return HOME }
-    if path.starts_with("~/") { return "$HOME/${path[2..path.len()]}" }
+priv fn expand_home(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return "$home/${path[2..path.len()]}" }
     path.clone()
 }
 
 pub fn validate_source(src_dir: str, paths: RunnerPaths) -> str needs { HostBridge } fails { DevError } {
-    let src = host_realpath(expand_home(src_dir))?
+    let src = host_realpath(expand_home(src_dir, paths.home))?
     for root in [paths.game.clone(), paths.steam.clone(), paths.live.clone(), paths.lab.clone(), "${paths.state_root}/builds"] {
-        if is_relative_to(src, root) { fail value_err("Expected NVR source checkout, got $src") }
+        if !root.is_empty() && is_relative_to(src, root) { fail value_err("Expected NVR source checkout, got $src") }
     }
     for name in ["build.sh", "bridge/build-layer.sh", "bridge/build.sh", "tests/run.sh", "run.sh"] {
         let path = "$src/$name"
@@ -315,8 +328,16 @@ priv fn nvr_suite(src: str, work: str, mut env: Map<str, str>, paths: RunnerPath
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     copy_route_fixtures(src, work, paths.project)?
     make_dirs("$work/bridge/bin")?
-    let _ = checked_run(runner_command(["as", "--64", "-o", "screen.o", "bridge/src/screen.s"], work, env))?
-    let _ = checked_run(runner_command(["ld", "-T", "bridge/src/screen.ld", "-o", "bridge/bin/screen.bin", "screen.o"], work, env))?
+    // Apple as/ld cannot assemble and link the x86-64 ELF screen helper.
+    if std.os.macos() {
+        let _ = checked_run(runner_command(["clang", "-target", "x86_64-linux-gnu", "-c", "-o",
+            "screen.o", "bridge/src/screen.s"], work, env))?
+        let _ = checked_run(runner_command(["zig", "ld.lld", "-m", "elf_x86_64", "-T",
+            "bridge/src/screen.ld", "-o", "bridge/bin/screen.bin", "screen.o"], work, env))?
+    } else {
+        let _ = checked_run(runner_command(["as", "--64", "-o", "screen.o", "bridge/src/screen.s"], work, env))?
+        let _ = checked_run(runner_command(["ld", "-T", "bridge/src/screen.ld", "-o", "bridge/bin/screen.bin", "screen.o"], work, env))?
+    }
     env.insert("NVR_TEST_EXE", paths.exe.clone())
     env.insert("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=1")
     env.insert("UBSAN_OPTIONS", "halt_on_error=1")

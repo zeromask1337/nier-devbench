@@ -8,7 +8,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "getuid", "open", "flock", "close", "link", "symlink", "lstat", "stat", "realpath",
-            "chmod", "utimensat", "pipe2", "fcntl", "poll", "read",
+            "chmod", "utimensat", "pipe", "fcntl", "poll", "read",
             "dlopen", "dlsym", "dlclose", "@indirect", "devbench_x11_ignore_error",
         ]
         linux: Link { libs: ["dl"] }

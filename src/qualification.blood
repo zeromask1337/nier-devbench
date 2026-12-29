@@ -318,7 +318,7 @@ priv fn collect_control(summary: ControlSummary, plan: BenchmarkPlan, mut sessio
 }
 
 priv fn qualify_controls(command: str, controls: Vec<str>, policy: QualificationPolicy, paths: RunnerPaths)
-    -> QualificationReport needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    -> QualificationReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
     let catalog = load_locations()?
     let configuration: Option<ControlConfiguration> = .None
     let sessions = Set.new<str>()

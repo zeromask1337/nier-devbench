@@ -72,7 +72,7 @@ priv fn history_source(source: Option<SourceRecord>) fails { DevError } {
 priv fn history_arm(record: CommandRecord, index: u64, build: str, options: Map<str, str>, paths: RunnerPaths)
     -> HistoryArm needs { std.sys.Fs, HostBridge } fails { DevError } {
     let stage = record.stages[index]
-    if build != stage.name && expand_home(build) != "${paths.state_root}/builds/${stage.name}" {
+    if build != stage.name && expand_home(build, paths.home) != "${paths.state_root}/builds/${stage.name}" {
         fail value_err("Stage does not match the requested build")
     }
     let arm = HistoryArm { build: stage.name.clone(), stage_evidence: stage.evidence.clone() }
