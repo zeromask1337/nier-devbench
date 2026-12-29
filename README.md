@@ -9,7 +9,7 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 ## Architecture
 
 - **Blood CLI and host services** (`package.blood`, `src/*.blood`, `bin/devbench`)
-  The CLI selects a Linux x86-64 NVIDIA or FX SteamOS ARM64 session layer. Both use the same camera and IPC commands, location catalog, benchmark loop, Vulkan profiler, analyzers, reports, queue and evidence store. The macOS ARM64 build supports offline work and forwarded companion IPC. Blood uses the system libc directly for files, locks, timestamps and pipes. NVML, X11 and XTest are resolved on demand in `src/host_nvml.blood` and `src/host_x11.blood`. Offline commands need no GPU driver or display.
+  The CLI selects a Linux x86-64 NVIDIA or FX SteamOS ARM64 session layer. Both use the same camera and IPC commands, location catalog, benchmark loop, Vulkan profiler, analyzers, reports, queue and evidence store. The macOS ARM64 build also controls disposable FX guests and supports offline work and forwarded companion IPC. Blood uses the system libc directly for files, locks, timestamps and pipes. NVML, X11 and XTest are resolved on demand in `src/host_nvml.blood` and `src/host_x11.blood`. Offline commands need no GPU driver or display.
 - **[Companion IPC DLL](companion/README.md)** (`companion/core/src/*.blood`)
   Blood implements the Windows loader, XInput forwarding, IPC, numeric formatting, synchronization, engine calls and camera controls.
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 23 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
@@ -17,6 +17,8 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
   Reboot-proof state under `~/.local/state/nier-devbench/` (warm Proton 11.0 prefix, persistent DXVK/NVIDIA shader caches, disposable per-run save overlay copied read-only from real Steam saves, reflinked private launch workspace, headless Gamescope 3.17.0 + managed systemd user scopes, dedicated PipeWire null sink with strict teardown verification, automatic headless zero-GPU Steam management, state-driven title bootstrap, 1600×900 stall detection, NVML + `nvidia-smi pmon` GPU clock/throttle/competitor guard, and before/after protected-file SHA-256 integrity checks).
 - **FX SteamOS ARM64 runner** ([session layer](src/fx_steamos.blood), [focus](src/fx_focus.blood), [guest guard](src/fx_guard.blood))
   The guest reuses Steam and Gamescope, launches a private game and Proton prefix in one transient user service, and verifies window ownership before sending input. All FX results are exploratory.
+- **[macOS FX controller](src/macos_fx.blood)** ([host transport](tools/fx_host.py), [guest transport](tools/fx_guest.py))
+  The Mac validates the guest bundle, boots a disposable APFS clone, attaches pre-run and post-run host observations and verifies the returned guest evidence. The two Linux session layers own all game operations.
 - **Vulkan profiler and shader auditor** (`layers/src/*.blood`, `src/profiler.blood`, `src/discover.blood`, `src/nvr_counters.blood`)
   Blood handles Vulkan dispatch, synchronization, query pools, recording, shader identification, the sample-shading audit and chunked PPM output. The CLI converts the lossless captures to PNG.
   `VK_LAYER_LOCAL_nier_devbench` provides always-on lightweight frame/swapchain logging, unlimited repeatable per-location GPU timestamp bursts (fresh `VkQueryPool` per burst, zero residual ticks), sample-shading audits across MSAA layouts, opt-in shader capture and particle overdraw queries, and on-demand lossless 2560×1440 swapchain PNG capture. Native Blood analyzers classify all NieR passes (`R07`, `R08/DR`, `R09`, `R10`, `R11`, `X1`, `C1`, `C2`, `R12–R16`, `R17–R25`, `R26`, `R27`, `R29`, `R32_Motion`, `R32_Effects`, `R34–R49`, `R50`, `R53`, `Barriers`, `Gaps`), cross-reference observed shaders against `nier-vulkan-renderer` (`src/` & `bridge/shading/src/`), and collect per-zone NVR 3.1 activation/fallback counters.
@@ -96,6 +98,30 @@ The flag overrides `DEVBENCH_BACKEND`. Linux x86-64 defaults to
 `linux-nvidia`. Linux ARM64 with the FX layer marker defaults to
 `fx-steamos`. Explicit selections fail on incompatible hosts. Leave the
 selector unset for offline use on macOS.
+
+#### Run from macOS
+
+Use a stopped, trusted launcher with Steam auto-login, the installed game and
+a working slot zero. **Steam goes online and captures are private.** Read the
+[FX controller prerequisites and evidence contract](docs/fx-steamos.md) before
+starting. Build both targets above and install `sshpass`. This example runs
+one exploratory stock control block. Choose a new output directory each time.
+
+```bash
+bin/devbench fx abba --a stock --b stock --pairs 1 --locations flooded_city \
+  --motion still --seconds 3 --profile --capture-once --warmup 1 --out build/fx-aa
+# Use the controller ID printed on stderr.
+bin/devbench verify "$ID" --command fx --build stock
+bin/devbench compare build/fx-aa/result
+bin/devbench report build/fx-aa/result --out build/fx-aa/report.html
+```
+
+`fx sweep` and `fx abba` reuse the guest benchmark flags. Add `--dry-run` to
+count work without booting. `--out` always selects a new **host** directory.
+The host receipt has its own `macos-fx-steamos-arm64` platform. The exported
+summary stays in the FX guest cohort. Both are exploratory.
+
+#### Run inside SteamOS
 
 Inside a disposable FX guest, copy the **whole** guest build directory to
 guest storage and run from its root. A sweep manages its own session.

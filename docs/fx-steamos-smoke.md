@@ -5,6 +5,9 @@ Steam build 26534214 of NieR:Automata. This is a DevBench compatibility
 probe using stock Proton. It does not qualify a renderer, GPU timing accuracy
 or a benchmark session.
 
+For managed sweeps and stock A/A runs use the [macOS FX controller](fx-steamos.md).
+The lower-level probes below exercise individual integration points.
+
 ## Reproduce on the Mac
 
 Use a trusted, stopped FX guest with Steam auto-login, an installed game and
@@ -232,7 +235,7 @@ above in mind. The backend selector is recorded separately from the
 command-first `argv`. Queue journals bind the backend and executable.
 History excludes foreign receipts and never selects an FX release baseline.
 
-Phase 4 can manage the VM and both loopback forwards. Set
-`DEVBENCH_IPC_PORT=17920` explicitly on both ends and keep the SSH master
-alive through the last camera check. The Mac can analyze copied files
-after guest teardown.
+The [controller](fx-steamos.md) manages the VM and loopback forwarding,
+sets `DEVBENCH_IPC_PORT=17920` in the guest and waits for the final host
+observation before sealing the guest receipt. Only controller exports include
+the additional binding needed for offline verification on the Mac.
