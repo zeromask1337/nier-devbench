@@ -193,3 +193,34 @@ test "guest frame PID is unique, belongs to the unit and never comes from a diff
         assert (try fx_game_pid("/prof", unit)).is_err()
     }
 }
+
+test "empty selectors are absent and telemetry cannot shadow a bound summary" {
+    let (backend, _) = backend_args(["state"], .Some(""), true, .Some(.Aarch64), true)?
+    assert backend == .Fx
+    assert (try backend_args(["--backend="], .None, true, .Some(.X86_64), false)).is_err()
+    assert telemetry_path(.Some(""))?.is_none() && telemetry_path(.None)?.is_none()
+    assert (try telemetry_path(.Some("/run/summary.json"))).is_err()
+    assert telemetry_path(.Some("/run/host.json"))? == .Some("/run/host.json")
+}
+
+test "summary rejects foreign warmups and nested probe history in either direction" {
+    for backend in [Backend.Fx, Backend.Nvidia] {
+        let identity = std.json.encode(backend_platform(backend))
+        let warmup = if backend == .Fx { "warmup" } else { "guest_warmup" }
+        let probe = if backend == .Fx { "sample" } else { "guest" }
+        for field in [r#""KEY":[{}]"#.replace("KEY", warmup),
+            r#""gpu_guard":[{"attempts":[{"pre":{"history":[{"KEY":{}}]}}]}]"#.replace("KEY", probe)] {
+            let doc = std.json.Value.parse("${identity[0..identity.len() - 1]},$field}")?
+            assert (try summary_platform(doc)).is_err()
+        }
+    }
+}
+
+test "FX layer names require a nonempty ASCII word suffix" {
+    provide { std.sys.MemFs } {
+        for suffix in ["", "a:b", "a/b", "foo-bar", "é", "a b", "a.b"] {
+            fixture_file("/layer/nier.json", r#"{"layer":{"name":"VK_LAYER_SUFFIX","library_path":"nier.so"}}"#.replace("SUFFIX", suffix))?
+            assert (try fx_layer_name("/layer")).is_err()
+        }
+    }
+}

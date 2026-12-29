@@ -51,6 +51,10 @@ priv fn summary_platform(doc: std.json.Value) -> Platform fails { DevError } {
     }
     // Old runs have no guest probes. A stripped or swapped summary header
     // must not turn a guest sample into a native baseline.
+    let foreign = if backend == .Fx { "warmup" } else { "guest_warmup" }
+    if doc.get_view(foreign) is .Some(rows) && (!rows.is_array() || rows.len() != 0) {
+        fail value_err("Incompatible $foreign in benchmark summary")
+    }
     if doc.get_view("gpu_guard") is .Some(gates) {
         for i in 0..gates.len() {
             let .Some(gate) = gates.at_view(i) else { continue }
@@ -72,6 +76,12 @@ priv fn summary_platform(doc: std.json.Value) -> Platform fails { DevError } {
 }
 
 priv fn check_probe_platform(check: std.json.Value, backend: Backend) fails { DevError } {
+    if check.get_view("history") is .Some(history) {
+        if !history.is_array() { fail value_err("Invalid guard history") }
+        for i in 0..history.len() {
+            if history.at_view(i) is .Some(sample) { check_probe_platform(sample, backend)? }
+        }
+    }
     if (backend == .Nvidia && check.get_view("guest").is_some()) ||
         (backend == .Fx && check.get_view("sample").is_some()) {
         fail value_err("Incompatible guest and NVML probes")
@@ -80,7 +90,7 @@ priv fn check_probe_platform(check: std.json.Value, backend: Backend) fails { De
 
 priv fn backend_args(args: Vec<str>, env: Option<str>, linux: bool, cpu: Option<std.os.CpuArch>, fx: bool)
     -> (Backend, Vec<str>) fails { DevError } {
-    let requested = env.clone()
+    let requested: Option<str> = if env is .Some("") { .None } else { env.clone() }
     let skip = 0u64
     if !args.is_empty() {
         if args[0] == "--backend" {

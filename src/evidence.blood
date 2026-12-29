@@ -319,10 +319,19 @@ priv fn run_recorded(cmd: DevCommand, argv: Vec<str>) -> str
     result?
 }
 
+priv fn telemetry_path(path: Option<str>) -> Option<str> fails { DevError } {
+    if path is .Some(file) && !file.is_empty() {
+        if file.ends_with("/summary.json") { fail value_err("Reserved host telemetry filename") }
+        return .Some(file.clone())
+    }
+    .None
+}
+
 priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Result<str, DevError>, paths: RunnerPaths)
     -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, HostBridge, std.sys.Stdio } fails { DevError } {
     if result.is_ok() && paths.backend == .Fx {
-        if (cmd is .Sweep { .. } || cmd is .Abba { .. }) && std.sys.Env.var("DEVBENCH_HOST_TELEMETRY") is .Some(path) {
+        if (cmd is .Sweep { .. } || cmd is .Abba { .. })
+            && telemetry_path(std.sys.Env.var("DEVBENCH_HOST_TELEMETRY"))? is .Some(path) {
             if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Unsafe host telemetry attachment") }
             record_artifact(mut record, path)?
             record.host_telemetry = .Some(path.clone())

@@ -43,7 +43,11 @@ priv fn fx_layer_name(dir: str) -> str needs { std.sys.Fs } fails { DevError } {
     let manifest = std.json.decode<FxManifest>(json) catch { e => fail json_to_dev(e) }
     let layer = manifest.layer
     if !runner_has(["./nier.so", "nier.so"], layer.library_path) || !layer.name.starts_with("VK_LAYER_") ||
-        layer.name.contains(":") { fail value_err("Expected a local ARM64 nier.so Vulkan manifest") }
+        layer.name.len() <= 9 { fail value_err("Expected a local ARM64 nier.so Vulkan manifest") }
+    for i in 9..layer.name.len() {
+        let c = layer.name.byte(i)
+        if !is_ascii_alnum(c) && c != '_' { fail value_err("Invalid Vulkan layer name") }
+    }
     layer.name.clone()
 }
 

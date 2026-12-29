@@ -199,7 +199,8 @@ priv fn queue_gate_ok(gate: GateEvidence, tag: str, profile: bool, backend: Back
     if (gate.profile ?? gate.tag ?? "") != tag { return false }
     let last = gate.attempts[gate.attempts.len() - 1]
     let .Some(post) = last.post else { return false }
-    if !gate_matches(last, backend) || !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
+    for attempt in gate.attempts { if !gate_matches(attempt, backend) { return false } }
+    if !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
     for sample in last.samples { if !sample.ok { return false } }
     true
 }
@@ -227,6 +228,7 @@ priv fn validate_queue_block(block: BenchmarkPlan, output: str, backend: Backend
     let contents = read_evidence_text(output)?
     let summary = std.json.decode<RunSummary>(contents) catch { e => fail json_to_dev(e) }
     check_platform(summary.identity, backend_platform(backend))?
+    if (backend == .Fx && !summary.warmup.is_empty()) || (backend == .Nvidia && !summary.guest_warmup.is_empty()) { fail bad }
     let warmups = if backend == .Fx { summary.guest_warmup.len() } else { summary.warmup.len() }
     let rows = 4 * block.locations.len() * block.motions.len()
     if summary.command != "abba" || summary.integrity.len() != 4 || summary.results.len() != rows ||

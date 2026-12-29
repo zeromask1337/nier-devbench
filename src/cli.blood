@@ -133,7 +133,7 @@ priv struct TimingArgs {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "devbench", version: "0.5.0", about: "NieR DevBench · renderer benchmark tools [--backend linux-nvidia|fx-steamos]")
+@cli.Command(name: "devbench", version: "0.6.0", about: "NieR DevBench · renderer benchmark tools [--backend linux-nvidia|fx-steamos]")
 priv enum DevCommand {
     /// Jump to a catalog location and wait for gameplay
     Warp {
@@ -383,12 +383,13 @@ priv fn legacy_reader(src: str, tool: str, args: Vec<str>) -> str
     checked_run(runner_command(argv, root, tool_env(runner_paths().lab)))?
 }
 
-priv fn analyze_saved(cmd: AnalysisCommand, state_root: str) -> str
+priv fn analyze_saved(cmd: AnalysisCommand, state_root: str, backend: Backend = .Nvidia) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, HostBridge }
     fails { DevError } {
     match cmd {
         .Qualify { command, controls, policy, strict } => {
             let paths = runner_paths()
+            paths.backend = backend
             paths.state_root = state_root.clone()
             let report = qualify_controls(command, controls, policy, paths)?
             let json = std.json.encode_pretty(report)
@@ -1323,7 +1324,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
                 label_a: label_a.clone(), label_b: label_b.clone(), crop_size, num_crops, metrics_only,
             })?),
         .VisualRegression { baseline, candidate, out, limits } => visual_regression(baseline, candidate, out, limits)?,
-        .Analyze(action) => analyze_saved(action, runner_paths().state_root)?,
+        .Analyze(action) => analyze_saved(action, runner_paths().state_root, SessionRuntime.backend())?,
     }
 }
 
