@@ -138,9 +138,9 @@ pub fn LocationSpec.from_dict(row: std.json.Value) -> LocationSpec fails { DevEr
 
 pub const CATALOG: str = "config/locations.json"
 
-pub fn catalog_path() -> str needs { std.sys.Fs } {
+pub fn catalog_path() -> str needs { std.sys.Fs, std.sys.Process } {
     // Installed binaries can live under bin/ or a nested build directory.
-    for base in [std.sys.Fs.read_link("/proc/self/exe") ?? "", std.sys.Fs.resolve(".") ?? ""] {
+    for base in [std.sys.Process.self_path() ?? "", std.sys.Fs.resolve(".") ?? ""] {
         let dir = base.clone()
         while !dir.is_empty() {
             let path = std.path.join(dir, CATALOG)
@@ -153,7 +153,7 @@ pub fn catalog_path() -> str needs { std.sys.Fs } {
     CATALOG
 }
 
-pub fn load_locations(path: str = "") -> Map<str, LocationSpec> needs { std.sys.Fs } fails { DevError } {
+pub fn load_locations(path: str = "") -> Map<str, LocationSpec> needs { std.sys.Fs, std.sys.Process } fails { DevError } {
     let src = std.sys.Fs.read_text(if path.is_empty() { catalog_path() } else { path.clone() }) catch {
         std.Malformed { .. } => fail value_err("Invalid UTF-8 catalog"),
         e => fail io_to_dev(e),
@@ -173,7 +173,7 @@ pub fn load_locations(path: str = "") -> Map<str, LocationSpec> needs { std.sys.
     catalog
 }
 
-pub fn get_location(id: str, path: str = "") -> LocationSpec needs { std.sys.Fs } fails { DevError } {
+pub fn get_location(id: str, path: str = "") -> LocationSpec needs { std.sys.Fs, std.sys.Process } fails { DevError } {
     let catalog = load_locations(path)?
     catalog.remove(id) ?? fail err("KeyError", id)
 }

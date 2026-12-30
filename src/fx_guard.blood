@@ -1,0 +1,87 @@
+namespace devbench
+
+// No dynamic NVIDIA API capability is provided to the guest runtime.
+priv layer NoNvml: NvmlWorker {
+    fn open(_index: u32) -> NvmlHandle fails { DevError } { fail runtime_err("NVML unavailable on FX") }
+    fn close(_handle: NvmlHandle) {}
+    fn read(_handle: NvmlHandle) -> NvmlSample fails { DevError } { fail runtime_err("NVML unavailable on FX") }
+}
+
+@derive(Copy, std.Json)
+priv struct GuestSample {
+    mono_ns: i64
+    load_1m: f64
+    logical_cpus: u64
+    available_kib: u64
+}
+
+priv fn guest_sample(load: str, memory: str, stat: str, compilers: Vec<str>, mono_ns: i64)
+    -> GateSampleReport fails { DevError } {
+    let avg = std.num.parse_f64(load.split_whitespace().get(0) ?? "") ?? -1.0
+    let cpus = 0u64
+    for line in stat.lines() {
+        if line.len() > 3 && line.starts_with("cpu") && is_ascii_digit(line.byte(3)) { cpus += 1 }
+    }
+    let available: Option<u64> = .None
+    for line in memory.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() == 3 && fields[0] == "MemAvailable:" && fields[2] == "kB" {
+            available = try std.num.parse_u64(fields[1])
+        }
+    }
+    if !is_finite_f64(avg) || avg < 0.0 || cpus == 0 || available.is_none() {
+        fail runtime_err("Invalid guest load or memory counters")
+    }
+    let kib = available ?? 0
+    let reasons = Vec.new<str>()
+    if !compilers.is_empty() { reasons.push("compilers") }
+    if avg > 2.0 * cpus.to_f64() { reasons.push("load_1m") }
+    if kib < 524288 { reasons.push("available_kib") }
+    GateSampleReport { ok: reasons.is_empty(), retryable: false, reasons, competitors: [], compilers: compilers.clone(),
+        guest: .Some(GuestSample { mono_ns, load_1m: avg, logical_cpus: cpus, available_kib: kib }) }
+}
+
+priv fn probe_guest() -> GateSampleReport needs { std.sys.Fs } fails { DevError } {
+    guest_sample(profile_text("/proc/loadavg")?, profile_text("/proc/meminfo")?, profile_text("/proc/stat")?,
+        active_compilers()?, std.perf.now_ns().to_i64())?
+}
+
+priv layer GuestProbe: GpuProbe needs { std.sys.Fs } {
+    fn sample(_full: bool) -> GateSampleReport fails { DevError } { probe_guest()? }
+}
+
+priv fn check_guest_load() needs { std.sys.Fs } fails { DevError } {
+    let report = probe_guest()?
+    if !report.ok { fail runtime_err("Guest busy: ${std.json.encode(report)}") }
+}
+
+// SSH can accept connections in the middle of the SteamOS boot spike.
+// Wait only before starting the first session. Never retry a measured window.
+priv fn await_guest_idle() needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+    let start = runner_ms()
+    loop {
+        let report = probe_guest()?
+        if report.ok { return }
+        if runner_ms() - start >= 90000 { fail timeout_err("Guest busy after boot: ${std.json.encode(report)}") }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct GuestWarmup { requested_s: f64, elapsed_s: f64, samples: u64 }
+
+priv fn warmup_guest(seconds: f64) -> GuestWarmup needs { GpuProbe, std.sys.Clock } fails { DevError } {
+    let start = std.sys.Clock.now()
+    let duration = std.f64.ceil(seconds * 1.0e9).to_u64()
+    let elapsed = 0u64
+    let samples = 0u64
+    loop {
+        let check = GpuProbe.sample(false)?
+        if !check.ok { fail runtime_err("Guest busy during warmup: ${std.json.encode(check)}") }
+        samples += 1
+        elapsed = std.sys.Clock.now() - start
+        if elapsed >= duration { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(500000000u64, duration - elapsed)))
+    }
+    GuestWarmup { requested_s: seconds, elapsed_s: elapsed.to_f64() / 1.0e9, samples }
+}

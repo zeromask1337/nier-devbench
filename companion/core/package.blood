@@ -1,6 +1,6 @@
 Package {
     name: "companion"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "companion.main"
     ffi: Ffi {
         symbols: [

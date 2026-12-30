@@ -1,0 +1,167 @@
+namespace devbench
+
+priv const NIER_APP: u64 = 524220
+
+priv fn fx_atom(atom: u64) -> u64 fails { DevError } {
+    if atom == 0 { fail runtime_err("Cannot intern Gamescope property") }
+    atom
+}
+
+priv fn fx_change(c: X11Connection, wid: u64, name: std.ffi.CStr, value: u64)
+    needs { X11Api } fails { DevError } {
+    let atom = fx_atom(X11Api.atom(c.atom, c.display, name, 0))?
+    if value == 0 {
+        let _ = X11Api.delete(x11_symbol(c.x11, c"XDeleteProperty")?, c.display, wid, atom)
+    } else {
+        let data = value
+        // XA_CARDINAL, PropModeReplace. Xlib expects native long storage for format 32.
+        let _ = X11Api.change(x11_symbol(c.x11, c"XChangeProperty")?, c.display, wid, atom, 6, 32, 0, mut data, 1)
+    }
+    let _ = X11Api.sync(c.sync, c.display, 0)
+}
+
+priv fn fx_previous_app() -> u64 needs { X11Api, std.Unsafe } fails { DevError } {
+    let c = x11_open(c":0")?
+    defer x11_close(c)
+    x11_property(c, c.root, c"GAMESCOPECTRL_BASELAYER_APPID", 32)
+}
+
+priv fn fx_restore_app(previous: u64) needs { X11Api, std.Unsafe } fails { DevError } {
+    let c = x11_open(c":0")?
+    defer x11_close(c)
+    x11_grab(c)?
+    defer x11_ungrab(c)?
+    if x11_property(c, c.root, c"GAMESCOPECTRL_BASELAYER_APPID", 32) == NIER_APP {
+        fx_change(c, c.root, c"GAMESCOPECTRL_BASELAYER_APPID", previous)?
+    }
+}
+
+priv fn fx_window(c: X11Connection, pid: u64) -> u64 needs { X11Api, std.Unsafe } fails { DevError } {
+    let root = 0u64
+    let parent = 0u64
+    let children = 0u64
+    let count = 0u32
+    let ok = X11Api.tree(x11_symbol(c.x11, c"XQueryTree")?, c.display, c.root, mut root, mut parent, mut children, mut count)
+    if ok == 0 || children == 0 { fail runtime_err("Cannot enumerate FX windows") }
+    defer { let _ = X11Api.free_property(c.free_property, children) }
+    let found = 0u64
+    for i in 0..count.to_u64() {
+        let wid = std.ffi.Ptr.from_raw<u64>(children).read_at(i)
+        if x11_property(c, wid, c"WM_CLASS", 8) == 1 &&
+            x11_property(c, wid, c"WM_NAME", 8, "NieR:Automata") == 1 && x11_property(c, wid, c"_NET_WM_PID", 32) == pid {
+            if found != 0 { fail runtime_err("Ambiguous FX game window") }
+            found = wid
+        }
+    }
+    if found == 0 { fail runtime_err("No matching FX game window for PID $pid") }
+    found
+}
+
+priv fn fx_acquire(mut window: GameWindow) needs { X11Api, std.Unsafe, std.sys.Clock, WindowIO } fails { DevError } {
+    let c = window.handle
+    {
+        x11_grab(c)?
+        defer x11_ungrab(c)?
+        window.wid = fx_window(c, window.pid)?
+        fx_change(c, window.wid, c"STEAM_GAME", NIER_APP)?
+    }
+    let control = x11_open(c":0")?
+    defer x11_close(control)
+    fx_change(control, control.root, c"GAMESCOPECTRL_BASELAYER_APPID", NIER_APP)?
+    let start = runner_ms()
+    while x11_property(control, control.root, c"GAMESCOPE_FOCUSED_APP", 32) != NIER_APP {
+        if runner_ms() - start > 10000 { fail timeout_err("Gamescope did not focus 524220") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    x11_grab(c)?
+    defer x11_ungrab(c)?
+    if fx_window(c, window.pid)? != window.wid { fail runtime_err("FX game window changed") }
+    let _ = X11Api.set_focus(x11_symbol(c.x11, c"XSetInputFocus")?, c.display, window.wid, 2, 0)
+    if window.geometry()?.is_none() { fail runtime_err("FX focus verification failed") }
+}
+
+priv fn fx_prompt(state: CompanionState, title: i64, step: i64) -> bool {
+    !state.in_gameplay && !state.is_loading && state.title_state == title &&
+        (title == 7 || state.title_step == step)
+}
+
+priv fn fx_wait_prompt(port: u64, title: i64, step: i64)
+    needs { CompanionReader, std.sys.Clock } fails { DevError } {
+    let start = runner_ms()
+    loop {
+        let state = CompanionReader.state(port)?
+        if fx_prompt(state, title, step) { return }
+        if runner_ms() - start > 15000 { fail timeout_err("Expected title $title/$step, saw ${state.title_state}/${state.title_step}") }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+priv fn fx_load_slot(mut window: GameWindow, port: u64)
+    needs { CompanionReader, WindowIO, std.sys.Clock } fails { DevError } {
+    for (title, step, delay) in [(2i64, 6i64, 2500i64), (3, 2, 1500), (4, 1, 1000)] {
+        fx_wait_prompt(port, title, step)?
+        std.sys.Clock.sleep(std.time.millis(500))
+        for _ in 0..4u64 {
+            if !fx_prompt(CompanionReader.state(port)?, title, step) { break }
+            window.tap("Return")?
+            std.sys.Clock.sleep(std.time.millis(delay))
+            if title != 2 { break }
+        }
+    }
+    window.tap("Left")?
+    std.sys.Clock.sleep(std.time.millis(350))
+    window.tap("Return")?
+    std.sys.Clock.sleep(std.time.millis(2400))
+    fx_wait_prompt(port, 7, 0)?
+    window.tap("Return")?
+    let start = runner_ms()
+    while runner_ms() - start < 90000 {
+        std.sys.Clock.sleep(std.time.millis(500))
+        if gameplay_ready(CompanionReader.state(port)?) { return settle_gameplay(port)? }
+    }
+    fail timeout_err("FX slot zero did not reach gameplay")
+}
+
+priv fn fx_game_pid(dir: str, unit: str) -> Option<u64> needs { std.sys.Fs } fails { DevError } {
+    let found: Option<u64> = .None
+    for entry in list_strict(dir)? {
+        if !entry.name.starts_with("frames-") || !entry.name.ends_with(".csv") || !(entry.kind is .File) { continue }
+        let pid = std.num.parse_u64(entry.name[7..entry.name.len() - 4]) ?? 0
+        if found.is_some() || !is_pid_owned(pid, unit) { fail runtime_err("Unexpected FX frame log PID $pid") }
+        found = .Some(pid)
+    }
+    found
+}
+
+priv fn fx_navigate(mut session: SessionInfo)
+    needs { std.sys.Fs, std.sys.Clock, X11Api, std.Unsafe, WindowIO, CompanionReader } fails { DevError } {
+    let unit = fx_unit(session.id)?
+    let start = runner_ms()
+    let port = session.ipc_port
+    while runner_ms() - start < 110000 {
+        std.sys.Clock.sleep(std.time.millis(250))
+        if scope_members(unit)?.is_empty() { fail runtime_err("FX game service exited before title") }
+        let log = std.sys.Fs.read_text("${session.log_dir}/companion.log") ?? ""
+        if !log.contains("listening on 127.0.0.1:$port") { continue }
+        let .Some(pid) = fx_game_pid(session.prof_dir, unit)? else { continue }
+        if CompanionReader.state(port)?.title_state != 2 { continue }
+        if session.build == "fx-msaa" {
+            let maps = profile_text("/proc/$pid/maps")?
+            if !maps.contains("/sessions/${session.id}/nvr/nier.so") { fail runtime_err("Staged FX layer is not mapped") }
+        }
+        let handle = x11_open(c":1")?
+        handle.guest = true
+        // The shared display remains owned by SteamOS. Pin the service's frame writer.
+        let window = GameWindow { handle, server_pid: 0, gs_unit: "", game_unit: unit.clone(), pid }
+        defer window.close()
+        fx_acquire(mut window)?
+        fx_load_slot(mut window, port)?
+        let .Some(frame) = WindowIO.frame(session.prof_dir)? else { fail runtime_err("Missing FX presents") }
+        if frame.width != 2560 || frame.height != 1440 { fail runtime_err("Expected 1440p FX gameplay") }
+        session.pid = .Some(pid)
+        session.window_id = .Some(window.wid)
+        session.gameplay_verified = .Some(true)
+        return
+    }
+    fail timeout_err("FX companion or game title did not become ready")
+}

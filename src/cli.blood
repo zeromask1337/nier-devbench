@@ -72,6 +72,8 @@ priv enum AnalysisCommand {
         src: str
         @cli.Command(positional: true) directory: str
     }
+    /// Convert a lossless profiler PPM readback to PNG
+    Capture { @cli.Command(positional: true) path: str, out: str }
     /// Analyze a saved profiler burst
     Profile {
         @cli.Command(positional: true) path: str
@@ -131,7 +133,7 @@ priv struct TimingArgs {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "devbench", version: "0.5.0", about: "NieR DevBench · renderer benchmark tools")
+@cli.Command(name: "devbench", version: "0.6.0", about: "NieR DevBench · renderer benchmark tools [--backend linux-nvidia|fx-steamos]")
 priv enum DevCommand {
     /// Jump to a catalog location and wait for gameplay
     Warp {
@@ -152,6 +154,8 @@ priv enum DevCommand {
         keep_steam: bool
         @cli.Command(value_name: "KEY=VAL") opt: Vec<str>
     }
+    /// Run fx sweep or fx abba on a disposable macOS ARM64 clone (--out selects a new host directory)
+    Fx
     /// Benchmark a build across locations
     Sweep {
         build: str
@@ -311,7 +315,7 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
     }
     let cmd = cli.parse<DevCommand>(tokens)?
     if cmd is .TestNvr { spirv_replay: .Some(spec), .. } {
-        let _ = parse_spirv_replay(spec, STATE_ROOT)?
+        let _ = parse_spirv_replay(spec, "")?
     }
     // Reject oversized A/B/B/A runs before evidence collection hashes the
     // staged files for either arm. Each block always launches four sessions.
@@ -373,20 +377,23 @@ priv fn add_burst(mut profiles: Map<str, Vec<CoverageProfile>>, location: str, m
 // readers behind typed commands and never hand a caller's shell text to a runner.
 priv fn legacy_reader(src: str, tool: str, args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, HostBridge } fails { DevError } {
-    let root = host_realpath(expand_home(src))?
+    let root = host_realpath(expand_home(src, home_dir()))?
     let path = "$root/tools/$tool.py"
     if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Missing renderer tool $path") }
     let argv: Vec<str> = ["python3", "-B", path]
     for arg in args { argv.push(arg.clone()) }
-    checked_run(runner_command(argv, root, tool_env()))?
+    checked_run(runner_command(argv, root, tool_env(runner_paths().lab)))?
 }
 
-priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
+priv fn analyze_saved(cmd: AnalysisCommand, state_root: str, backend: Backend = .Nvidia) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, HostBridge }
     fails { DevError } {
     match cmd {
         .Qualify { command, controls, policy, strict } => {
-            let report = qualify_controls(command, controls, policy, RunnerPaths { state_root: state_root.clone() })?
+            let paths = runner_paths()
+            paths.backend = backend
+            paths.state_root = state_root.clone()
+            let report = qualify_controls(command, controls, policy, paths)?
             let json = std.json.encode_pretty(report)
             if strict && !report.eligible {
                 std.sys.Stdio.write_out("$json\n") catch { e => fail io_to_dev(e) }
@@ -419,6 +426,12 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
                 copy_regular("$root/$name", "$dir/$name")?
             }
             legacy_reader(src, "analyze", [dir.clone()])?
+        },
+        .Capture { path, out } => {
+            if std.sys.Fs.exists(out) catch { e => fail io_to_dev(e) } {
+                fail value_err("Capture output already exists: $out")
+            }
+            ppm_to_png(path, out)?
         },
         .Profile { path, tag, require_layout, require_fs, require_color_extent } => {
             let target = profile_target(require_layout, require_fs, require_color_extent)?
@@ -463,7 +476,7 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str = STATE_ROOT) -> str
                 let i = item.find("=") ?? fail value_err("Expected LOCATION=PATH")
                 add_burst(mut groups, item[0..i].clone(), .Path { path: item[i + 1..item.len()].clone() })
             }
-            analyze_coverage_json(groups, NvrCoverageCatalog.scan(src)?)?
+            analyze_coverage_json(groups, NvrCoverageCatalog.scan(expand_home(src, home_dir()))?)?
         },
     }
 }
@@ -478,6 +491,7 @@ priv layer LiveCompanionReader: CompanionReader needs { std.sys.Env, std.sys.Fs,
             is_loading: ipc_truth(s.get("is_loading") ?? .Null),
             is_fading: ipc_truth(s.get("is_fading") ?? .Null),
             in_title: ipc_truth(s.get("in_title") ?? .Null),
+            title_step: (s.get("title_step") ?? .Null).as_i64() ?? -1,
             title_state: (s.get("title_state") ?? .Null).as_i64() ?? -1,
             frame: (s.get("frame") ?? .Null).as_u64(),
             fps: std.num.clamp(fps, 0.0, 120.0).to_u64(),
@@ -723,6 +737,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
 
 @derive(std.Json)
 priv struct BenchmarkRow {
+    @std.Json(omit_empty) backend: str = ""
     @std.Json(flatten) stats: Measurement
     @std.Json(omit_empty) scene: Option<SceneQuality> = .None
     location: str
@@ -753,6 +768,7 @@ priv struct IntegrityCheck { session: str, protected_paths: str = "verified" }
 
 @derive(std.Json)
 priv struct RunSummary {
+    @std.Json(flatten) identity: Platform
     command: str
     @std.Json(omit_empty) scene_quality: Option<SceneVerdict> = .None
     results: Vec<BenchmarkRow> = []
@@ -762,6 +778,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) diagnostics: Vec<DiagnosticRow> = []
     gpu_guard: Vec<GateEvidence> = []
     integrity: Vec<IntegrityCheck> = []
+    @std.Json(omit_empty) guest_warmup: Vec<GuestWarmup> = []
     @std.Json(omit_empty) warmup: Vec<WarmupReport> = []
     @std.Json(omit_empty) comparison: Option<CompareReport> = .None
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
@@ -857,11 +874,11 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
         capture = .Some(move name)
     }
     if measurement is .Some((stats, cpu, scene)) {
-        summary.results.push(BenchmarkRow { stats, scene: .Some(move scene), location: spec.id.clone(), motion: mode.clone(), tag,
+        summary.results.push(BenchmarkRow { backend: summary.identity.backend.clone(), stats, scene: .Some(move scene), location: spec.id.clone(), motion: mode.clone(), tag,
             build: ctx.build.clone(), session: ctx.session.clone(), arm: ctx.arm.clone(), cpu, profile, capture })
     } else {
         let burst = profile ?? fail runtime_err("Missing diagnostic profile for $tag")
-        summary.diagnostics.push(DiagnosticRow { location: spec.id.clone(), motion: mode.clone(), tag,
+        summary.diagnostics.push(DiagnosticRow { backend: summary.identity.backend.clone(), location: spec.id.clone(), motion: mode.clone(), tag,
             build: ctx.build.clone(), session: ctx.session.clone(), profile: move burst, capture })
     }
 }
@@ -884,6 +901,34 @@ priv fn prepare_location(client: CompanionClient, spec: LocationSpec)
     let _ = warp_location(client, spec)?
 }
 
+priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: BenchmarkPlan,
+    catalog: Map<str, LocationSpec>, mut summary: RunSummary)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    let needs_warmup = plan.warmup > 0.0
+    for id in plan.locations {
+        let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
+        summary.phase_timing.checkpoint(plan.out, "warp $id")?
+        summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec)? }?
+        if needs_warmup {
+            summary.phase_timing.checkpoint(plan.out, "warmup $id")?
+            let _ = summary.phase_timing.during("settle", id) { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
+            let _ = ctx.client.camera_motion("still", plan.warmup)?
+            if summary.identity.backend == "fx-steamos" {
+                let warm = summary.phase_timing.during("warmup", id) { => warmup_guest(plan.warmup)? }?
+                summary.guest_warmup.push(move warm)
+            } else {
+                let warm = summary.phase_timing.during("warmup", id) { => warmup_gpu(plan.warmup)? }?
+                summary.warmup.push(move warm)
+            }
+            needs_warmup = false
+        }
+        for i in 0..plan.motions.len() {
+            ctx.capture = capture_motion(plan, i)
+            run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
+        }
+    }
+}
+
 priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan, catalog: Map<str, LocationSpec>,
     timing: Option<TimingReservation>, mut summary: RunSummary)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process, HostBridge, NvmlWorker, std.tasks.Tasks,
@@ -903,26 +948,11 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
         let _ = try ctx.client.camera_unlock()
     }
     if timing is .Some(gate) {
-        let device = session_device(session)?
-        provide { LiveGpuProbe(move device) } {
-            let needs_warmup = plan.warmup > 0.0
-            for id in plan.locations {
-                let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
-                summary.phase_timing.checkpoint(plan.out, "warp $id")?
-                summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec)? }?
-                if needs_warmup {
-                    summary.phase_timing.checkpoint(plan.out, "warmup $id")?
-                    let _ = summary.phase_timing.during("settle", id) { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
-                    let _ = ctx.client.camera_motion("still", plan.warmup)?
-                    let warm = summary.phase_timing.during("warmup", id) { => warmup_gpu(plan.warmup)? }?
-                    summary.warmup.push(move warm)
-                    needs_warmup = false
-                }
-                for i in 0..plan.motions.len() {
-                    ctx.capture = capture_motion(plan, i)
-                    run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
-                }
-            }
+        if summary.identity.backend == "fx-steamos" {
+            provide { GuestProbe } { guarded_windows(mut ctx, gate, plan, catalog, mut summary)? }
+        } else {
+            let device = session_device(session)?
+            provide { LiveGpuProbe(move device) } { guarded_windows(mut ctx, gate, plan, catalog, mut summary)? }
         }
     } else {
         for id in plan.locations {
@@ -933,7 +963,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
             let (stats, cpu, scene) = measure_window(ctx.client, ctx.ctl, "still", plan.seconds, ctx.game_pid,
                 spec, Stabilization {}, mut summary.phase_timing)?
             let tag = "${ctx.prefix}_${id}_vvl"
-            let row = BenchmarkRow { stats, cpu, scene: .Some(move scene), location: id.clone(), motion: "still",
+            let row = BenchmarkRow { backend: summary.identity.backend.clone(), stats, cpu, scene: .Some(move scene), location: id.clone(), motion: "still",
                 tag: tag.clone(), build: ctx.build.clone(), session: ctx.session.clone() }
             if plan.profile_draws {
                 summary.phase_timing.checkpoint(plan.out, "profile $tag")?
@@ -960,7 +990,7 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
     needs { std.sys.Fs } fails { DevError } {
     let proton = existing_log(std.path.join(session.log_dir, "steam-524220.log"))?
     let game = existing_log(std.path.join(session.log_dir, "game.log"))?
-    if session.build != "stock" {
+    if session.backend == "linux-nvidia" && session.build != "stock" {
         let dxvk = existing_log(std.path.join(session.log_dir, "NieRAutomata_d3d11.log"))?
         let ranges = Map.new<str, (u64, u64)>()
         for i in first..summary.results.len() {
@@ -1020,7 +1050,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
     for id in plan.locations {
         validate_benchmark_location(id, catalog, plan.strict_scene, plan.stabilize)?
     }
-    let summary = RunSummary { command: plan.command.clone(), profile_only: plan.profile_only,
+    let summary = RunSummary { identity: backend_platform(paths.backend), command: plan.command.clone(), profile_only: plan.profile_only,
         phase_timing: PhaseTiming.start(plan)? }
     if plan.profile_only {
         if plan.command != "sweep" || !plan.profile { fail value_err("Expected a profiled sweep") }
@@ -1157,7 +1187,7 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
     for id in plan.locations {
         if catalog.get_view(id) is .Some(spec) { plan.catalog_combat_free.insert(id.clone(), spec.combat_free) }
     }
-    if cmd is .Discover { src, .. } { plan.discover_src = src.clone() }
+    if cmd is .Discover { src, .. } { plan.discover_src = expand_home(src, paths.home) }
     if cmd is .Sweep { profile_only, .. } { plan.profile_only = profile_only }
     if cmd is .Abba { pairs, a, b, opt_a, opt_b, .. } {
         plan.repeats = pairs
@@ -1194,8 +1224,10 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
     plan
 }
 
-priv fn cli_paths() -> RunnerPaths needs { std.sys.Fs } {
-    let paths = RunnerPaths {}
+priv fn cli_paths(backend: Backend = .Nvidia) -> RunnerPaths needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let paths = runner_paths()
+    paths.backend = backend
+    if backend == .Fx { paths.live = "${paths.home}/NVR/arm64" }
     if (try std.path.parent(catalog_path())) is .Ok(config) {
         paths.project = std.path.parent(config) ?? paths.project.clone()
     }
@@ -1206,9 +1238,10 @@ priv fn run_live_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>,
     reserved: Option<view Option<TimingReservation>> = .None) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
+    let port = launch_port(paths.backend)?
     let (path, comparison) = run_benchmark(plan, catalog, paths,
-        { => try check_benchmark_load() },
-        { mut manager, build, opts => try manager.start(build, opts) },
+        { => try SessionRuntime.preflight() },
+        { mut manager, build, opts => try manager.start(build, StartOptions { ipc_port: port, ..opts.clone() }) },
         { session, arm, timing, mut summary => try live_windows(session, arm, plan, catalog, timing, mut summary) },
         { mut manager => try stop_benchmark(mut manager) },
         { keep => try release_steam_scope(keep) }, reserved)?
@@ -1216,34 +1249,52 @@ priv fn run_live_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>,
     path
 }
 
+priv fn launch_port(backend: Backend) -> u64 needs { std.sys.Env } fails { DevError } {
+    if backend == .Fx && std.sys.Env.var("DEVBENCH_IPC_PORT") is .Some(port) && !port.is_empty() {
+        return checked_port(std.num.parse_i64(port.trim()) ?? 0)?.to_u64()
+    }
+    17920
+}
+
+priv fn cli_client() -> CompanionClient needs { std.sys.Env, std.sys.Fs, SessionRuntime } fails { DevError } {
+    if SessionRuntime.backend() == .Fx {
+        let path = "${runner_paths().state_root}/sessions/active.json"
+        return CompanionClient.new(.None, 5.0, path)?
+    }
+    CompanionClient.new()?
+}
+
 priv fn dispatch(cmd: DevCommand) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     let cache = NvrCacheReport {}
-    dispatch_with_cache(cmd, "", mut cache)?
+    let identity = backend_platform(SessionRuntime.backend())
+    dispatch_with_cache(cmd, "", mut cache, mut identity)?
 }
 
-priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: NvrCacheReport) -> str
+priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: NvrCacheReport, mut identity: Platform) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, HostBridge, std.sys.Process, std.sys.Random,
             SessionRuntime, NvmlWorker, std.tasks.Tasks, std.sys.Stdio } fails { DevError } {
     match cmd {
-        .State => CompanionClient.new()?.state()?.encode(),
-        .Camera(action) => camera_command(CompanionClient.new()?, action)?.encode(),
-        .Warp { location, pos } => warp_location(CompanionClient.new()?, get_location(location)?, pos)?.encode(),
+        .Fx => fail value_err("Expected fx sweep or fx abba"),
+        .State => cli_client()?.state()?.encode(),
+        .Camera(action) => camera_command(cli_client()?, action)?.encode(),
+        .Warp { location, pos } => warp_location(cli_client()?, get_location(location)?, pos)?.encode(),
         .Session { action, build, profile, capture, vvl, opt, keep_steam } => {
-            let manager = SessionManager { paths: cli_paths() }
+            let manager = SessionManager { paths: cli_paths(SessionRuntime.backend()) }
             let options = parse_opt_map(opt)?
             match action {
-                .Start => std.json.encode(manager.start(build, StartOptions { profile, capture, vvl, options, keep_steam })?),
+                .Start => std.json.encode(manager.start(build, StartOptions { profile, capture, vvl, options, keep_steam,
+                    ipc_port: launch_port(manager.paths.backend)? })?),
                 .Stop => std.json.encode(manager.stop(keep_steam)?),
                 .Status => std.json.encode(manager.status()?),
             }
         },
-        .Queue { name, plan, resume, dry_run } => run_queue(name, plan, resume, dry_run, cli_paths(),
+        .Queue { name, plan, resume, dry_run } => run_queue(name, plan, resume, dry_run, cli_paths(SessionRuntime.backend()),
             { block, catalog, paths, timing => try run_live_benchmark(block, catalog, paths, .Some(timing)) })?,
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } => {
             let catalog = load_locations()?
-            let paths = cli_paths()
+            let paths = cli_paths(SessionRuntime.backend())
             let plan = benchmark_plan(cmd, catalog, paths)?
             if benchmark_preview(cmd) {
                 for id in plan.locations { validate_benchmark_location(id, catalog, plan.strict_scene, plan.stabilize)? }
@@ -1251,33 +1302,42 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             }
             run_live_benchmark(plan, catalog, paths)?
         },
-        .Compare { run_a, run_b, json, strict } =>
-            compare_runs(run_a, run_b, json, if strict { .Strict } else { .AllowExploratory })?,
+        .Compare { run_a, run_b, json, strict } => {
+            let policy: ComparePolicy = if strict { .Strict } else { .AllowExploratory }
+            if !std.os.macos() { return compare_runs(run_a, run_b, json, policy)? }
+            let (text, input) = compare_with_platform(run_a, run_b, json, policy)?
+            if input == backend_platform(.Fx) { identity = controller_platform() }
+            text
+        },
         .BuildNvr { src, name, dxvk, dxvk_cache, no_ccache } => {
             let tag = name.clone() ?? ""
             if tag.is_empty() {
                 let now = std.time.local(std.sys.Clock.wall()) catch { e => fail io_to_dev(e) }
                 tag = std.time.format_civil(now, "nvr-%Y%m%d-%H%M%S")
             }
-            let paths = cli_paths()
+            let paths = cli_paths(SessionRuntime.backend())
             paths.expected_source = expected_source.clone()
             build_nvr_cached(src, tag, dxvk, paths, NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
         .TestNvr { src, gpu, dxvk, spirv_replay, dxvk_cache, no_ccache } => {
-            let paths = cli_paths()
+            let paths = cli_paths(SessionRuntime.backend())
             paths.expected_source = expected_source.clone()
             test_nvr_cached(src, paths, TestOptions { gpu, dxvk, spirv_replay: spirv_replay.clone() },
                 NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
-        .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths())?,
-        .History { query } => history(query, cli_paths())?,
-        .Report { run_dir, out } => generate_html_report(run_dir, out)?,
+        .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths(SessionRuntime.backend()))?,
+        .History { query } => history(query, cli_paths(SessionRuntime.backend()))?,
+        .Report { run_dir, out } => {
+            let (file, input) = report_with_platform(run_dir, out)?
+            if std.os.macos() && input == backend_platform(.Fx) { identity = controller_platform() }
+            file
+        },
         .Diff { png_a, png_b, out, label_a, label_b, crop_size, num_crops, metrics_only } =>
             comparison_to_json(compare_images(png_a, png_b, out, ComparisonOptions {
                 label_a: label_a.clone(), label_b: label_b.clone(), crop_size, num_crops, metrics_only,
             })?),
         .VisualRegression { baseline, candidate, out, limits } => visual_regression(baseline, candidate, out, limits)?,
-        .Analyze(action) => analyze_saved(action)?,
+        .Analyze(action) => analyze_saved(action, runner_paths().state_root, SessionRuntime.backend())?,
     }
 }
 

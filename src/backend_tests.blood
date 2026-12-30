@@ -1,0 +1,270 @@
+namespace devbench
+
+test "backend selects compatible hosts, canonicalizes guest defaults and rejects incompatible overrides" {
+    let args: Vec<str> = ["session", "start"]
+    let (native, original) = backend_args(args, .None, true, .Some(.X86_64), false)?
+    assert native == .Nvidia && original == args
+    let (guest, stock) = backend_args(args, .Some("fx-steamos"), true, .Some(.Aarch64), true)?
+    assert guest == .Fx && stock == args
+    assert parse_backend_command(stock, guest)? is .Session { build: "stock", .. }
+    let (explicit, argv) = backend_args(["--backend", "fx-steamos", "state"], .Some("linux-nvidia"),
+        true, .Some(.Aarch64), true)?
+    assert explicit == .Fx && argv == ["state"]
+    assert (try backend_args(["--backend=fx-steamos"], .None, true, .Some(.X86_64), false)).is_err()
+    assert (try backend_args(args, .Some("fx-steamos"), true, .Some(.Aarch64), false)).is_err()
+    assert (try backend_args(args, .Some("fx-steamos"), false, .Some(.Aarch64), true)).is_err()
+    assert (try backend_args(args, .Some("linux-nvidia"), true, .Some(.Aarch64), true)).is_err()
+    assert (try backend_args(args, .Some("unknown"), true, .Some(.X86_64), false)).is_err()
+    assert (try backend_args(["--backend"], .None, true, .None, false)).is_err()
+}
+
+test "guest guard records real load and memory only, without driver services" {
+    provide { std.sys.MemFs, GuestProbe } {
+        fixture_file("/proc/stat", "cpu 1 2\ncpu0 1\ncpu1 2\n")?
+        fixture_file("/proc/meminfo", "MemAvailable: 600000 kB\n")?
+        fixture_file("/proc/loadavg", "3.9 1.0 0.1 0/1 22")?
+        let sample = GpuProbe.sample(true)?
+        assert sample.ok && sample.sample.is_none() && sample.guest.is_some()
+        provide { std.sys.Clock.Test } { await_guest_idle()? }
+        let json = std.json.encode(sample)
+        for key in ["pstate", "mhz", "throttle_mask", "temp_c", "power_w", "sample"] { assert !json.contains(key) }
+        fixture_file("/proc/53/comm", "clang\n")?
+        assert !GpuProbe.sample(false)?.ok && (try check_guest_load()).is_err()
+        std.sys.Fs.remove("/proc/53/comm")?
+        fixture_file("/proc/loadavg", "4.01")?
+        provide { std.sys.Clock.Test } {
+            let start = runner_ms()
+            assert (try await_guest_idle()).is_err() && runner_ms() - start == 90000
+        }
+        assert GpuProbe.sample(false)?.reasons == ["load_1m"]
+        fixture_file("/proc/meminfo", "MemAvailable: 2 kB")?
+        assert GpuProbe.sample(true)?.reasons == ["load_1m", "available_kib"]
+        fixture_file("/proc/meminfo", "MemTotal: 600000 kB")?
+        assert (try GpuProbe.sample(true)).is_err()
+    }
+}
+
+test "guest session uses only the owned user service, private prefix and ARM64 paths" {
+    provide { std.sys.MemFs } {
+        let paths = RunnerPaths { backend: .Fx, steam: "/steam", state_root: "/state", project: "/db", game: "/original" }
+        let root = "/state/sessions/$TEST_SID"
+        let session = SessionInfo { id: TEST_SID, backend: "fx-steamos", capture: true, profile: true,
+            work_dir: "$root/game", prof_dir: "/prof", log_dir: "/logs", ipc_port: 18921 }
+        let command = fx_command(session, GameOptions {}, paths)?
+        let argv = fx_service(session, command)?
+        assert argv.contains("--unit=nier-devbench-$TEST_SID-game.service")
+        assert argv.contains("DISPLAY=:1") && argv.contains("WAYLAND_DISPLAY")
+        assert argv.contains("WINEDLLOVERRIDES=xinput1_4=n,b") && argv.contains("WINEPATH=Z:$root/game")
+        assert argv.contains("DEVBENCH_IPC_PORT=18921") && argv.contains("DEVBENCH_CAPTURE_ENABLE=1")
+        assert argv.contains("STEAM_COMPAT_DATA_PATH=$root/prefix") && argv.contains("VK_ADD_LAYER_PATH=/db/layers")
+        assert argv.contains("/steam/steamapps/common/SteamLinuxRuntime_4-arm64/run")
+        assert argv.contains("/steam/steamapps/common/Proton 11.0 (ARM64)/proton")
+        assert argv.contains("$root/game/NieRAutomata.exe")
+        assert !argv.contains("Xvfb") && !argv.contains("gamescope-session.service")
+        assert (try fx_unit("gamescope-session")).is_err()
+        session.build = "fx-msaa"
+        let manifest = r#"{"layer":{"name":"VK_LAYER_LOCAL_nier_per_pixel","library_path":"./nier.so"}}"#
+        fixture_file("$root/nvr/nier.json", manifest)?
+        let enabled = fx_command(session, GameOptions {}, paths)?
+        assert enabled.env.get("VK_INSTANCE_LAYERS")? == "VK_LAYER_LOCAL_nier_devbench:VK_LAYER_LOCAL_nier_per_pixel"
+        fixture_file("$root/nvr/nier.json", manifest.replace("./nier.so", "/unsafe/nier.so"))?
+        assert (try fx_command(session, GameOptions {}, paths)).is_err()
+    }
+}
+
+test "guest staging preserves unrelated menu settings and rejects redirected saves" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let save = "$root/prefix/$SAVE_REL"
+        fixture_file("$save/SlotData_0.dat", "slot")?
+        fixture_file("$save/GameData.dat", "different")?
+        fx_saves(root)?
+        assert std.sys.Fs.read_text("$save/GameData.dat")? == "different"
+        std.sys.Fs.rename(save, "$root/original")?
+        host_symlink("$root/original", save)?
+        assert (try fx_saves(root)).is_err()
+        assert std.sys.Fs.read_text("$root/original/GameData.dat")? == "different"
+        let paths = RunnerPaths { backend: .Fx, state_root: root.clone(), live: "$root/NVR/arm64" }
+        fixture_file("$root/NVR/arm64/build/nier.json", "{}")?
+        fixture_file("$root/NVR/arm64/build/nier.so", "invalid")?
+        let before = stage_record("fx-msaa", paths)?
+        assert (try stage_fx_layer("$root/NVR/arm64/build", "$root/staged")).is_err()
+        fixture_file("$root/NVR/arm64/build/nier.so", "changed")?
+        assert stage_record("fx-msaa", paths)? != before
+        assert resolve_build("fx-msaa", paths)? == .Some("$root/NVR/arm64/build")
+        assert (try resolve_build("live-v31", paths)).is_err()
+    }
+}
+
+test "guest input requires the interactive title step and both X focus edges" {
+    assert (try fx_atom(0)).is_err() && fx_atom(42)? == 42
+    assert fx_prompt(CompanionState { title_state: 2, title_step: 6 }, 2, 6)
+    assert !fx_prompt(CompanionState { title_state: 2, title_step: 5 }, 2, 6)
+    assert !fx_prompt(CompanionState { title_state: 3, title_step: 2, is_loading: true }, 3, 2)
+    assert !fx_prompt(CompanionState { title_state: 7, in_gameplay: true }, 7, 0)
+    provide { ScriptedScreen, std.sys.Clock.Test } {
+        let window = fixture_window()
+        window.pid = 60
+        window.wid = 41
+        ScreenControl.reset(ScreenScript { mismatch_after: 1 })
+        assert (try window.tap("Return")).is_err()
+        assert ScreenControl.read().events == 1 && ScreenControl.read().ungrabs == 2
+        ScreenControl.reset(ScreenScript { owned: false })
+        assert (try window.tap("Return")).is_err() && ScreenControl.read().events == 0
+    }
+}
+
+test "compare rejects mixed cohorts and never promotes FX to strict timing" {
+    provide { std.sys.MemFs } {
+        let legacy = r#"{"command":"sweep","results":[{"build":"stock","location":"park","fps":60}]}"#
+        let fx = std.json.encode(backend_platform(.Fx))
+        let tagged = "${fx[0..fx.len() - 1]},${legacy[1..legacy.len()]}"
+        fixture_file("/legacy", legacy)?
+        fixture_file("/fx", tagged)?
+        assert (try compare_runs("/legacy", .Some("/fx"))).is_err()
+        assert (try compare_runs("/fx", .Some("/legacy"))).is_err()
+        assert compare_runs("/fx", .Some("/fx"))?.contains("Exploratory only")
+        assert (try compare_runs("/fx", .Some("/fx"), true, .Strict)).is_err()
+        fixture_file("/fx", tagged.replace("exploratory", "nvml"))?
+        assert (try compare_runs("/fx", .Some("/fx"))).is_err()
+    }
+}
+
+test "legacy envelopes verify only as NVIDIA and FX history ignores foreign receipts" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let paths = RunnerPaths { state_root: root.clone() }
+        let fx = RunnerPaths { backend: .Fx, state_root: root.clone() }
+        let output = "{}"
+        let legacy = r#"{"version":1,"argv":["state"],"started_ns":1,"finished_ns":2,"exit_code":0,"cwd":"/","output_sha256":"HASH"}"#.replace("HASH", text_digest(output))
+        let id = text_digest(legacy)
+        fixture_file("$root/evidence/$id.json", legacy)?
+        fixture_file("$root/evidence/$id.out", output)?
+        let record = verified_record(id, "state", .None, .None, paths)?
+        assert record.identity == backend_platform(.Nvidia)
+        assert (try verified_record(id, "state", .None, .None, fx)).is_err()
+        record.identity = backend_platform(.Fx)
+        let guest = save_record(record, output, fx)?
+        assert (try verified_record(guest, "state", .None, .None, paths)).is_err()
+        assert verified_record(guest, "state", .None, .None, fx)?.identity == backend_platform(.Fx)
+        let rows = history_fixture_rows(fx)?
+        assert rows.len() == 1 && rows[0].evidence == guest && rows[0].status == "verified"
+        let native = history_fixture_rows(paths)?
+        assert native.len() == 1 && native[0].evidence == id
+        assert (try qualify_controls("sweep", [id, guest], QualificationPolicy { min_repeats: 2, max_fps_spread_pct: 3.0, max_p99_spread_ms: 1.0, budget_ms: .None, require_scene: false }, fx)).is_err()
+        let native_id = history_fixture_run(paths, "sweep --build stock --locations park", 5, 60)?
+        let swapped = read_record(native_id, paths)?
+        swapped.identity = backend_platform(.Fx)
+        let mixed = save_record(swapped, "$root/run-5/summary.json", fx)?
+        assert (try verified_record(mixed, "sweep", .None, .Some("stock"), fx)).is_err()
+    }
+}
+
+test "guest and native gate evidence cannot cross queue and qualification boundaries" {
+    provide { std.sys.Host, HostBridge } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let path = "${temp.path()}/journal.json"
+        let state = QueueState { backend: "fx-steamos", version: 2, inputs_sha256: "i", plan_sha256: "p", sealed: [] }
+        checkpoint(path, state)?
+        assert load_checkpoint(path, state, 1)?.backend == "fx-steamos"
+        state.backend = "linux-nvidia"
+        assert (try load_checkpoint(path, state, 1)).is_err()
+        let sample = guest_sample("0.5", "MemAvailable: 999999 kB", "cpu0 1", [], 10)?
+        let pre = GatePre { ok: true, reasons: [], guest: sample.guest, competitors: [], compilers: [],
+            retryable: false, history: [sample.clone()] }
+        let attempt = GateAttempt { ok: true, pre, samples: [sample.clone()], post: .Some(sample) }
+        let gate = GateEvidence { tag: .Some("test"), attempts: [attempt] }
+        assert queue_gate_ok(gate, "test", false, .Fx)
+        assert !queue_gate_ok(gate, "test", false, .Nvidia)
+        assert (try check_control_guard(gate, "test", false)).is_err()
+        gate.attempts[0].samples.push(validate_sample(good_gpu()))
+        assert !queue_gate_ok(gate, "test", false, .Fx)
+    }
+}
+
+test "guest frame PID is unique, belongs to the unit and never comes from a different session" {
+    provide { std.sys.MemFs } {
+        let unit = fx_unit(TEST_SID)?
+        fixture_file("/prof/frames-42.csv", "frame")?
+        fixture_file("/proc/42/cgroup", "0::/user.slice/$unit")?
+        assert fx_game_pid("/prof", unit)? == .Some(42)
+        assert (try fx_game_pid("/prof", "other.service")).is_err()
+        fixture_file("/prof/frames-43.csv", "frame")?
+        fixture_file("/proc/43/cgroup", "0::/user.slice/$unit")?
+        assert (try fx_game_pid("/prof", unit)).is_err()
+    }
+}
+
+test "empty selectors are absent and telemetry cannot shadow a bound summary" {
+    let (backend, _) = backend_args(["state"], .Some(""), true, .Some(.Aarch64), true)?
+    assert backend == .Fx
+    assert (try backend_args(["--backend="], .None, true, .Some(.X86_64), false)).is_err()
+    assert telemetry_path(.Some(""))?.is_none() && telemetry_path(.None)?.is_none()
+    assert (try telemetry_path(.Some("/run/summary.json"))).is_err()
+    assert telemetry_path(.Some("/run/host.json"))? == .Some("/run/host.json")
+}
+
+test "summary rejects foreign warmups and nested probe history in either direction" {
+    for backend in [Backend.Fx, Backend.Nvidia] {
+        let identity = std.json.encode(backend_platform(backend))
+        let warmup = if backend == .Fx { "warmup" } else { "guest_warmup" }
+        let probe = if backend == .Fx { "sample" } else { "guest" }
+        for field in [r#""KEY":[{}]"#.replace("KEY", warmup),
+            r#""gpu_guard":[{"attempts":[{"pre":{"history":[{"KEY":{}}]}}]}]"#.replace("KEY", probe)] {
+            let doc = std.json.Value.parse("${identity[0..identity.len() - 1]},$field}")?
+            assert (try summary_platform(doc)).is_err()
+        }
+    }
+}
+
+test "FX layer names require a nonempty ASCII word suffix" {
+    provide { std.sys.MemFs } {
+        for suffix in ["", "a:b", "a/b", "foo-bar", "é", "a b", "a.b"] {
+            fixture_file("/layer/nier.json", r#"{"layer":{"name":"VK_LAYER_SUFFIX","library_path":"nier.so"}}"#.replace("SUFFIX", suffix))?
+            assert (try fx_layer_name("/layer")).is_err()
+        }
+    }
+}
+
+test "qualify dispatch keeps the guest backend even with native evidence paths" {
+    provide { std.sys.Host, HostBridge } {
+        let action = AnalysisCommand.Qualify { command: "sweep", controls: [], strict: false,
+            policy: QualificationPolicy { min_repeats: 2, max_fps_spread_pct: 3.0, max_p99_spread_ms: 1.0,
+                budget_ms: .None, require_scene: false } }
+        let .Err(error) = try analyze_saved(action, "/unused", .Fx) else { fail value_err("Qualified FX control") }
+        assert error.message.contains("Only NVIDIA")
+    }
+}
+
+test "queue rejects foreign warmups and probes hidden in an earlier attempt" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = host_realpath(tmp.path())?
+        let out = "$dir/summary.json"
+        let block = BenchmarkPlan { out: dir.clone(), command: "abba", builds: ["stock", "stock", "stock", "stock"],
+            arm_tags: ["a", "b", "b", "a"], locations: ["flooded_city"] }
+        let summary = RunSummary { identity: Platform {}, command: "abba" }
+        for i in 0..4u64 {
+            let session = SessionInfo { id: "session-$i", build: "stock", log_dir: dir.clone() }
+            provide { std.sys.Clock.Test } { fake_queue_windows(block, session, .Some(block.arm_tags[i].clone()), mut summary)? }
+            summary.integrity.push(IntegrityCheck { session: session.id.clone() })
+        }
+        fixture_file(out, std.json.encode(summary))?
+        assert validate_queue_block(block, out, .Nvidia)?.is_empty()
+        summary.guest_warmup.push(GuestWarmup { requested_s: 1.0, elapsed_s: 1.0, samples: 1 })
+        fixture_file(out, std.json.encode(summary))?
+        assert (try validate_queue_block(block, out, .Nvidia)).is_err()
+        summary.guest_warmup.clear()
+        let attempt = summary.gpu_guard[0].attempts[0].clone()
+        summary.gpu_guard[0].attempts.push(attempt)
+        summary.gpu_guard[0].attempts[0].pre.history.push(guest_sample("0", "MemAvailable: 999999 kB", "cpu0 1", [], 10)?)
+        fixture_file(out, std.json.encode(summary))?
+        assert (try validate_queue_block(block, out, .Nvidia)).is_err()
+    }
+}

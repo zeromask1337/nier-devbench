@@ -72,10 +72,11 @@ priv fn history_source(source: Option<SourceRecord>) fails { DevError } {
 priv fn history_arm(record: CommandRecord, index: u64, build: str, options: Map<str, str>, paths: RunnerPaths)
     -> HistoryArm needs { std.sys.Fs, HostBridge } fails { DevError } {
     let stage = record.stages[index]
-    if build != stage.name && expand_home(build) != "${paths.state_root}/builds/${stage.name}" {
+    if build != stage.name && expand_home(build, paths.home) != "${paths.state_root}/builds/${stage.name}" {
         fail value_err("Stage does not match the requested build")
     }
     let arm = HistoryArm { build: stage.name.clone(), stage_evidence: stage.evidence.clone() }
+    arm.stage_sha256 = stage.layer_sha256.clone()
     if !stage.evidence.is_empty() {
         let built = read_record(stage.evidence, paths)?
         history_source(built.source)?
@@ -121,12 +122,17 @@ priv fn history_summary(record: CommandRecord) -> (RunSummary, str) needs { std.
     let json = read_evidence_text(path)?
     if text_digest(json) != (record.artifacts.get(path) ?? "") { fail value_err("Changed summary.json") }
     let summary = std.json.decode<RunSummary>(json) catch { _ => fail value_err("Invalid benchmark summary") }
+    check_platform(summary.identity, record.identity)?
     if record.artifacts.len() > 1 {
         let dir = std.path.parent(path) ?? fail value_err("Missing summary directory")
         let allowed = Set.new<str>()
         for row in summary.results {
             if row.capture is .Some(image) { let _ = allowed.insert("$dir/$image") }
         }
+        for row in summary.diagnostics {
+            if row.capture is .Some(image) { let _ = allowed.insert("$dir/$image") }
+        }
+        if record.host_telemetry is .Some(file) { let _ = allowed.insert(file.clone()) }
         for file in record.artifacts.keys_view() {
             if file != path && !allowed.contains(file) { fail value_err("Unexpected benchmark artifact") }
         }
@@ -202,7 +208,7 @@ priv fn history_guarded(plan: BenchmarkPlan, summary: RunSummary) -> bool {
             if tag != .Some(row.tag.clone()) || gate.attempts.is_empty() { return false }
             let last = gate.attempts[gate.attempts.len() - 1]
             let .Some(post) = last.post else { return false }
-            if !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
+            if !gate_matches(last, .Nvidia) || !last.ok || !last.pre.ok || !post.ok || last.samples.is_empty() { return false }
             for sample in last.samples { if !sample.ok { return false } }
         }
     }
@@ -233,6 +239,10 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
         return
     }
     history_windows(plan, summary, mut entry.arms)?
+    if record.identity.backend == "fx-steamos" {
+        entry.baseline_note = FX_CAVEAT.clone()
+        return
+    }
     if kind == "excluded" {
         entry.baseline_note = "Scene or timing evidence excludes this run from comparisons"
         return
@@ -264,7 +274,7 @@ priv fn inspect_history(move entry: HistoryEntry, move record: CommandRecord, pa
         record.finished_ns < record.started_ns || record.exit_code < 0 {
         fail value_err("Invalid command receipt")
     }
-    let parsed: Option<DevCommand> = try parse_command(record.argv)
+    let parsed: Option<DevCommand> = try parse_backend_command(record.argv, paths.backend)
     let cmd = parsed ?? fail value_err("Unrecognized recorded arguments")
     if benchmark_preview(cmd) { fail value_err("Preview has no execution evidence") }
     if host_stat(entry.output)?.is_file == 0 { fail value_err("Missing or unsafe command output") }
@@ -279,7 +289,7 @@ priv fn inspect_history(move entry: HistoryEntry, move record: CommandRecord, pa
         // and stage links separately, without treating errors as measurements.
         check_record_files(entry.evidence, record, paths)?
         for stage in record.stages {
-            if stage_record(stage.name, paths)?.evidence != stage.evidence { fail value_err("Changed build") }
+            if stage_record(stage.name, paths)? != stage { fail value_err("Changed build") }
         }
         entry.status = "failed"
     }
@@ -322,6 +332,7 @@ priv fn history_entry(id: str, command: Option<str>, paths: RunnerPaths) -> Opti
             return .Some(move entry)
         },
     }
+    if record.identity != backend_platform(paths.backend) { return .None }
     // The digest binds the verb even when the output or a stage has changed.
     // No other metadata from a rejected record enters the index.
     if !record.argv.is_empty() { entry.command = record.argv[0].clone() }
@@ -343,6 +354,7 @@ priv fn history_baseline(mut current: HistoryEntry, entries: Vec<HistoryEntry>) 
     if current.sweep_key.is_empty() { return }
     let .Some(record) = current.record else { return }
     for prior in entries {
+        if !(prior.record is .Some(candidate) && candidate.identity == record.identity) { continue }
         if prior.sweep_key != current.sweep_key || history_finished(prior) >= record.started_ns { continue }
         let arm = prior.arms[0]
         for i in 0..arm.windows.len() {

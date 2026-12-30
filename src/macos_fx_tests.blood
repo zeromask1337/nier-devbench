@@ -1,0 +1,153 @@
+namespace devbench
+
+priv const FX_TEST_OBSERVATIONS: str = r#"{
+    "macos":"27.3","chip":"Apple M4","cores":10,"ram_bytes":4096,
+    "launcher":{"version":"1.12.1","revision":"123","kosmickrisp":"0x456"},
+    "vm_flags":["--headless","--vulkan-driver","kosmickrisp"],
+    "pre":{"time_ns":10,"free_bytes":3000,"compressed_bytes":10,"swap_used_mib":0.0,
+        "swap_total_mib":1.0,"memory_free_pct":90,"thermal":"no warning"},
+    "post":{"time_ns":20,"free_bytes":2000,"compressed_bytes":20,"swap_used_mib":0.5,
+        "swap_total_mib":1.0,"memory_free_pct":80,"thermal":"no warning"},
+    "timestamp_heap_exhausted":false,"critical_error":false
+}"#
+
+test "FX controller parses existing plans and keeps the export directory on the host" {
+    let line = "fx abba --a stock --b stock --pairs 1 --out=dir --locations flooded_city --profile --capture-once"
+    assert parse_backend_command(line.split(" "), .Nvidia)? is .Fx
+    let (args, out, builds) = fx_request(line.split(" "))?
+    assert builds == ["stock", "stock"] && out == .Some("dir") && !args.contains("--out=dir")
+    assert parse_command(args)? is .Abba { pairs: 1, profile: true, .. }
+    let (_, path, _) = fx_request(["fx", "sweep", "--build", "fx-msaa", "--locations", "all", "--out", "my dir"])?
+    assert path == .Some("my dir")
+    for bad in ["fx", "fx session start", "fx sweep --build live-v31 --locations all",
+        "fx abba --a stock --b stock --pairs 0 --locations all", "fx sweep --build stock --out dir --out=dir --locations all",
+        "fx sweep --disk original --build stock --locations all"] {
+        assert (try fx_request(bad.split(" "))).is_err()
+    }
+}
+
+test "FX preflight hashes the entire bundle and rejects missing or redirected components" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = host_realpath(tmp.path())?
+        for file in FX_BUNDLE {
+            assert (try fx_bundle(root)).is_err()
+            fixture_file("$root/$file", file)?
+        }
+        let hashes = fx_bundle(root)?
+        for file in FX_BUNDLE { assert hashes.get(file)? == text_digest(file) }
+        std.sys.Fs.remove("$root/bin/devbench")?
+        host_symlink("$root/layers/devbench_prof.so", "$root/bin/devbench")?
+        assert (try fx_bundle(root)).is_err()
+        assert (try await_fx_telemetry("$root/host.json")).is_err()
+    }
+}
+
+test "FX host observations and clone lifecycle fail closed" {
+    let obs = fx_telemetry(FX_TEST_OBSERVATIONS)?
+    assert obs.post.swap_used_mib == 0.5 && obs.launcher.kosmickrisp == "0x456"
+    assert fx_telemetry(std.json.encode(obs))?.pre.time_ns == 10
+    for bad in [FX_TEST_OBSERVATIONS.replace("false", "true"), FX_TEST_OBSERVATIONS.replace("20,", "1,"),
+                FX_TEST_OBSERVATIONS.replace("0.5", "2.0"), FX_TEST_OBSERVATIONS.replace("80,", "120,"),
+                FX_TEST_OBSERVATIONS.replace("kosmickrisp", "other")] {
+        assert (try fx_telemetry(bad)).is_err()
+    }
+    let vm = FxShutdown { source_inode: 5, clone_inode: 6, source_unchanged: true, clone_removed: true,
+        groups_reaped: true, ssh_closed: true, guest_receipt_sha256: text_digest("fixture") }
+    assert fx_shutdown(std.json.encode(vm))?.clone_inode == 6
+    for key in ["source_unchanged", "clone_removed", "groups_reaped", "ssh_closed"] {
+        let json = std.json.encode(vm).replace("\"$key\":true", "\"$key\":false")
+        assert (try fx_shutdown(json)).is_err()
+    }
+    vm.clone_inode = 5
+    assert (try fx_shutdown(std.json.encode(vm))).is_err()
+}
+
+priv fn fixture_fx_export(dir: str) -> CommandRecord needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let argv = "fx sweep --build stock --locations flooded_city --capture".split(" ")
+    let guest_dir = "/home/steamos/fx-run.test/state/runs/sweep-1"
+    let output = "$guest_dir/summary.json"
+    let header = std.json.encode(backend_platform(.Fx))
+    let body = r#""command":"sweep","results":[{"backend":"fx-steamos","capture":"frame.png"}]}"#
+    let summary = "${header[0..header.len() - 1]},$body"
+    let telemetry = text_digest(FX_TEST_OBSERVATIONS)
+    let guest = CommandRecord { identity: backend_platform(.Fx), argv: argv.slice(1, argv.len()), cwd: "/home/steamos",
+        started_ns: 2, finished_ns: 3, exit_code: 0, stages: [StageRecord { name: "stock", evidence: "" }],
+        output_sha256: text_digest(output), host_telemetry: .Some(FX_TELEMETRY) }
+    guest.artifacts.insert(output.clone(), text_digest(summary))
+    guest.artifacts.insert("$guest_dir/frame.png", text_digest("PNG"))
+    guest.artifacts.insert(FX_TELEMETRY.clone(), telemetry.clone())
+    let json = std.json.encode_pretty(guest)
+    let id = text_digest(json)
+    let vm = FxShutdown { source_inode: 1, clone_inode: 2, groups_reaped: true, ssh_closed: true, source_unchanged: true,
+        clone_removed: true, guest_receipt_sha256: id.clone() }
+    let bundle = Map.new<str, str>()
+    for file in FX_BUNDLE { bundle.insert(file.clone(), text_digest(file)) }
+    let controller = FxController { export_dir: dir.clone(), launcher: fx_telemetry(FX_TEST_OBSERVATIONS)?.launcher,
+        controller_sha256: text_digest("Mac"), bundle_sha256: bundle, guest_receipt_sha256: id.clone(), host_telemetry_sha256: telemetry }
+    let record = CommandRecord { argv, identity: controller_platform(), cwd: dir.clone(), started_ns: 1,
+        finished_ns: 4, exit_code: 0, controller: .Some(controller), host_telemetry: .Some("$dir/host-telemetry.json"),
+        output_sha256: text_digest("$dir/result/summary.json") }
+    for (name, value) in [("vm.json", std.json.encode(vm)), ("guest/$id.json", json), ("guest/$id.out", output),
+        ("host-telemetry.json", FX_TEST_OBSERVATIONS), ("result/summary.json", summary), ("result/frame.png", "PNG")] {
+        fixture_file("$dir/$name", value)?
+        record_artifact(mut record, "$dir/$name")?
+    }
+    record
+}
+
+test "FX export verifies original guest bytes and cannot qualify or enter native history" {
+    provide { std.sys.Host, HostBridge } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let dir = host_realpath(temp.path())?
+        let paths = RunnerPaths { state_root: "$dir/state" }
+        let record = fixture_fx_export(dir)?
+        let id = save_record(record, "$dir/result/summary.json", paths)?
+        verify_fx_export(read_record(id, paths)?, .Some("stock"))?
+        assert (try verify_fx_export(record, .Some("fx-msaa"))).is_err()
+        if std.os.macos() { assert verify_evidence(id, "fx", .None, .Some("stock"), paths)?.contains("macos-fx-steamos-arm64") }
+        assert (try verify_evidence(id, "fx", .Some(dir.clone()), .None, paths)).is_err()
+        assert (try load_record(id, "sweep", paths)).is_err()
+        assert (try load_record(id, "fx", paths)).is_err()
+        assert history_fixture_rows(paths)?.is_empty()
+        for file in record.artifacts.keys_view() {
+            let contents = std.sys.Fs.read_text(file)?
+            fixture_file(file, "$contents ")?
+            assert (try check_record_files(id, record, paths)).is_err()
+            let changed = record.clone()
+            record_artifact(mut changed, file)?
+            if !file.ends_with("/vm.json") { assert (try verify_fx_export(changed, .None)).is_err() }
+            fixture_file(file, contents)?
+        }
+        record.identity = backend_platform(.Nvidia)
+        assert (try verify_fx_export(record, .None)).is_err()
+        record.identity = backend_platform(.Fx)
+        assert (try verify_fx_export(record, .None)).is_err()
+    }
+}
+
+test "macOS comparison and HTML receipts preserve the exploratory input platform" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let dir = host_realpath(temp.path())?
+        let fx = std.json.encode(backend_platform(.Fx))
+        fixture_file("$dir/summary.json", "${fx[0..fx.len() - 1]},${COMPARE_TOGGLE[1..COMPARE_TOGGLE.len()]}")?
+        let paths = RunnerPaths { state_root: "$dir/state" }
+        for command in ["compare", "report"] {
+            let argv: Vec<str> = [command.clone(), dir.clone()]
+            let cmd = parse_command(argv)?
+            let record = begin_record(cmd, argv, paths)?
+            let cache = NvrCacheReport {}
+            let text = dispatch_with_cache(cmd, "", mut cache, mut record.identity)?
+            record_result(cmd, mut record, text)?
+            record.output_sha256 = text_digest(text)
+            let id = save_record(record, text, paths)?
+            if std.os.macos() { assert record.identity == controller_platform() }
+            assert load_record(id, command, paths)?.identity == record.identity
+            assert (try load_record(id, "abba", paths)).is_err()
+        }
+    } }
+}

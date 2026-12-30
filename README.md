@@ -9,12 +9,16 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 ## Architecture
 
 - **Blood CLI and host services** (`package.blood`, `src/*.blood`, `bin/devbench`)
-  The CLI, isolated runner, GPU guard, renderer operations and analyzers build into a single Linux x86-64 executable. Blood uses the system libc directly for files, locks, timestamps and pipes. NVML, X11 and XTest are resolved on demand in `src/host_nvml.blood` and `src/host_x11.blood`. Offline commands need no GPU driver or display.
+  The CLI selects a Linux x86-64 NVIDIA or FX SteamOS ARM64 session layer. Both use the same camera and IPC commands, location catalog, benchmark loop, Vulkan profiler, analyzers, reports, queue and evidence store. The macOS ARM64 build also controls disposable FX guests and supports offline work and forwarded companion IPC. Blood uses the system libc directly for files, locks, timestamps and pipes. NVML, X11 and XTest are resolved on demand in `src/host_nvml.blood` and `src/host_x11.blood`. Offline commands need no GPU driver or display.
 - **[Companion IPC DLL](companion/README.md)** (`companion/core/src/*.blood`)
   Blood implements the Windows loader, XInput forwarding, IPC, numeric formatting, synchronization, engine calls and camera controls.
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 23 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
-- **Persistent Isolated Runner & GPU Guard (`src/runner.blood`, `src/gpu_guard.blood`, `src/locations.blood`, `src/nvr_ops.blood`):**
+- **Linux NVIDIA runner** ([session layer](src/linux_nvidia.blood), [GPU guard](src/gpu_guard.blood))
   Reboot-proof state under `~/.local/state/nier-devbench/` (warm Proton 11.0 prefix, persistent DXVK/NVIDIA shader caches, disposable per-run save overlay copied read-only from real Steam saves, reflinked private launch workspace, headless Gamescope 3.17.0 + managed systemd user scopes, dedicated PipeWire null sink with strict teardown verification, automatic headless zero-GPU Steam management, state-driven title bootstrap, 1600×900 stall detection, NVML + `nvidia-smi pmon` GPU clock/throttle/competitor guard, and before/after protected-file SHA-256 integrity checks).
+- **FX SteamOS ARM64 runner** ([session layer](src/fx_steamos.blood), [focus](src/fx_focus.blood), [guest guard](src/fx_guard.blood))
+  The guest reuses Steam and Gamescope, launches a private game and Proton prefix in one transient user service, and verifies window ownership before sending input. All FX results are exploratory.
+- **[macOS FX controller](src/macos_fx.blood)** ([host transport](tools/fx_host.py), [guest transport](tools/fx_guest.py))
+  The Mac validates the guest bundle, boots a disposable APFS clone, attaches pre-run and post-run host observations and verifies the returned guest evidence. The two Linux session layers own all game operations.
 - **Vulkan profiler and shader auditor** (`layers/src/*.blood`, `src/profiler.blood`, `src/discover.blood`, `src/nvr_counters.blood`)
   Blood handles Vulkan dispatch, synchronization, query pools, recording, shader identification, the sample-shading audit and chunked PPM output. The CLI converts the lossless captures to PNG.
   `VK_LAYER_LOCAL_nier_devbench` provides always-on lightweight frame/swapchain logging, unlimited repeatable per-location GPU timestamp bursts (fresh `VkQueryPool` per burst, zero residual ticks), sample-shading audits across MSAA layouts, opt-in shader capture and particle overdraw queries, and on-demand lossless 2560×1440 swapchain PNG capture. Native Blood analyzers classify all NieR passes (`R07`, `R08/DR`, `R09`, `R10`, `R11`, `X1`, `C1`, `C2`, `R12–R16`, `R17–R25`, `R26`, `R27`, `R29`, `R32_Motion`, `R32_Effects`, `R34–R49`, `R50`, `R53`, `Barriers`, `Gaps`), cross-reference observed shaders against `nier-vulkan-renderer` (`src/` & `bridge/shading/src/`), and collect per-zone NVR 3.1 activation/fallback counters.
@@ -38,11 +42,118 @@ On Linux x86-64 the profiler
 uses LLVM and Clang for the idle lookup, then links with the system C driver,
 GNU ld and the GCC atomic support archive. The tested LLVM version is 23.1.5.
 The [Windows cross-build](companion/README.md) uses LLVM, Clang and MinGW-w64.
-The shader inspection command and its tests use `/usr/bin/spirv-val` and
-`/usr/bin/spirv-dis` from SPIRV-Tools.
-Builds use `flock`. Independent ABI tests use C++ clients. See the
+Shader inspection looks for SPIRV-Tools (`spirv-val` and `spirv-dis`) in
+`/usr/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then `PATH`.
+Builds use `flock` or Python 3's `fcntl.flock`. Independent ABI tests use C++ clients. See the
 [port and measurements](docs/blood-native.md) for the scope of the rewrite,
 validation limits and performance tradeoffs.
+
+### macOS ARM64 and the Linux ARM64 guest
+
+Install Xcode Command Line Tools, Python 3, Blood 0.0.24 and the locked package
+above. The full tests and guest build also use Homebrew Bash, LLVM and LLD 22,
+MinGW-w64, SPIRV-Tools and Zig (tested with 0.17.1). Keep `blood`, `zig` and
+`x86_64-w64-mingw32-gcc` on `PATH`. The scripts locate Homebrew Bash and the
+LLVM and LLD tools under `/opt/homebrew` or `/usr/local`.
+
+```bash
+export BLOOD_TOOLCHAIN=0.0.24
+./build.sh --cli-only
+./tests/offline.sh
+./companion/build.sh --check
+./build.sh --target linux-arm64
+```
+
+With no arguments, `./build.sh` builds the native CLI on macOS and all three
+components on Linux x86-64. The guest build leaves `bin/devbench` intact.
+It stages a self-contained directory at `build/linux-arm64/` with the following
+relative paths.
+
+- `bin/devbench` is an AArch64 glibc executable. Blood emits target objects
+  with Clang. [The link wrapper](tools/linux-arm64/clang) uses Zig's Linux
+  startup objects and libraries for the final link.
+- `layers/devbench_prof.so` and `layers/devbench_prof.json` stay together.
+  The layer uses a generic ARM64 CPU target and links the atomic helpers
+  statically. The only public symbol is `vkNegotiateLoaderLayerInterfaceVersion`.
+- `companion/build/xinput1_4.dll` is the Windows x64 proxy.
+- `config/locations.json` lets the CLI locate its project from any working directory.
+
+For just the layer, `./layers/build.sh --target linux-arm64` writes to
+`layers/build/linux-arm64/`. On Linux x86-64, `./layers/build.sh --target linux-x64`
+is the default and still publishes `layers/devbench_prof.so`.
+The [opt-in FX SteamOS smoke test](docs/fx-steamos-smoke.md) exercises the
+guest binaries and companion on a disposable APFS clone. Use
+`./tests/fx-smoke.sh --clone-only --backend` to test the managed guest CLI.
+Read the [clone safety and Steam account notes](docs/fx-steamos-smoke.md#reproduce-on-the-mac) first.
+
+State and evidence default to `$HOME/.local/state/nier-devbench`. To isolate
+an offline run, set `NVR_DEVBENCH_STATE_ROOT` to an absolute, normalized
+directory without symlink components. On macOS use `pwd -P` to resolve
+temporary paths. Keep the same setting when calling `verify`.
+
+### Choosing an execution backend
+
+Put `--backend linux-nvidia` or `--backend fx-steamos` before the command.
+The flag overrides `DEVBENCH_BACKEND`. Linux x86-64 defaults to
+`linux-nvidia`. Linux ARM64 with the FX layer marker defaults to
+`fx-steamos`. Explicit selections fail on incompatible hosts. Leave the
+selector unset for offline use on macOS.
+
+#### Run from macOS
+
+Use a stopped, trusted launcher with Steam auto-login, the installed game and
+a working slot zero. **Steam goes online and captures are private.** Read the
+[FX controller prerequisites and evidence contract](docs/fx-steamos.md) before
+starting. Build both targets above and install `sshpass`. This example runs
+one exploratory stock control block. Choose a new output directory each time.
+
+```bash
+bin/devbench fx abba --a stock --b stock --pairs 1 --locations flooded_city \
+  --motion still --seconds 3 --profile --capture-once --warmup 1 --out build/fx-aa
+# Use the controller ID printed on stderr.
+bin/devbench verify "$ID" --command fx --build stock
+bin/devbench compare build/fx-aa/result
+bin/devbench report build/fx-aa/result --out build/fx-aa/report.html
+```
+
+`fx sweep` and `fx abba` reuse the guest benchmark flags. Add `--dry-run` to
+count work without booting. `--out` always selects a new **host** directory.
+The host receipt has its own `macos-fx-steamos-arm64` platform. The exported
+summary stays in the FX guest cohort. Both are exploratory.
+
+#### Run inside SteamOS
+
+Inside a disposable FX guest, copy the **whole** guest build directory to
+guest storage and run from its root. A sweep manages its own session.
+
+```bash
+export DEVBENCH_BACKEND=fx-steamos DEVBENCH_IPC_PORT=17920
+export NVR_DEVBENCH_STATE_ROOT="$(mktemp -d "$HOME/devbench.XXXXXXXX")"
+bin/devbench session start --profile --capture
+bin/devbench state
+bin/devbench warp flooded_city
+bin/devbench camera lock
+bin/devbench camera motion still
+bin/devbench session stop
+bin/devbench sweep --build stock --locations flooded_city --seconds 3 --profile-draws --capture --warmup 1
+# Use the ID printed by the sweep, in this same guest and state directory.
+bin/devbench verify "$ID" --command sweep --build stock
+```
+
+FX uses `stock` by default for `session start`. Its optional `fx-msaa`
+selection stages the installed ARM64 Vulkan layer from
+`$HOME/NVR/arm64/build`. Linux x86-64 keeps its existing `live-v31` default
+and staged `build-nvr` workflow. Renderer builds, renderer tests and VVL
+are unavailable through the FX backend.
+
+Receipts and summaries include the backend, platform and qualification tier.
+Untagged historical files belong to `linux-nvidia`. Verify and query history
+in the originating backend. Cross-platform timing comparisons and queue
+resumes fail. Within FX, comparisons stay exploratory, strict comparison
+fails, and `analyze qualify` cannot grant release eligibility. See
+[guest checks and limitations](docs/fx-steamos-smoke.md#guest-checks-and-evidence).
+
+### Build cache and Linux runner
 
 Unchanged builds verify the saved compiler outputs before reusing them.
 Keep [the shared build helper](tools/build-cache.sh) with the component
@@ -61,6 +172,7 @@ SRC="$HOME/Projects/nier-vulkan-renderer"
 ./build.sh
 
 # Test all three packages. Root tests alone do not include the two nested suites.
+export BLOOD_TOOLCHAIN=0.0.24
 blood check
 blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test --release
@@ -104,6 +216,7 @@ DEVBENCH_TEST_OVERDRAW=1 ./tests/vulkan.sh
 
 # Offline analysis of saved profiler bursts, shader coverage, counter logs, and frame logs
 ./bin/devbench analyze profile <path/to/burst.done>
+./bin/devbench analyze capture frame.ppm --out frame.png
 ./bin/devbench analyze discover --src "$SRC" --prof-dir <prof_dir>
 ./bin/devbench analyze counters --dxvk <d3d11.log> --stderr <steam-524220.log>
 
@@ -310,7 +423,7 @@ files. Builds and tests compare the isolated copy against that digest.
   Inherited `NVR_TEST_*` environment settings are cleared, including private replay paths.
 - `build-nvr` uses the installed baseline DLLs by default. Use `--dxvk` for bridge changes.
   DLLs left in the source checkout are ignored.
-- Sessions and benchmarks accept `stock`, `live-v31` and intact candidates from
+- Linux NVIDIA sessions and benchmarks accept `stock`, `live-v31` and intact candidates from
   `build-nvr`. Use a fresh name to rebuild a historical candidate without evidence.
   DevBench checks both ABBA arms before starting the game.
 
@@ -377,5 +490,5 @@ to establish the provenance of its inputs.
 
 ## Guardrails
 
-- Builds and benchmark sessions leave `/home/flippy/.local/share/Steam/steamapps/common/NieRAutomata/`, real Steam saves, `/home/flippy/.local/share/nier-vulkan-2.1`, and `/home/flippy/Projects/nier-vulkan-renderer` unchanged.
-- All persistent caches, warm prefixes, staged builds, and run outputs live under `/home/flippy/.local/state/nier-devbench/`.
+- Builds and benchmark sessions leave `$HOME/.local/share/Steam/steamapps/common/NieRAutomata/`, real Steam saves, `$HOME/.local/share/nier-vulkan-2.1`, and `$HOME/Projects/nier-vulkan-renderer` unchanged.
+- By default, persistent caches, warm prefixes, staged builds, and run outputs live under `$HOME/.local/state/nier-devbench/`.

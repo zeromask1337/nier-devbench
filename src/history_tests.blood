@@ -10,7 +10,7 @@ priv fn history_fixture_build(paths: RunnerPaths, build: str) -> str
     let source = history_fixture_source(paths, build)
     let stage = "${paths.state_root}/builds/$build"
     fixture_file("$stage/runtime", build)?
-    let record = CommandRecord { argv: ["build-nvr", "--src", source.root.clone(), "--name", build.clone()],
+    let record = CommandRecord { identity: Platform {}, argv: ["build-nvr", "--src", source.root.clone(), "--name", build.clone()],
         cwd: paths.state_root.clone(), started_ns: 1, finished_ns: 2, exit_code: 0, source: .Some(move source),
         stage_path: stage.clone(), stage_sha256: tree_digest(stage, false)?, output_sha256: text_digest(stage) }
     save_record(record, stage, paths)?
@@ -30,10 +30,10 @@ priv fn history_fixture_run(paths: RunnerPaths, line: str, time: i64, fps: u64, 
         record.output_sha256 = text_digest("rejected")
         return save_record(record, "rejected", paths)?
     }
-    let summary = RunSummary { command: plan.command.clone() }
+    let summary = RunSummary { identity: Platform {}, command: plan.command.clone() }
     let locations: Vec<str> = if plan.locations.is_empty() { ["park"] } else { plan.locations.clone() }
     let sample = validate_sample(good_gpu())
-    let pre = GatePre { ok: true, reasons: [], sample: good_gpu(), competitors: [], compilers: [],
+    let pre = GatePre { ok: true, reasons: [], sample: .Some(good_gpu()), competitors: [], compilers: [],
         retryable: false, history: [sample.clone()] }
     let gate = GateAttempt { ok: true, pre, samples: [sample.clone()], post: .Some(move sample) }
     for i in 0..plan.builds.len() {
@@ -189,7 +189,7 @@ test "history query failures never write a receipt for the query itself" {
         let args = ["history", "--status", "invalid"].to_vec()
         let .Err(error) = try run_recorded(parse_command(args)?, args) else { fail runtime_err("Expected a bad status") }
         assert error.message.contains("Expected verified")
-        assert !std.sys.Fs.exists("$STATE_ROOT/evidence")?
+        assert !std.sys.Fs.exists("${runner_paths().state_root}/evidence")?
     } } }
 }
 
@@ -201,7 +201,7 @@ test "history collects test coverage and failure output without indexing itself"
         let dir = "${paths.state_root}/evidence"
         assert history_fixture_rows(paths)?.is_empty() && !std.sys.Fs.exists(dir)?
         let source = history_fixture_source(paths, "test")
-        let record = CommandRecord { argv: ["test-nvr", "--src", source.root.clone(), "--gpu", "--dxvk"],
+        let record = CommandRecord { identity: Platform {}, argv: ["test-nvr", "--src", source.root.clone(), "--gpu", "--dxvk"],
             cwd: paths.state_root.clone(), source: .Some(source.clone()), started_ns: 10, finished_ns: 11,
             exit_code: 0, output_sha256: text_digest("ok") }
         let success = save_record(record, "ok", paths)?

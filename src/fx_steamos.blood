@@ -1,0 +1,199 @@
+namespace devbench
+
+priv const FX_BAD_MENU: str = "ac0ad6597b5a79e91f267c26e37843de88575cd5bb5dd2510b7a18932759911e"
+
+priv fn fx_unit(id: str) -> str fails { DevError } {
+    let _ = scope_name(id, "game")?
+    "nier-devbench-$id-game.service"
+}
+
+// Reject links through any component of the copied save tree before changing it.
+priv fn fx_saves(root: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let save = "$root/prefix/$SAVE_REL"
+    if !safe_absolute(save)? || host_stat("$save/SlotData_0.dat")?.is_file == 0 {
+        fail runtime_err("Missing or redirected FX save directory or first slot")
+    }
+    for entry in list_strict(save)? {
+        if !(entry.kind is .File) { fail runtime_err("Unexpected entry in private save directory") }
+    }
+    let menu = "$save/GameData.dat"
+    if host_stat(menu)?.is_file != 0 && digest_file(menu)? == FX_BAD_MENU {
+        rename_runner_path(menu, "$root/old-GameData.dat")?
+    }
+}
+
+priv fn prepare_fx_prefix(session: SessionInfo, paths: RunnerPaths)
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    let root = "${paths.state_root}/sessions/${session.id}"
+    let src = "${paths.steam}/steamapps/compatdata/524220"
+    if !safe_absolute(src)? || !safe_absolute(paths.saves)? || host_stat("$root/prefix")?.exists != 0 {
+        fail runtime_err("Unsafe FX prefix")
+    }
+    let _ = checked_run(runner_command(["cp", "-a", "--reflink=auto", "--", src, "$root/prefix"], "", Map.new()))?
+    fx_saves(root)?
+}
+
+@derive(std.Json)
+priv struct FxLayer { name: str, library_path: str }
+@derive(std.Json)
+priv struct FxManifest { layer: FxLayer }
+
+priv fn fx_layer_name(dir: str) -> str needs { std.sys.Fs } fails { DevError } {
+    let json = profile_text("$dir/nier.json")?
+    let manifest = std.json.decode<FxManifest>(json) catch { e => fail json_to_dev(e) }
+    let layer = manifest.layer
+    if !runner_has(["./nier.so", "nier.so"], layer.library_path) || !layer.name.starts_with("VK_LAYER_") ||
+        layer.name.len() <= 9 { fail value_err("Expected a local ARM64 nier.so Vulkan manifest") }
+    for i in 9..layer.name.len() {
+        let c = layer.name.byte(i)
+        if !is_ascii_alnum(c) && c != '_' { fail value_err("Invalid Vulkan layer name") }
+    }
+    layer.name.clone()
+}
+
+priv fn fx_layer_digest(dir: str) -> str needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if !safe_absolute(dir)? { fail value_err("Unsafe FX layer directory") }
+    text_digest("${digest_file("$dir/nier.json")?}:${digest_file("$dir/nier.so")?}")
+}
+
+priv fn stage_fx_layer(src: str, dest: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    for name in ["nier.json", "nier.so"] {
+        if !safe_absolute("$src/$name")? || host_stat("$src/$name")?.is_file == 0 { fail value_err("Unsafe FX layer $name") }
+        copy_regular("$src/$name", "$dest/$name")?
+    }
+    if fx_layer_digest(dest)? != fx_layer_digest(src)? { fail runtime_err("Changed FX layer during staging") }
+    let _ = fx_layer_name(dest)?
+    let fd = std.sys.Fs.open("$dest/nier.so", .ReadNonBlockNoFollow) catch { e => fail io_to_dev(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 64, mut header) catch { e => fail io_to_dev(e) }
+    let file = header.view_of()
+    if file.len() < 64 || file[0] != 127 || file[1] != 'E' || file[2] != 'L' || file[3] != 'F' ||
+        file[4] != 2 || file[5] != 1 || file[16] != 3 || file[17] != 0 || file[18] != 183 || file[19] != 0 {
+        fail value_err("Expected AArch64 ELF shared object")
+    }
+}
+
+priv fn fx_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) -> RunnerCommand
+    needs { std.sys.Fs } fails { DevError } {
+    let root = "${paths.state_root}/sessions/${session.id}"
+    for path in [root.clone(), paths.project.clone(), paths.steam.clone()] {
+        if path.contains(":") { fail value_err("FX paths cannot contain a layer or mount separator") }
+    }
+    let steam = paths.steam.clone()
+    let runtime = "$steam/steamapps/common/SteamLinuxRuntime_4-arm64"
+    let proton = "$steam/steamapps/common/Proton 11.0 (ARM64)"
+    let env = Map.new<str, str>()
+    env.insert("DISPLAY", ":1")
+    env.insert("SDL_VIDEODRIVER", "x11")
+    env.insert("XDG_SESSION_TYPE", "x11")
+    for key in ["SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID"] { env.insert(key.clone(), "524220") }
+    env.insert("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam.clone())
+    env.insert("STEAM_COMPAT_DATA_PATH", "$root/prefix")
+    env.insert("STEAM_COMPAT_INSTALL_PATH", "$root/game")
+    env.insert("STEAM_COMPAT_LIBRARY_PATHS", "$steam/steamapps")
+    env.insert("STEAM_COMPAT_TOOL_PATHS", "$proton:$runtime")
+    env.insert("PRESSURE_VESSEL_FILESYSTEMS_RW", "$root:${session.log_dir}:${session.prof_dir}")
+    env.insert("PRESSURE_VESSEL_FILESYSTEMS_RO", "${paths.game}:${paths.project}/layers")
+    env.insert("PRESSURE_VESSEL_VARIABLE_DIR", "$root/vessel")
+    env.insert("WINEDLLOVERRIDES", "xinput1_4=n,b")
+    env.insert("WINEPATH", "Z:$root/game")
+    env.insert("WINEDEBUG", "-all")
+    env.insert("DEVBENCH_CTRL_LOG", "Z:${session.log_dir}/companion.log")
+    env.insert("DEVBENCH_IPC_PORT", "${session.ipc_port}")
+    env.insert("DXVK_LOG_PATH", session.log_dir.clone())
+    env.insert("DEVBENCH_PROF_DIR", session.prof_dir.clone())
+    if session.capture { env.insert("DEVBENCH_CAPTURE_ENABLE", "1") }
+    let layers = "VK_LAYER_LOCAL_nier_devbench"
+    let dirs = "${paths.project}/layers"
+    if session.build == "fx-msaa" {
+        layers.push(":${fx_layer_name("$root/nvr")?}")
+        dirs.push(":$root/nvr")
+        for key in opts.options.keys_view() {
+            if !renderer_key(key) { fail value_err("Invalid renderer option $key") }
+            env.insert(key.clone(), opts.options.get(key) ?? "")
+        }
+    } else if session.build != "stock" || !opts.options.is_empty() {
+        fail value_err("FX renderer options require fx-msaa")
+    }
+    env.insert("VK_ADD_LAYER_PATH", dirs)
+    env.insert("VK_INSTANCE_LAYERS", layers)
+    RunnerCommand { env, argv: ["$runtime/run", "--", "$proton/proton", "run", "$root/game/NieRAutomata.exe"] }
+}
+
+// The predicate emits no log lines or account identifiers. The FIFO alone
+// survives reboots, so require a login timestamp from the current boot.
+priv fn fx_steam() needs { std.sys.Process } fails { DevError } {
+    let cmd = std.sys.command("bash")
+    cmd.timeout_ns = 100000000000
+    cmd.args = ["-ec", r#"
+boot=$(date -d "@$(awk '/^btime / {print $2}' /proc/stat)" '+%F %T')
+log="$HOME/.local/share/Steam/logs/connection_log.txt"
+for i in {1..90}; do
+    if systemctl --user is-active --quiet gamescope-session.service &&
+       [[ -p ~/.steam/steam.pipe && -S /tmp/.X11-unix/X1 && -f ~/.steam/steam.pid && -f $log ]] &&
+       pid=$(cat ~/.steam/steam.pid) && [[ $pid =~ ^[0-9]+$ && $(readlink -e /proc/$pid/exe) == */steam ]] &&
+       awk -v boot="$boot" '/^\[/ && substr($0,2,19) >= boot && /Logged On/ {ready=1} END{exit !ready}' "$log"; then exit 0; fi
+    sleep 1
+done
+exit 1"#]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let result = std.sys.Process.run_status(cmd) catch { e => fail io_to_dev(e) }
+    if result.status != std.sys.Exit.Code(0) { fail timeout_err("FX needs active Gamescope and a Steam login this boot") }
+}
+
+priv fn fx_service(session: SessionInfo, launch: RunnerCommand) -> Vec<str> fails { DevError } {
+    let unit = fx_unit(session.id)?
+    let argv: Vec<str> = ["systemd-run", "--user", "--quiet", "--collect", "--unit=$unit",
+        "--working-directory=${session.work_dir}", "--property=TimeoutStopSec=5s", "--property=Type=exec",
+        "--property=StandardOutput=null", "--property=StandardError=null", "--expand-environment=no",
+        "--", "/usr/bin/env", "-u", "WAYLAND_DISPLAY", "-u", "WAYLAND_SOCKET", "-u", "DEVBENCH_PROF_ANY_PROCESS"]
+    launch.env.for_each { key, value => argv.push("$key=$value") }
+    argv.append_cloned(launch.argv)
+    argv
+}
+
+priv layer FxSessionRuntime: SessionRuntime needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, HostBridge, X11Api, std.Unsafe, WindowIO, CompanionReader
+} {
+    fn backend() -> Backend { .Fx }
+    fn preflight() fails { DevError } {
+        if std.sys.Env.var("DEVBENCH_HOST_HANDSHAKE") == .Some("1") {
+            fx_steam()?
+            await_guest_idle()?
+        } else { check_guest_load()? }
+    }
+    fn workspace(mut session: SessionInfo, _opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError } {
+        prepare_fx_prefix(session, paths)?
+        session.prefix_ready = true
+        copy_game(session, paths)?
+        if digest_file("${session.work_dir}/NieRAutomata.exe")? != paths.exe_sha256 {
+            fail runtime_err("Changed staged executable")
+        }
+        if source is .Some(src) { stage_fx_layer(src, "${paths.state_root}/sessions/${session.id}/nvr")? }
+    }
+    fn command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) -> RunnerCommand fails { DevError } {
+        fx_command(session, opts, paths)?
+    }
+    fn audio_start(mut _audio: AudioSinkGuard) {}
+    fn audio_stop(mut _audio: AudioSinkGuard) {}
+    fn steam(_paths: RunnerPaths) fails { DevError } { fx_steam()? }
+    fn stop_steam() {}
+    fn gamescope(mut session: SessionInfo, _paths: RunnerPaths) fails { DevError } {
+        session.display = .Some(":1")
+        session.previous_app = .Some(fx_previous_app()?)
+    }
+    fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError } {
+        let _ = checked_run(runner_command(fx_service(session, launch)?, "", Map.new()))?
+        let pid = checked_run(runner_command(["systemctl", "--user", "show", "-p", "MainPID", "--value",
+            fx_unit(session.id)?], "", Map.new()))?.trim()
+        std.num.parse_u64(pid) ?? fail runtime_err("Missing transient game service PID")
+    }
+    fn navigate_game(mut session: SessionInfo, _opts: BootstrapOptions) fails { DevError } { fx_navigate(mut session)? }
+    fn stop(session: SessionInfo, unit: str, _child: u64) fails { DevError } {
+        if unit != fx_unit(session.id)? { fail value_err("Unexpected FX service") }
+        stop_active_scope(unit)?
+        if session.previous_app is .Some(previous) { fx_restore_app(previous)? }
+    }
+}

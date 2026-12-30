@@ -11,7 +11,7 @@ if (( $# > 1 )) || [[ -n ${1:-} && $1 != --check ]]; then
 fi
 mkdir -p build
 exec 8>>build/companion.lock
-flock -x 8
+lock_fd -x 8
 work=$(mktemp -d "$PWD/build/.control.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
@@ -35,16 +35,16 @@ emit_ir() {
         echo "Unexpected Windows IR layout. Review the Blood DLL link before updating the compiler." >&2
         exit 1
     fi
-    sed -i -e '/^@llvm.global_ctors = /d' -e '/^!llvm.linker.options = /d' -e '/^!.*alternatename:/d' \
+    sed -i.bak -e '/^@llvm.global_ctors = /d' -e '/^!llvm.linker.options = /d' -e '/^!.*alternatename:/d' \
         -e '/^declare .*@blood_restore_abnormal_exit/d' -e '/^declare .*@__b2_stage_ids_ptr/d' \
         -e 's/@blood_restore_abnormal_exit/@__blood_default_blood_restore_abnormal_exit/g' \
         -e 's/@__b2_stage_ids_ptr/@__blood_default___b2_stage_ids_ptr/g' "${rt[0]}"
     # Reserve zero-filled, aligned PE storage for windows.blood's shared slots.
-    sed -i 's/^@ndb_variables = external global i8$/@ndb_variables = hidden global [4096 x i8] zeroinitializer, align 16/' "${variables[0]}"
+    sed -i.bak 's/^@ndb_variables = external global i8$/@ndb_variables = hidden global [4096 x i8] zeroinitializer, align 16/' "${variables[0]}"
 }
 
 # Only DllMain and the seven entries in the ordinal map are external.
-exports=DllMain,$(awk '$1 ~ /^XInput/ {print $1}' src/xinput1_4.def | paste -sd,)
+exports=DllMain,$(awk '$1 ~ /^XInput/ {print $1}' src/xinput1_4.def | paste -sd, -)
 windows=(clang --no-default-config --target=x86_64-w64-windows-gnu -c -O3 -Wno-override-module -ffp-contract=off -fno-emulated-tls)
 
 # Keep the IR digest as a second chance when source edits emit identical
@@ -119,7 +119,14 @@ if [[ ${1:-} == --check ]]; then
     api=ndb_camera,ndb_change_camera,ndb_pin,ndb_arrive,ndb_decode,ndb_reply
     llvm-link "$work"/ir/*-shard_*.ll "$work"/ir/*-const_shard_*.ll "$work"/ir/*-entry.ll |
         opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$api" -o "$work/control.bc"
-    clang -c -O3 -Wno-override-module -ffp-contract=off "$work/control.bc" -o "$work/host.o"
+    host_ir="$work/control.bc"
+    if [[ $(uname -m) != x86_64 ]]; then
+        # The portable ABI client runs on the host. Drop the Windows CPU
+        # attributes only on its copy of the optimized callbacks.
+        host_ir="$work/host.ll"
+        llvm-dis "$work/control.bc" -o - | sed -E 's/ "(target-cpu|target-features|tune-cpu)"="[^"]*"//g' > "$host_ir"
+    fi
+    clang -c -O3 -Wno-override-module -ffp-contract=off "$host_ir" -o "$work/host.o"
     g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/control.cpp "$work/host.o" -o "$work/check"
     "$work/check"
     if [[ -n ${DEVBENCH_TEST_WINE:-} ]]; then
@@ -127,20 +134,25 @@ if [[ ${1:-} == --check ]]; then
     fi
 fi
 
-DEV=${DEV:-/home/flippy/.cache/na-render.r0A5gU24/dev}
+DEV=${DEV:-$HOME/.cache/na-render.r0A5gU24/dev}
 target="$DEV/usr/x86_64-w64-mingw32"
 root=$PWD
 (
     # A stable output basename keeps MinGW's preferred image base stable.
     cd "$work"
-    export PATH="$DEV/usr/bin:$PATH"
-    export LD_LIBRARY_PATH="$DEV/usr/lib"
-    mingw=(-static-libgcc -static '-Wl,--no-insert-timestamp' -B"$target/bin" -L"$target/lib")
+    mingw=(-static-libgcc -static '-Wl,--no-insert-timestamp')
+    headers=()
+    if [[ -x $DEV/usr/bin/x86_64-w64-mingw32-gcc ]]; then
+        export PATH="$DEV/usr/bin:$PATH"
+        export LD_LIBRARY_PATH="$DEV/usr/lib"
+        mingw+=(-B"$target/bin" -L"$target/lib")
+        headers=(-idirafter "$target/include")
+    fi
     x86_64-w64-mingw32-gcc "${mingw[@]}" -shared dll.obj "$root/src/xinput1_4.def" \
         -o xinput1_4.dll -lws2_32 -lkernel32
     if [[ ${1:-} == --check && -n ${DEVBENCH_TEST_WINE:-} ]]; then
         x86_64-w64-mingw32-g++ "${mingw[@]}" -std=c++17 -O2 -Wall -Wextra -Werror \
-            -static-libstdc++ -idirafter "$target/include" "$root/tests/control.cpp" control.obj -o check.exe
+            -static-libstdc++ "${headers[@]}" "$root/tests/control.cpp" control.obj -o check.exe
         bash "$root/tests/windows.sh" "$DEVBENCH_TEST_WINE"
     fi
 )

@@ -26,7 +26,7 @@ extern service HostBridge {
     fn realpath(path: std.ffi.CStr, @ptr mut out: [u8]) -> u64 = "realpath"
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
     fn utimensat(fd: i32, path: std.ffi.CStr, times: std.os.FileTimes, flags: i32) -> i32 = "utimensat"
-    fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn pipe(@ptr mut fds: [i32]) -> i32 = "pipe"
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
     fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 = "poll"
     fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
@@ -124,14 +124,14 @@ pub fn host_utime_ns(path: str, mtime_ns: i64) needs { HostBridge } fails { DevE
     }
 }
 
-// Both descriptors start CLOEXEC. Only the ready writer may reach Gamescope.
+// Only the ready writer may reach Gamescope.
 priv fn host_ready_pipe() -> [i32; 2] needs { HostBridge } fails { DevError } {
     let fds: [i32; 2] = [-1, -1]
-    if HostBridge.pipe2(mut fds, std.os.O_CLOEXEC) != 0 { fail io_err("Cannot open Gamescope ready pipe") }
-    if HostBridge.fcntl(fds[1], std.os.F_SETFD, 0) != 0 {
+    if HostBridge.pipe(mut fds) != 0 { fail io_err("Cannot open Gamescope ready pipe") }
+    if HostBridge.fcntl(fds[0], std.os.F_SETFD, std.os.FD_CLOEXEC) != 0 {
         let _ = HostBridge.close_fd(fds[0])
         let _ = HostBridge.close_fd(fds[1])
-        fail io_err("Cannot inherit Gamescope ready pipe")
+        fail io_err("Cannot protect Gamescope ready pipe")
     }
     fds
 }

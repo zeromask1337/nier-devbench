@@ -13,6 +13,7 @@ pub struct IntegrityGuard {
 }
 
 pub fn IntegrityGuard.protected(paths: RunnerPaths) -> IntegrityGuard {
+    if paths.backend == .Fx { return IntegrityGuard { paths: [paths.exe.clone(), paths.saves.clone()] } }
     IntegrityGuard { paths: [paths.exe.clone(), paths.saves.clone(), "${paths.live}/build/nvr.so",
         "${paths.live}/bridge/bin/d3d11.dll", "${paths.live}/bridge/bin/dxgi.dll"] }
 }
@@ -201,6 +202,7 @@ pub fn is_pid_owned(pid: u64, unit: str) -> bool needs { std.sys.Fs } {
 
 pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevError } {
     let members = Vec.new<u64>()
+    if !std.os.linux() && !(std.sys.Fs.exists("/proc") ?? false) { return members }
     let entries = std.sys.Fs.list("/proc") catch { e => fail io_to_dev(e) }
     for entry in entries {
         let pid = std.num.parse_u64(entry.name) ?? 0
@@ -211,6 +213,8 @@ pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevErro
 
 @derive(std.Json)
 pub struct SessionInfo {
+    pub backend: str = "linux-nvidia"
+    @std.Json(omit_empty) previous_app: Option<u64> = .None
     pub id: str
     pub build: str = "stock"
     pub work_dir: str = ""
@@ -243,6 +247,7 @@ pub fn load_active_session(paths: RunnerPaths) -> Option<SessionInfo>
     let bytes = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
     let session = std.json.decode_bytes<SessionInfo>(bytes) catch { e => fail json_to_dev(e) }
     let _ = scope_name(session.id, "gs")?
+    if session.backend != backend_name(paths.backend) { fail runtime_err("Active session belongs to another backend") }
     .Some(move session)
 }
 
@@ -254,6 +259,10 @@ pub fn save_session(session: SessionInfo, paths: RunnerPaths) needs { std.sys.Fs
 
 pub fn resolve_build(build: str, paths: RunnerPaths) -> Option<str> needs { std.sys.Fs, HostBridge } fails { DevError } {
     if build == "stock" { return .None }
+    if paths.backend == .Fx {
+        let _ = stage_record(build, paths)?
+        return .Some("${paths.live}/build")
+    }
     if build == "live-v31" { return .Some(paths.live.clone()) }
     let stage = stage_record(build, paths)?
     .Some("${paths.state_root}/builds/${stage.name}")
@@ -439,6 +448,8 @@ pub fn discard_saves(paths: RunnerPaths) needs { std.sys.Fs, HostBridge } fails 
     remove_runner_tree(prefix_saves(paths)?)?
 }
 
+priv const CLONE_FLAG: str = if std.os.macos() { "-c" } else { "--reflink=auto" }
+
 pub fn prepare_prefix(high: bool, paths: RunnerPaths)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
     let root = state_dir(paths.state_root, [])?
@@ -447,7 +458,7 @@ pub fn prepare_prefix(high: bool, paths: RunnerPaths)
         let seed = "$root/.seed-${uuid_hex()?}"
         std.sys.Fs.create_dir_mode(seed, 0o700) catch { e => fail io_to_dev(e) }
         defer remove_runner_tree(seed)?
-        let _ = checked_run(runner_command(["cp", "-a", "--reflink=auto", "--", "${paths.lab}/compat", "$seed/prefix"], "", Map.new()))?
+        let _ = checked_run(runner_command(["cp", "-a", CLONE_FLAG, "--", "${paths.lab}/compat", "$seed/prefix"], "", Map.new()))?
         rename_runner_path("$seed/prefix", prefix)?
     }
     if host_stat("$prefix/pfx/drive_c")?.is_dir == 0 { fail runtime_err("Incomplete DevBench Proton prefix") }
@@ -569,7 +580,7 @@ pub fn GameWindow.close(mut window: GameWindow) needs { X11Api } {
 }
 
 pub fn GameWindow.geometry(mut window: GameWindow) -> Option<(u64, u64)> needs { WindowIO } fails { DevError } {
-    if !WindowIO.owned(window.server_pid, window.gs_unit) { fail runtime_err("Private Gamescope process is gone") }
+    if !window.handle.guest && !WindowIO.owned(window.server_pid, window.gs_unit) { fail runtime_err("Private Gamescope process is gone") }
     let focus = WindowIO.query(window.handle)
     if focus.valid == 0 || focus.is_nier_class == 0 || focus.wid == 0 || focus.pid == 0 ||
         !WindowIO.owned(focus.pid, window.game_unit) { return .None }
@@ -601,6 +612,7 @@ pub struct CompanionState {
     pub is_loading: bool = false
     pub is_fading: bool = false
     pub in_title: bool = false
+    pub title_step: i64 = -1
     pub title_state: i64 = -1
     pub frame: Option<u64> = .None
     pub fps: u64 = 60
@@ -939,6 +951,10 @@ priv fn reap_scope(pid: u64) needs { std.sys.Clock, std.sys.ProcSys } fails { De
 }
 
 pub service SessionRuntime {
+    fn backend() -> Backend
+    fn preflight() fails { DevError }
+    fn workspace(mut session: SessionInfo, opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError }
+    fn command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) -> RunnerCommand fails { DevError }
     fn audio_start(mut audio: AudioSinkGuard) fails { DevError }
     fn audio_stop(mut audio: AudioSinkGuard) fails { DevError }
     fn steam(paths: RunnerPaths) fails { DevError }
@@ -946,22 +962,7 @@ pub service SessionRuntime {
     fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError }
     fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError }
     fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError }
-    fn stop(unit: str, child: u64) fails { DevError }
-}
-
-// Wire the live session under the root runtime together with the private display bindings.
-pub layer LiveSessionRuntime: SessionRuntime needs { std.sys.ProcSys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, HostBridge, X11Api, WindowIO, CompanionReader } {
-    fn audio_start(mut audio: AudioSinkGuard) fails { DevError } { audio.start()? }
-    fn audio_stop(mut audio: AudioSinkGuard) fails { DevError } { audio.stop()? }
-    fn steam(paths: RunnerPaths) fails { DevError } { ensure_steam(paths)? }
-    fn stop_steam() fails { DevError } { stop_steam_scope()? }
-    fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError } { start_gamescope(mut session, paths)? }
-    fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError } { spawn_scope(session, "game", launch)? }
-    fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError } { bootstrap(mut session, opts)? }
-    fn stop(unit: str, child: u64) fails { DevError } {
-        if !scope_members(unit)?.is_empty() { stop_active_scope(unit)? }
-        reap_scope(child)?
-    }
+    fn stop(session: SessionInfo, unit: str, child: u64) fails { DevError }
 }
 
 pub fn release_steam_scope(keep_steam: bool = false) needs { SessionRuntime } fails { DevError } {
@@ -991,7 +992,7 @@ pub struct StartOptions {
 }
 
 pub struct SessionManager {
-    pub paths: RunnerPaths = RunnerPaths {}
+    pub paths: RunnerPaths
     priv children: Map<str, u64> = Map.new()
     priv phases: PhaseTiming = PhaseTiming {}
     priv phase_out: str = ""
@@ -1049,7 +1050,9 @@ pub struct StopResult {
 pub fn SessionManager.status(manager: SessionManager) -> SessionStatus
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let session = load_active_session(manager.paths)?
-    let active = if session is .Some(s) {
+    let active = if session is .Some(s) && manager.paths.backend == .Fx {
+        is_pid_owned(s.pid ?? 0, fx_unit(s.id)?)
+    } else if session is .Some(s) {
         is_pid_owned(s.gamescope_pid ?? 0, scope_name(s.id, "gs")?) &&
             is_pid_owned(s.pid ?? 0, scope_name(s.id, "game")?)
     } else { false }
@@ -1086,44 +1089,25 @@ priv fn new_session(build: str, opts: StartOptions, proxy: Option<str>, paths: R
     let sessions = state_dir(paths.state_root, ["sessions"])?
     let root = "$sessions/$id"
     std.sys.Fs.create_dir_mode(root, 0o700) catch { e => fail io_to_dev(e) }
-    SessionInfo { id: id.clone(), build: build.clone(), work_dir: "$root/game", log_dir, prof_dir,
-        ipc_port: opts.ipc_port, sink: "devbench-null_$id", highfps: opts.highfps ?? (build != "stock"),
-        profile: opts.profile || opts.capture, capture: opts.capture, companion: proxy.clone(),
+    let fx = paths.backend == .Fx
+    SessionInfo { backend: backend_name(paths.backend), id: id.clone(), build: build.clone(), work_dir: "$root/game", log_dir, prof_dir,
+        ipc_port: opts.ipc_port, sink: if fx { "" } else { "devbench-null_$id" },
+        highfps: !fx && (opts.highfps ?? (build != "stock")),
+        profile: fx || opts.profile || opts.capture, capture: opts.capture, companion: proxy.clone(),
         vvl: opts.vvl || (opts.syncval ?? false) }
 }
 
-priv fn prepare_work(session: SessionInfo, source: Option<str>, options: Map<str, str>, paths: RunnerPaths)
+priv fn copy_game(session: SessionInfo, paths: RunnerPaths)
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     let work = session.work_dir.clone()
     make_dirs(work)?
     let name = std.path.file_name(paths.exe) ?? "NieRAutomata.exe"
-    let _ = checked_run(runner_command(["cp", "--reflink=auto", "--", paths.exe.clone(), "$work/$name"], "", Map.new()))?
+    let _ = checked_run(runner_command(["cp", CLONE_FLAG, "--", paths.exe.clone(), "$work/$name"], "", Map.new()))?
     for item in ["data", "steam_api64.dll"] { host_symlink("${paths.game}/$item", "$work/$item")? }
-    if source is .Some(src) {
-        let nvr_dir = "${paths.state_root}/sessions/${session.id}/nvr"
-        copy_runtime(src, nvr_dir, .None, .None, paths.live)?
-        if src != paths.live {
-            let stage = stage_record(session.build, paths)?
-            let record = load_record(stage.evidence, "build-nvr", paths)?
-            if tree_digest(nvr_dir, false)? != record.stage_sha256 {
-                fail runtime_err("Staged renderer changed during session preparation")
-            }
-        }
-        if fsr_needs_menu(options) {
-            if options.get_view("NIER_FSR") is .Some(mode) {
-                std.sys.write_text("$nvr_dir/fsr-mode.txt", mode.to_owned()) catch { e => fail io_to_dev(e) }
-            }
-        }
-    } else if session.highfps {
-        for item in FPS_FILES {
-            let leaf = std.path.file_name(item) ?? ""
-            copy_regular("${paths.live}/$item", "$work/$leaf")?
-        }
-    }
 }
 
 priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionInfo, opts: StartOptions, source: Option<str>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock, HostBridge, SessionRuntime } fails { DevError } {
     let paths = manager.paths.clone()
     let guard = IntegrityGuard.protected(paths)
     let entries = manager.phases.during("integrity_snapshot") { => guard.snapshot()? }?
@@ -1132,13 +1116,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     session.integrity = .Some(move entries)
     save_session(session, paths)?
     manager.phases.during("workspace") { =>
-        for name in ["dxvk", "nvidia", "vessel"] {
-            let _ = state_dir(paths.state_root, ["cache", name.clone()])?
-        }
-        prepare_prefix(opts.high, paths)?
-        session.prefix_ready = true
-        save_session(session, paths)?
-        prepare_work(session, source, opts.options, paths)?
+        SessionRuntime.workspace(mut session, opts, source, paths)?
         let audio = AudioSinkGuard.new(session.id)?
         let started = try SessionRuntime.audio_start(mut audio)
         session.sink_module_id = audio.module_id
@@ -1151,14 +1129,15 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     if session.gamescope_pid is .Some(pid) { manager.children.insert(scope_name(session.id, "gs")?, pid) }
     ready?
     save_session(session, paths)?
-    let launch = game_command(session, GameOptions { profiler: session.profile, vvl: opts.vvl,
+    let game_opts = GameOptions { profiler: session.profile, vvl: opts.vvl,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
-        options: opts.options.clone() }, paths)?
+        options: opts.options.clone() }
+    let launch = SessionRuntime.command(session, game_opts, paths)?
     if session.companion is .Some(proxy) {
         copy_regular(proxy, "${session.work_dir}/${proxy_name(proxy)?}")?
     }
     let pid = manager.phases.during("game_launch") { => SessionRuntime.game(session, launch)? }?
-    manager.children.insert(scope_name(session.id, "game")?, pid)
+    if paths.backend != .Fx { manager.children.insert(scope_name(session.id, "game")?, pid) }
     session.launcher_pid = .Some(pid)
     session.pid = .Some(pid)
     save_session(session, paths)?
@@ -1177,7 +1156,7 @@ priv fn remove_session_files(session: SessionInfo, paths: RunnerPaths) needs { s
     let sessions = "${paths.state_root}/sessions"
     let root = "$sessions/${session.id}"
     if !safe_absolute(root)? { fail runtime_err("Unsafe session cleanup path") }
-    if session.prefix_ready { discard_saves(paths)? }
+    if paths.backend == .Nvidia && session.prefix_ready { discard_saves(paths)? }
     remove_runner_tree(root)?
     if host_stat("$sessions/active.json")?.exists != 0 {
         std.sys.Fs.remove("$sessions/active.json") catch { e => fail io_to_dev(e) }
@@ -1188,9 +1167,11 @@ priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInf
     needs { std.sys.Fs, std.sys.Clock, HostBridge, SessionRuntime } fails { DevError } {
     let errors = Vec.new<str>()
     for role in ["game", "gs"] {
-        let unit = scope_name(session.id, role)?
+        let fx = manager.paths.backend == .Fx
+        if fx && role == "gs" { continue }
+        let unit = if fx { fx_unit(session.id)? } else { scope_name(session.id, role)? }
         let child = manager.children.remove(unit) ?? 0
-        SessionRuntime.stop(unit, child) catch { e => errors.push("$e") }
+        SessionRuntime.stop(session, unit, child) catch { e => errors.push("$e") }
     }
     let audio = AudioSinkGuard.new(session.id)?
     audio.module_id = session.sink_module_id
@@ -1216,11 +1197,19 @@ priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInf
 }
 
 pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31", opts: StartOptions = StartOptions {}) -> SessionInfo
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
+    if manager.paths.backend != SessionRuntime.backend() { fail runtime_err("Session backend mismatch") }
     if opts.ipc_port < 1 || opts.ipc_port > 65535 || opts.retries < 0 { fail value_err("Invalid IPC port or retry count") }
     let source = resolve_build(build, manager.paths)?
     let proxy = resolve_companion(opts.companion, manager.paths)?
-    if opts.profile || opts.capture {
+    if manager.paths.backend == .Fx {
+        if proxy.is_none() || proxy_name(proxy.clone() ?? "")? != "xinput1_4.dll" {
+            fail runtime_err("FX requires the xinput1_4.dll companion")
+        }
+        if opts.vvl || (opts.syncval ?? false) { fail value_err("FX validation layers unavailable") }
+        check_guest_load()?
+    }
+    if manager.paths.backend == .Fx || opts.profile || opts.capture {
         for ext in ["so", "json"] {
             if host_stat("${manager.paths.project}/layers/devbench_prof.$ext")?.is_file == 0 {
                 fail err("FileNotFoundError", "Build the DevBench profiler with layers/build.sh first")
@@ -1256,6 +1245,7 @@ pub fn SessionManager.stop(mut manager: SessionManager, keep_steam: bool = false
     needs { std.sys.Fs, std.sys.Clock, HostBridge, SessionRuntime } fails { DevError } {
     let lock = session_lock(manager.paths)?
     defer close_runner_fd(lock)
+    if manager.paths.backend != SessionRuntime.backend() { fail runtime_err("Session backend mismatch") }
     defer release_steam_scope(keep_steam)?
     let .Some(session) = load_active_session(manager.paths)? else { return StopResult {} }
     manager._cleanup(session)?

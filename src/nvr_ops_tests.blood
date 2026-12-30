@@ -112,20 +112,41 @@ test "nvr source guards and private state" {
         assert validate_source(root, paths)? == root
         paths.game = root.clone()
         assert (try validate_source(root, paths)).is_err()
-        paths.game = GAME
+        paths.game = runner_paths().game
         std.sys.Fs.remove("$root/build.sh")?
         host_symlink("$root/run.sh", "$root/build.sh")?
         assert (try validate_source(root, paths)).is_err()
     }
 }
 
+test "runner derives all default paths from HOME and isolates a state override" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/example")
+        let paths = runner_paths()
+        assert paths.state_root == "/home/example/.local/state/nier-devbench"
+        assert paths.lab == "/home/example/.cache/na-render.r0A5gU24"
+        assert paths.live == "/home/example/.local/share/nier-vulkan-2.1"
+        assert paths.project == "/home/example/Projects/nier-devbench"
+        assert paths.steam == "/home/example/.local/share/Steam"
+        assert paths.game == "${paths.steam}/steamapps/common/NieRAutomata"
+        assert paths.exe == "${paths.game}/NieRAutomata.exe"
+        assert paths.saves == "${paths.steam}/steamapps/compatdata/524220/$SAVE_REL"
+        assert expand_home("~/dir", paths.home) == "/home/example/dir"
+        std.sys.Env.Test.set("NVR_DEVBENCH_STATE_ROOT", "/private/state")
+        assert runner_paths().state_root == "/private/state"
+        assert runner_paths().game == paths.game
+    }
+}
+
 test "nvr tool env preserves host paths" {
     provide { std.sys.Host } {
-        let env = tool_env()
-        assert env.get("PATH")?.starts_with("$DEV/bin:")
+        let lab = runner_paths().lab
+        let dev = "$lab/dev/usr"
+        let env = tool_env(lab)
+        assert env.get("PATH")?.starts_with("$dev/bin:")
         assert env.get("PATH")?.contains(std.sys.Env.var("PATH") ?? "")
-        assert env.get("LD_LIBRARY_PATH")?.starts_with("$DEV/lib")
-        assert env.get("XDG_DATA_DIRS")?.starts_with("$DEV/share:")
+        assert env.get("LD_LIBRARY_PATH")?.starts_with("$dev/lib")
+        assert env.get("XDG_DATA_DIRS")?.starts_with("$dev/share:")
         assert env.get("PYTHONDONTWRITEBYTECODE")? == "1"
     }
 }

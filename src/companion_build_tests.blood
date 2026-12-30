@@ -1,16 +1,14 @@
 namespace devbench
 
-priv fn companion_which(program: str, extra_dir: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if !extra_dir.is_empty() && (std.sys.Fs.exists("$extra_dir/$program") ?? false) { return true }
-    let path = std.sys.Env.var("PATH") ?? ""
-    for dir in path.split(":") {
-        if !dir.is_empty() && (std.sys.Fs.exists("$dir/$program") ?? false) { return true }
+priv fn companion_readobj_tool() -> str needs { std.sys.Env, std.sys.Fs } {
+    for bin in ["/opt/homebrew/opt/llvm@22/bin", "/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm@22/bin"] {
+        if std.os.macos() && (std.sys.Fs.exists("$bin/llvm-readobj") ?? false) { return "$bin/llvm-readobj" }
     }
-    false
+    std.sys.which("llvm-readobj", .BinaryOnly) ?? ""
 }
 
-priv fn companion_readobj(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { DevError } {
-    let cmd = std.sys.command("llvm-readobj")
+priv fn companion_readobj(tool: str, root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { DevError } {
+    let cmd = std.sys.command(tool)
     cmd.cwd = root.clone()
     cmd.args = args.clone()
     cmd.args.push(std.path.join(root, "companion/build/xinput1_4.dll"))
@@ -24,9 +22,11 @@ priv fn companion_readobj(root: str, args: Vec<str>) -> str needs { std.sys.Proc
 test "companion x64 DLL build, NX sections, XInput ordinals, and standalone imports" {
     provide { std.sys.Host } {
         let root = cli_paths().project
-        let dev = std.sys.Env.var("DEV") ?? "/home/flippy/.cache/na-render.r0A5gU24/dev"
+        let dev = std.sys.Env.var("DEV") ?? "${runner_paths().lab}/dev"
         let wine = std.sys.Env.var("DEVBENCH_TEST_WINE") ?? ""
-        if !companion_which("x86_64-w64-mingw32-gcc", "$dev/usr/bin") || !companion_which("llvm-readobj", "") {
+        let tool = companion_readobj_tool()
+        let gcc = "x86_64-w64-mingw32-gcc"
+        if tool.is_empty() || (std.sys.which(gcc, .BinaryOnly).is_none() && !(std.sys.Fs.exists("$dev/usr/bin/$gcc") ?? false)) {
             // An explicit Windows test must never silently skip the toolchain.
             assert wine.is_empty()
             return
@@ -47,7 +47,7 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         }
 
         // 1. x64 DLL, NX-compat, zero RWX sections
-        let headers = companion_readobj(root, ["--file-headers", "--sections"])?
+        let headers = companion_readobj(tool, root, ["--file-headers", "--sections"])?
         assert headers.contains("Machine: IMAGE_FILE_MACHINE_AMD64")
         assert headers.contains("IMAGE_FILE_DLL ")
         assert headers.contains("IMAGE_DLL_CHARACTERISTICS_NX_COMPAT")
@@ -64,7 +64,7 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         }
 
         // 2. Exact XInput ordinals & unique RVAs
-        let exports = companion_readobj(root, ["--coff-exports"])?
+        let exports = companion_readobj(tool, root, ["--coff-exports"])?
         let blocks = exports.split("Export {")
         assert blocks.len() > 1
         let live = Map.new<u64, str>()
@@ -102,7 +102,7 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         assert live.get(10)? == "XInputGetAudioDeviceIds"
 
         // 3. Standalone Win32 imports only (no libstdc++/libgcc/libwinpthread/xinput)
-        let imports = companion_readobj(root, ["--coff-imports"])?
+        let imports = companion_readobj(tool, root, ["--coff-imports"])?
         assert !imports.contains("SetUnhandledExceptionFilter")
         assert !imports.contains("SetThreadStackGuarantee")
         assert imports.contains("InitOnceExecuteOnce")

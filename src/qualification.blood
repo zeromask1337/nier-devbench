@@ -59,6 +59,7 @@ priv struct ControlConfiguration {
 
 priv fn control_configuration(record: CommandRecord, plan: BenchmarkPlan, catalog: Map<str, LocationSpec>,
     paths: RunnerPaths) -> ControlConfiguration needs { std.sys.Fs, HostBridge } fails { DevError } {
+    check_platform(record.identity, backend_platform(.Nvidia))?
     require_unique(plan.locations, "location")?
     require_unique(plan.motions, "motion")?
     for location in plan.locations {
@@ -152,7 +153,7 @@ priv fn check_control_guard(guard: GateEvidence, tag: str, profile: bool) fails 
         let attempt = guard.attempts[i]
         if attempt.ok != (i + 1 == guard.attempts.len()) { fail value_err("Invalid GPU gate outcome for $tag") }
         if !attempt.ok { continue }
-        if !attempt.pre.ok || attempt.samples.is_empty() || !(attempt.post is .Some(post) && post.ok) {
+        if !gate_matches(attempt, .Nvidia) || !attempt.pre.ok || attempt.samples.is_empty() || !(attempt.post is .Some(post) && post.ok) {
             fail value_err("Incomplete GPU checks for $tag")
         }
         for sample in attempt.samples {
@@ -318,7 +319,8 @@ priv fn collect_control(summary: ControlSummary, plan: BenchmarkPlan, mut sessio
 }
 
 priv fn qualify_controls(command: str, controls: Vec<str>, policy: QualificationPolicy, paths: RunnerPaths)
-    -> QualificationReport needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    -> QualificationReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, HostBridge } fails { DevError } {
+    if paths.backend != .Nvidia { fail value_err("Only NVIDIA controls can qualify a release") }
     let catalog = load_locations()?
     let configuration: Option<ControlConfiguration> = .None
     let sessions = Set.new<str>()

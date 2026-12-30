@@ -8,15 +8,17 @@ by `--check`.
 
 ## Build and test
 
-From the DevBench repository root on x86-64 Linux, use Blood 0.0.24, a
+From the DevBench repository root on x86-64 Linux or ARM64 macOS, use Blood 0.0.24, a
 matching set of LLVM tools (`clang`, `llvm-link`, `opt`, `llvm-nm`), and the
-existing MinGW-w64 development tree. Override `DEV` to select another tree.
+MinGW-w64 x64 compiler. The script uses `$DEV/usr/bin` when it contains
+that compiler (default `DEV=$HOME/.cache/na-render.r0A5gU24/dev`). Otherwise
+it finds `x86_64-w64-mingw32-gcc` on `PATH`, including Homebrew installations.
 The checks also use host `g++` and `llvm-readobj`.
 
 ```bash
 ./companion/build.sh
 (cd companion/core && blood check && blood lint && blood test --release)
-BLOOD_NO_VERDICT_CACHE=1 blood test --release src/companion_build_tests.blood
+BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test --release src/companion_build_tests.blood
 ```
 
 The build checks the package sources, build scripts, export map, settings,
@@ -30,7 +32,7 @@ invalidation and failed compilation. Keep `tools/build-cache.sh` alongside
 the component directories when exporting them separately.
 
 The root companion test calls `./companion/build.sh --check`. It recompiles
-the portable callbacks for Linux from the same Windows IR and checks the
+the portable callbacks for the host from the same Windows IR and checks the
 C layouts, malformed input, motion transitions and exact JSON replies. It
 also inspects the final DLL's sections, imports and exported XInput ordinals.
 The root test skips if MinGW or `llvm-readobj` is unavailable, except when
@@ -47,7 +49,9 @@ The Windows check uses a temporary home and prefix without a display or
 inherited game flags. It loads the DLL under a distinct filename, checks
 lazy XInput lookup and confirms that the enabled proxy rejects the synthetic
 test host before opening a listener. These tests run without Steam or the
-game. Live engine calls and installation on a supported game remain untested.
+game. The separate [FX SteamOS smoke test](../docs/fx-steamos-smoke.md)
+exercises the installed proxy, both callbacks and the loopback protocol on
+the supported Steam image under Proton ARM64EC/FEX.
 
 ## Windows build boundary
 

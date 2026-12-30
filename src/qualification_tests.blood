@@ -5,7 +5,7 @@ priv fn qualification_stage(root: str) -> RunnerPaths needs { std.sys.Fs, HostBr
     let paths = RunnerPaths { state_root: "$root/state" }
     let stage = "$root/state/builds/control"
     fixture_file("$stage/payload", "fixture")?
-    let record = CommandRecord { argv: ["build-nvr", "--src", "fixture", "--name", "control"],
+    let record = CommandRecord { identity: Platform {}, argv: ["build-nvr", "--src", "fixture", "--name", "control"],
         cwd: root.clone(), started_ns: 1, finished_ns: 2, exit_code: 0,
         source: .Some(SourceRecord { root: "$root/fixture", revision: "synthetic", changes: "", sha256: text_digest("fixture") }),
         stage_path: stage.clone(), stage_sha256: tree_digest(stage, false)?, output_sha256: text_digest(stage) }
@@ -17,7 +17,7 @@ priv const QUALIFY_SWEEP: str = "sweep --build control --locations desert_center
 priv const QUALIFY_ABBA: str = "abba --a control --b control --warmup 0 --locations desert_center"
 
 priv fn qualification_fixture(seed: u64, blocks: u64 = 0, grid: bool = false) -> RunSummary {
-    let summary = RunSummary { command: if blocks > 0 { "abba" } else { "sweep" } }
+    let summary = RunSummary { identity: Platform {}, command: if blocks > 0 { "abba" } else { "sweep" } }
     let gate = validate_sample(good_gpu())
     let pre = GatePre { ok: true, reasons: [], sample: gate.sample, competitors: [], compilers: [],
         retryable: false, history: [gate.clone()] }

@@ -3,7 +3,7 @@ namespace devbench
 test "host resolves dynamic entry points and rejects missing driver functions" {
     provide { std.Unsafe } { provide { NvmlApi, X11Api } {
         // Use the host's C library so this runs without a display or a GPU.
-        let lib = NvmlApi.open(c"libc.so.6", 1)
+        let lib = if std.os.macos() { NvmlApi.open(c"/usr/lib/libSystem.B.dylib", 1) } else { NvmlApi.open(c"libc.so.6", 1) }
         assert lib != 0
         defer { let _ = NvmlApi.close(lib) }
         assert NvmlApi.lifecycle(nvml_symbol(lib, c"getpid")?) > 0

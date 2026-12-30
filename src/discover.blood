@@ -1,7 +1,5 @@
 namespace devbench
 
-pub const DEFAULT_SOURCE: str = "/home/flippy/Projects/nier-vulkan-renderer"
-
 @derive(std.Json)
 pub struct CoverageEntry {
     pub component: str
@@ -11,7 +9,7 @@ pub struct CoverageEntry {
 }
 
 pub struct NvrCoverageCatalog {
-    pub source: str = DEFAULT_SOURCE
+    pub source: str = ""
     pub entries: Map<str, CoverageEntry> = Map.new()
     pub fingerprints: Map<str, CoverageEntry> = Map.new()
     pub structural: Map<str, CoverageEntry> = Map.new()

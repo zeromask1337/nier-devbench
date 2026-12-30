@@ -30,17 +30,24 @@ priv fn parse_spirv_replay(spec: str, state_root: str) -> SpirvReplay fails { De
     SpirvReplay { dir: "$state_root/runs/$sid/prof", hashes }
 }
 
+priv fn spirv_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { DevError } {
+    for dir in ["/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
+        if std.sys.which("$dir/$name", .BinaryOnly) is .Some(path) { return path.clone() }
+    }
+    std.sys.which(name, .BinaryOnly) ?? fail io_err("Cannot find $name")
+}
+
 priv fn disassemble_capture(input: str, sha256: str, state_root: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
     check_spirv_capture(input, sha256, state_root, true)?
 }
 
 // Keep both tools on the same bounded, digest-checked snapshot. A second
 // digest check binds the original capture to the command receipt.
 priv fn check_spirv_capture(input: str, sha256: str, state_root: str, disassemble: bool) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
     if !is_hex64(sha256) { fail value_err("Expected a 64-digit SHA-256") }
-    let path = expand_home(input)
+    let path = expand_home(input, home_dir())
     let prefix = "$state_root/runs/"
     if !path.starts_with(prefix) || !path.ends_with(".spv") || !safe_absolute(path)? {
         fail value_err("Expected an absolute .spv path in a DevBench run's prof directory")
@@ -64,8 +71,8 @@ priv fn check_spirv_capture(input: str, sha256: str, state_root: str, disassembl
     std.sys.Fs.write("$dir/module.spv", data) catch { e => fail io_to_dev(e) }
     let env = Map.new<str, str>()
     env.insert("LC_ALL", "C")
-    let _ = checked_run(runner_command(["/usr/bin/spirv-val", "--target-env", "vulkan1.3",
+    let _ = checked_run(runner_command([spirv_tool("spirv-val")?, "--target-env", "vulkan1.3",
         "--scalar-block-layout", "module.spv"], dir, env))?
     if !disassemble { return "" }
-    checked_run(runner_command(["/usr/bin/spirv-dis", "--raw-id", "--no-color", "module.spv"], dir, env))?
+    checked_run(runner_command([spirv_tool("spirv-dis")?, "--raw-id", "--no-color", "module.spv"], dir, env))?
 }

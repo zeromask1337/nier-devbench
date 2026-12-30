@@ -413,6 +413,9 @@ priv fn CompareInputs.check_views(mut c: CompareInputs, split: bool) {
 priv fn compare_inputs(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
     label_a: str = "", label_b: str = "") -> CompareInputs fails { DevError } {
     let c = CompareInputs {}
+    let identity = summary_platform(doc_a)?
+    if doc_b is .Some(other) { check_platform(summary_platform(other)?, identity)? }
+    if identity.backend == "fx-steamos" { c.issues.push(FX_CAVEAT.clone()) }
     c.a.label = label_a.clone()
     c.b.label = label_b.clone()
     if doc_b is .Some(other) {
@@ -545,6 +548,12 @@ pub enum ComparePolicy { AllowExploratory, Strict }
 
 pub fn compare_runs(path_a: str, path_b: Option<str>, as_json: bool = false,
     policy: ComparePolicy = .AllowExploratory) -> str needs { std.sys.Fs } fails { DevError } {
+    let (text, _) = compare_with_platform(path_a, path_b, as_json, policy)?
+    text
+}
+
+priv fn compare_with_platform(path_a: str, path_b: Option<str>, as_json: bool,
+    policy: ComparePolicy) -> (str, Platform) needs { std.sys.Fs } fails { DevError } {
     let first = compare_read(path_a)?
     let report = if path_b is .Some(path) {
         compare_summary_values(first, .Some(compare_read(path)?), compare_label(path_a), compare_label(path))?
@@ -552,7 +561,8 @@ pub fn compare_runs(path_a: str, path_b: Option<str>, as_json: bool = false,
     if policy is .Strict && report.exploratory {
         fail value_err("Strict comparison rejected\n${std.text.join(report.issues, "\n")}")
     }
-    if as_json { std.json.encode(report) } else { format_compare_report(report) }
+    let text = if as_json { std.json.encode(report) } else { format_compare_report(report) }
+    (text, summary_platform(first)?)
 }
 
 // Size each column from its actual cells, including repeated ABBA pairs and long zone IDs.

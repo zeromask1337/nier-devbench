@@ -47,7 +47,7 @@ priv fn fake_queue_windows(plan: BenchmarkPlan, session: SessionInfo, arm: Optio
     needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
     let stats = Measurement { fps: 60.0, seconds: 1.0, frames: 60, p99_ms: 20.0,
         start_mono_ns: 0, end_mono_ns: 1000000000, first_frame: 1, last_frame: 61 }
-    let pre = GatePre { ok: true, reasons: [], sample: good_gpu(), competitors: [], compilers: [],
+    let pre = GatePre { ok: true, reasons: [], sample: .Some(good_gpu()), competitors: [], compilers: [],
         retryable: false, history: [] }
     if plan.warmup > 0.0 { summary.warmup.push(WarmupReport { requested_s: plan.warmup, elapsed_s: plan.warmup }) }
     for id in plan.locations {
@@ -137,7 +137,7 @@ test "queue resume requires the running DevBench binary even with valid seals" {
         let original = std.sys.Fs.read_text(journal)?
         let state = std.json.decode<QueueJournal>(original)?.state
         assert state.sealed.len() == 1
-        assert state.devbench_sha256 == std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read("/proc/self/exe")?))
+        assert state.devbench_sha256 == std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(std.sys.Process.self_path()?)?))
         // Both journals have valid checksums. Neither proves the same CLI measured the sealed block.
         for digest in [text_digest("different DevBench build"), ""] {
             state.devbench_sha256 = digest.clone()

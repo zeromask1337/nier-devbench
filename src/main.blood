@@ -1,22 +1,36 @@
 namespace devbench
 
-priv layer DevbenchRuntime = {
-    std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, NvmlApi, LiveNvml, std.tasks.PoolTasks,
-    X11Api, LiveWindowIO, LiveCompanionReader, LiveSessionRuntime
+priv layer SharedRuntime = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, HostBridge, std.tasks.PoolTasks,
+    X11Api, LiveWindowIO, LiveCompanionReader
 }
 
+priv layer DevbenchRuntime = { SharedRuntime, NvmlApi, LiveNvml, LiveSessionRuntime }
+
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { DevbenchRuntime } {
-        let args = std.os.args()
-        let cmd = parse_command(args) catch {
+    provide { std.Unsafe } { provide { SharedRuntime } {
+        let (backend, args) = backend_args(std.os.args(), std.sys.Env.var("DEVBENCH_BACKEND"),
+            std.os.linux(), std.os.host_arch_raw(), std.sys.Fs.exists("/usr/lib/steamac/layer-release") ?? false) catch {
+            e => { std.sys.Stdio.eprintln("devbench: ${e.message}"); return 2u8 }
+        }
+        let cmd = parse_backend_command(args, backend) catch {
             cli.Usage { message, usage, code, kind } => return cli.report(.{ message, usage, code, kind }),
             DevError { message, .. } => {
                 std.sys.Stdio.eprintln("devbench: $message")
                 return 2u8
             },
         }
-        let output = run_recorded(cmd, args) catch {
-            e => {
+        check_execution(cmd, backend) catch {
+            e => { std.sys.Stdio.eprintln("devbench: ${e.message}"); return 2u8 }
+        }
+        let result = if backend == .Fx {
+            provide { FxSessionRuntime, NoNvml } { try run_recorded(cmd, args) }
+        } else {
+            provide { NvmlApi, LiveNvml, LiveSessionRuntime } { try run_recorded(cmd, args) }
+        }
+        let output = match move result {
+            .Ok(value) => value,
+            .Err(e) => {
                 std.sys.Stdio.eprintln("devbench: ${e.message}")
                 return 1u8
             },
