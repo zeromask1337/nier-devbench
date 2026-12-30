@@ -40,7 +40,7 @@ test "CPU slots and manager range checks" {
     assert CPU_BUSY + 8 <= CPU_TIMINGS
     assert CPU_TIMINGS + std.mem.size_of<CpuTimings>() <= CPU_STATS
     assert CPU_STATS + std.mem.size_of<CpuStats>() <= CPU_QUEUE
-    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= 4096
+    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= CPU_STARTS && CPU_STARTS + 13 * 8 <= 4096
     assert RVA_HAP_TIMER_MS == 0x100d3c0 && RVA_ENTITY_LIVE_COUNT == RVA_ENTITY_CAPACITY + 4
     assert RVA_EMBASE_MANAGER == 0x1017b28 && RVA_EMBASE_VTABLE == 0xc9d8b8
     assert RVA_NPC_MANAGER == 0x101f4b0 && RVA_NPC_VTABLE == 0xca6558
@@ -112,11 +112,35 @@ test "CPU commands use distinct wire IDs without changing the camera command ran
     }
 }
 
-test "CPU row limit still wakes an idle writer to drain the final sample" {
-    let q = CpuQueue { recording: 1, written: CPU_ROW_LIMIT - 1 }
+test "CPU segment rollover keeps recording and uses unique names" {
+    let q = CpuQueue { recording: 1, written: CPU_SEGMENT_ROWS - 1 }
     let wake = false
     assert cpu_push(mut q, mut wake).is_some()
-    assert wake && q.pending == 1 && q.recording == 0
+    assert wake && q.pending == 1 && q.recording == 1
     cpu_complete(mut q, true)
-    assert q.pending == 0 && q.written == CPU_ROW_LIMIT
+    assert q.pending == 0 && q.written == CPU_SEGMENT_ROWS
+    let w = Message{}
+    for count in [CPU_SEGMENT_ROWS, CPU_SEGMENT_ROWS + 1, 250001u64, 4 * CPU_SEGMENT_ROWS + 1] {
+        q.written = count - 1
+        assert cpu_push(mut q, mut wake).is_some()
+        cpu_complete(mut q, true)
+        let n = cpu_reply(CpuStats{}, q, mut w)
+        let doc = std.json.Cursor.new(w.data[..n])
+        assert doc.field("segment")?.as_u64()? == (count - 1) / CPU_SEGMENT_ROWS
+        assert doc.field("written")?.as_u64()? == count && doc.field("recording")?.as_bool()?
+        assert !doc.field("log_full")?.as_bool()?
+    }
+    let log = CpuLog { len: 7 }
+    for i in 0..7u64 { log.path[i] = b"cpu.csv"[i] }
+    cpu_segment(log, 0, mut w)
+    assert w.data[..w.used] == b"cpu.csv\0"
+    cpu_segment(log, 12, mut w)
+    assert w.data[..w.used] == b"cpu.csv.12\0"
+    cpu_header(true, mut w)
+    assert w.data[w.used - 14..w.used] == b"vfx_offset_us\n"
+    let row = CpuRow { enemy_stop_flag: 1 }
+    row.offsets[0] = 123
+    row.offsets[1] = std.u64.MAX
+    cpu_csv(row, mut w, true)
+    assert w.data[..w.used] == b"0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,123,,0,0,0,0,0,0,0,0,0,0,0\n"
 }

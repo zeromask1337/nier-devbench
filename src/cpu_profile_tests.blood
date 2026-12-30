@@ -10,6 +10,11 @@ test "CPU CLI and session flags are opt in on both backends" {
         assert parse_command(["cpu-stop"])? is .CpuStop
         assert parse_command(["session", "start", "--cpu-profile"])? is .Session { cpu_profile: true, .. }
         assert parse_command(["session", "start", "--cpu-log"])? is .Session { cpu_log: true, cpu_profile: false, .. }
+        assert parse_command(["session", "start", "--cpu-slices"])? is .Session { cpu_slices: true, .. }
+        let sweep = "sweep --build stock --locations flooded_city --cpu-slices"
+        let missing_mode: Option<DevCommand> = try parse_command(sweep.split(" "))
+        assert missing_mode.is_none()
+        assert parse_command("$sweep --profile-only".split(" "))? is .Sweep { cpu_slices: true, profile_only: true, .. }
         let stop: Option<DevCommand> = try parse_command(["session", "stop", "--cpu-log"])
         let missing: Option<DevCommand> = try parse_command(["analyze", "cpu"])
         assert stop.is_none() && missing.is_none()
@@ -19,20 +24,23 @@ test "CPU CLI and session flags are opt in on both backends" {
         }
         std.sys.Env.Test.set("HOME", "/test/home")
         std.sys.Env.Test.set("DEVBENCH_CPU_PROFILE", "1")
+        std.sys.Env.Test.set("DEVBENCH_CPU_SLICES", "1")
         std.sys.Env.Test.set("DEVBENCH_CPU_LOG", "untrusted")
         let opts = GameOptions { proxy: .Some("xinput1_4.dll") }
         let paths = runner_paths()
         let session = runner_fixture("/test")
-        for mode in 0..3u64 {
+        for mode in 0..4u64 {
+            opts.cpu_slices = mode == 3
             opts.cpu_log = mode == 1
             opts.cpu_profile = mode == 2
             let linux = game_command(session, opts, paths)?
             let fx = fx_command(session, opts, paths)?
             for launch in [linux, fx] {
-                assert launch.env.contains("DEVBENCH_CPU_PROFILE") == (mode == 2)
+                assert launch.env.contains("DEVBENCH_CPU_PROFILE") == (mode >= 2)
+                assert launch.env.contains("DEVBENCH_CPU_SLICES") == (mode == 3)
                 if mode == 0 { assert !launch.env.contains("DEVBENCH_CPU_LOG") }
                 else { assert launch.env.get("DEVBENCH_CPU_LOG")? == "Z:/test/prof/cpu.csv" }
-                if mode == 2 { assert launch.env.get("DEVBENCH_CPU_PROFILE")? == "1" }
+                if mode >= 2 { assert launch.env.get("DEVBENCH_CPU_PROFILE")? == "1" }
             }
         }
     }
@@ -105,17 +113,23 @@ test "CPU CSV rejects malformed, nonmonotone, out-of-range and oversized data be
     }
 }
 
-test "CPU trace is capped separately from summary statistics" {
+test "CPU trace streams past the old 4096 tick boundary with full digest" {
     provide { std.sys.MemFs } {
         let csv = "$CPU_HEADER\n"
-        for i in 1..=(CPU_TRACE_ROWS + 1) {
+        for i in 1..=4097u64 {
             csv.push("$i,$i,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1\n")
         }
         std.sys.write_text("/cpu.csv", csv)?
         let output = analyze_cpu("/cpu.csv", 8.333, .Some("/trace"))?
         let doc = std.json.Cursor.new(output)
-        assert doc.field("trace_truncated")?.as_bool()? && doc.field("trace_ticks")?.as_u64()? == CPU_TRACE_ROWS
-        assert doc.field("vetoed_ticks")?.as_u64()? == CPU_TRACE_ROWS + 1
+        assert !doc.field("trace_truncated")?.as_bool()? && doc.field("trace_ticks")?.as_u64()? == 4097
+        let text = std.sys.Fs.read_text("/trace")?
+        assert doc.field("trace_sha256")?.as_str()? == text_digest(text)
+        let events = std.json.Cursor.new(text).field("traceEvents")?
+        let n = 0u64
+        while events.next_elem()? is .Some(_) { n += 1 }
+        assert n == 1 + 2 * 4097
+        assert doc.field("vetoed_ticks")?.as_u64()? == 4097u64
     }
 }
 
@@ -144,5 +158,42 @@ test "CPU evidence binds command, parsed CSV bytes, output and trace" {
         std.sys.write_text(file, csv)?
         std.sys.write_text(trace, "{}")?
         assert (try verify_evidence(id, "analyze", .None, .None, paths)).is_err()
+    }
+}
+
+test "Extended CPU logs render measured offsets and retain repeated calls as totals" {
+    provide { std.sys.MemFs } {
+        let intervals = "1,50,0,100,,900,1200,1550,2000,2550,3200,3950,4150,4400"
+        let line = "$CPU_FIRST,$intervals"
+        let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n$line\n$CPU_SECOND,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
+        std.sys.write_text("/in", csv)?
+        let result = analyze_cpu("/in", 8.333, .Some("/out"))?
+        assert std.json.Cursor.new(result).field("enemy_stop_ticks")?.as_u64()? == 1
+        let text = std.sys.Fs.read_text("/out")?
+        let events = std.json.Cursor.new(text).field("traceEvents")?
+        let slices = 0u64
+        let counters = 0u64
+        while events.next_elem()? is .Some(event) {
+            let ph = event.field("ph")?.as_str()?
+            if ph == "X" {
+                slices += 1
+                let name = event.field("name")?.as_str()?
+                assert name != "layout_stream" && name != "combat_hit"
+                if name == "gameplay_tick" {
+                    assert event.field("ts")?.as_f64()? == 50.0 && event.field("dur")?.as_f64()? == 4000.0
+                }
+                if name == "vfx_update" { assert event.field("ts")?.as_f64()? == 4400.0 }
+                if name == "scene_tick" { assert event.field("args")?.field("enemy_stop_flag")?.as_bool()? == (slices == 1) }
+            } else if ph == "C" {
+                counters += 1
+                assert event.field("args")?.field("combat_hit")?.as_u64()? == 100
+            }
+        }
+        assert slices == 13 && counters == 1
+        for bad in ["2,50,0", "1,5000,0", "1,50,1", "1,-1,0", "1,18446744073709551615,0"] {
+            assert (try cpu_tick(line.replace("1,50,0", bad), true)).is_err()
+        }
+        assert (try cpu_tick(line)).is_err()
+        assert (try cpu_tick(CPU_FIRST, true)).is_err()
     }
 }

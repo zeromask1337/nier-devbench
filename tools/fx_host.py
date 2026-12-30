@@ -320,7 +320,9 @@ def main(out, bundle, args):
             for item in folder.iterdir():
                 regular(item)
                 require(item.name in (receipt + ".json", receipt + ".out") if directory == "guest"
-                        else item.name == "summary.json" or item.suffix == ".png", "Unexpected guest artifact")
+                        else item.name == "summary.json" or item.suffix == ".png"
+                        or (item.name == "cpu.csv" and "--cpu-slices" in args
+                            and item.stat().st_size <= 64 * 1024 * 1024), "Unexpected guest artifact")
                 shutil.copyfile(item, out / directory / item.name)
         (out / "host-telemetry.json").write_bytes(telemetry)
     require(not tmp.exists(), "FX clone cleanup failed")
@@ -335,4 +337,7 @@ if __name__ == "__main__":
     except RuntimeError as error:
         sys.exit(str(error))
     except Exception as error:
-        sys.exit(f"FX transport failed ({type(error).__name__})")
+        # Keep guest arguments and paths out of diagnostics.
+        import traceback
+        lines = [str(f.lineno) for f in traceback.extract_tb(error.__traceback__) if f.filename == __file__]
+        sys.exit(f"FX transport failed ({type(error).__name__} at {','.join(lines)})")

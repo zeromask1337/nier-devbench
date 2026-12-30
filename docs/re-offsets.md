@@ -115,9 +115,12 @@ Evidence for the distinction follows.
 
 ## CPU telemetry and optional calls
 
-**Static evidence only.** The CALL bytes, destinations and callee entry
-patterns match Steam build 26534214 with the SHA-256 above. The observed
-register use and proposed counter meanings still need live confirmation.
+**Static and runtime evidence.** The CALL bytes, destinations and callee
+entry patterns match Steam build 26534214 with the SHA-256 above. All 14
+timers fired in the [stock Proton checks](cpu-profiling.md#live-check).
+In the two-location check, gameplay skipped exactly the 50 ticks with a
+nonzero veto. Both states of bit 29 were observed without writing to it.
+The manager and HAP interpretations below still rely on static analysis.
 The [CPU profiler](cpu-profiling.md) reads these locations after the normal
 scene call, before processing companion mutations.
 

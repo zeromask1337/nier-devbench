@@ -324,7 +324,21 @@ pub fn reply(r: Response, err: [u8], mut w: Message) -> u64 {
     if w.used > w.data.len() { 0 } else { w.used }
 }
 
-priv fn cpu_csv(row: CpuRow, mut w: Message) {
+priv fn cpu_segment(log: CpuLog, index: u64, mut w: Message) {
+    w.used = 0
+    w.text(log.path[..log.len])
+    if index != 0 { w.byte('.'); w.unsigned(index) }
+    w.byte(0)
+}
+
+priv fn cpu_header(slices: bool, mut w: Message) {
+    w.used = 0
+    w.text(b"tick,qpc_us,tid,scene_us,gameplay_us,layout_us,pre_cb_us,hap_ms,combat_us,beh1_us,beh2_us,obj_col_us,world_col_us,beh3_us,beh4_us,camera_us,beh5_us,vfx_us,entities,enemies,npcs,sim_veto")
+    if slices { w.text(b",enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offset_us,beh1_offset_us,beh2_offset_us,obj_col_offset_us,world_col_offset_us,beh3_offset_us,beh4_offset_us,camera_offset_us,beh5_offset_us,vfx_offset_us") }
+    w.byte(10)
+}
+
+priv fn cpu_csv(row: CpuRow, mut w: Message, slices: bool = false) {
     w.used = 0
     w.unsigned(row.tick)
     w.byte(',')
@@ -339,6 +353,14 @@ priv fn cpu_csv(row: CpuRow, mut w: Message) {
     for n in [row.entities, row.enemies, row.npcs, row.sim_veto] {
         w.byte(',')
         w.unsigned(n.to_u64())
+    }
+    if slices {
+        w.byte(',')
+        w.unsigned(row.enemy_stop_flag.to_u64())
+        for offset in row.offsets {
+            w.byte(',')
+            if offset != std.u64.MAX { w.unsigned(offset) }
+        }
     }
     w.byte(10)
 }
@@ -368,7 +390,9 @@ priv fn cpu_reply(s: CpuStats, q: CpuQueue, mut w: Message) -> u64 {
     w.flag(b"profile", s.profile != 0)
     w.flag(b"recording", q.recording != 0)
     w.flag(b"log_error", q.failed != 0)
-    w.flag(b"log_full", q.written + q.pending >= CPU_ROW_LIMIT)
+    w.flag(b"log_full", false)
+    w.flag(b"slices", q.slices != 0)
+    w.integer(b"segment", (if q.written == 0 { 0u64 } else { (q.written - 1) / CPU_SEGMENT_ROWS }).to_i64())
     w.integer(b"pending", q.pending.to_i64())
     w.integer(b"written", q.written.to_i64())
     w.integer(b"dropped", q.dropped.to_i64())

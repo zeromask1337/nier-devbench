@@ -1,7 +1,15 @@
 namespace companion
 
 priv const CPU_CAPACITY: u64 = 1024
-priv const CPU_ROW_LIMIT: u64 = 250000 // also enforced by analyze cpu
+// Even the widest numeric row fits in the analyzer's 64 MiB input budget.
+priv const CPU_SEGMENT_ROWS: u64 = 80000
+
+@repr(C) @derive(Copy)
+priv struct CpuLog {
+    path: [u8; 2048] = [0u8; 2048]
+    len: u64 = 0
+    slices: u8 = 0
+}
 
 // The oldest pending entry stays reserved throughout its WriteFile. Only
 // cpu_writer consumes. No lock is held during formatting or file access.
@@ -14,16 +22,14 @@ priv struct CpuQueue {
     dropped: u64 = 0
     recording: u8 = 0
     failed: u8 = 0
+    slices: u8 = 0
 }
 
 priv fn cpu_push(mut q: CpuQueue, mut wake: bool) -> Option<u64> {
-    // The final accepted row switches recording off. Wake on the queue
-    // transition itself, including when that row is the only one pending.
     wake = q.pending == 0
     if q.pending == CPU_CAPACITY { q.dropped += 1; return .None }
     let i = (q.head + q.pending) % CPU_CAPACITY
     q.pending += 1
-    if q.written + q.pending == CPU_ROW_LIMIT { q.recording = 0 }
     .Some(i)
 }
 
@@ -46,9 +52,14 @@ priv fn cpu_write(file: u64, data: [u8]) -> bool needs { Win } {
 }
 
 @c_fn("ndb_cpu_writer")
-priv fn cpu_writer(file: u64) -> u32 {
+priv fn cpu_writer(initial: u64) -> u32 {
     provide { std.Unsafe } { provide { Win } {
         let w = Message{}
+        let file = initial
+        Win.lock(slot(CPU_LOCK))
+        let rows = load<CpuQueue>(slot(CPU_QUEUE)).rows
+        Win.unlock(slot(CPU_LOCK))
+        let log = load<CpuLog>(rows + CPU_CAPACITY * std.mem.size_of<CpuRow>())
         loop {
             Win.lock(slot(CPU_LOCK))
             let q = load<CpuQueue>(slot(CPU_QUEUE))
@@ -58,28 +69,45 @@ priv fn cpu_writer(file: u64) -> u32 {
             }
             let row = load<CpuRow>(q.rows + q.head * std.mem.size_of<CpuRow>())
             Win.unlock(slot(CPU_LOCK))
-            cpu_csv(row, mut w)
-            let ok = w.used <= w.data.len() && cpu_write(file, w.data[..w.used])
+            if q.written != 0 && q.written % CPU_SEGMENT_ROWS == 0 {
+                let _ = Win.close(file)
+                file = cpu_file(log, q.written / CPU_SEGMENT_ROWS)
+            }
+            cpu_csv(row, mut w, log.slices != 0)
+            let ok = file != std.u64.MAX && w.used <= w.data.len() && cpu_write(file, w.data[..w.used])
             Win.lock(slot(CPU_LOCK))
             q = load<CpuQueue>(slot(CPU_QUEUE))
             cpu_complete(mut q, ok)
             store(slot(CPU_QUEUE), q)
             Win.unlock(slot(CPU_LOCK))
             if q.pending == 0 { Win.wake(slot(CPU_DRAINED)) }
-            if !ok { let _ = Win.close(file); return 1 }
+            if !ok {
+                if file != std.u64.MAX { let _ = Win.close(file) }
+                return 1
+            }
         }
     } }
 }
 
-priv fn open_cpu_log(path: [u8]) -> bool needs { Win, std.Unsafe } {
-    let file = Win.file(path, 0x40000000, 1, 0, 1, 128, 0) // CREATE_NEW, share read
+priv fn cpu_file(log: CpuLog, index: u64) -> u64 needs { Win } {
+    let msg = Message{}
+    cpu_segment(log, index, mut msg)
+    let file = Win.file(msg.data, 0x40000000, 1, 0, 1, 128, 0) // CREATE_NEW, share read
+    if file == std.u64.MAX { return file }
+    cpu_header(log.slices != 0, mut msg)
+    if cpu_write(file, msg.data[..msg.used]) { return file }
+    let _ = Win.close(file)
+    std.u64.MAX
+}
+
+priv fn open_cpu_log(log: CpuLog) -> bool needs { Win, std.Unsafe } {
+    let file = cpu_file(log, 0)
     if file == std.u64.MAX { return false }
-    let header = b"tick,qpc_us,tid,scene_us,gameplay_us,layout_us,pre_cb_us,hap_ms,combat_us,beh1_us,beh2_us,obj_col_us,world_col_us,beh3_us,beh4_us,camera_us,beh5_us,vfx_us,entities,enemies,npcs,sim_veto\n"
-    if !cpu_write(file, header) { let _ = Win.close(file); return false }
-    let rows = Win.reserve(0, CPU_CAPACITY * std.mem.size_of<CpuRow>(), 0x3000, 4)
+    let rows = Win.reserve(0, CPU_CAPACITY * std.mem.size_of<CpuRow>() + std.mem.size_of<CpuLog>(), 0x3000, 4)
     if rows == 0 { let _ = Win.close(file); return false }
+    store(rows + CPU_CAPACITY * std.mem.size_of<CpuRow>(), log)
     Win.lock(slot(CPU_LOCK))
-    store(slot(CPU_QUEUE), CpuQueue { rows, recording: 1 })
+    store(slot(CPU_QUEUE), CpuQueue { rows, recording: 1, slices: log.slices })
     Win.unlock(slot(CPU_LOCK))
     let worker = Win.thread(0, 0, Win.writer().raw(), file, 0, 0)
     if worker != 0 { let _ = Win.close(worker); return true }
@@ -95,7 +123,9 @@ priv fn init_cpu_log() needs { Win, std.Unsafe } {
     let path = [0u8; 2048]
     let n = Win.env(c"DEVBENCH_CPU_LOG", mut path, 2048)
     if n == 0 { return }
-    if n >= 2048 || !open_cpu_log(path) {
+    let v = [0u8; 2]
+    let slices = Win.env(c"DEVBENCH_CPU_SLICES", mut v, 2) == 1 && v[0] == '1'
+    if n >= 2048 || !open_cpu_log(CpuLog { path, len: n.to_u64(), slices: bit(slices) }) {
         Win.lock(slot(CPU_LOCK))
         store(slot(CPU_QUEUE), CpuQueue { failed: 1 })
         Win.unlock(slot(CPU_LOCK))
@@ -110,10 +140,6 @@ priv fn cpu_command(command: u32, mut w: Message) -> u64 needs { Win, std.Unsafe
         if q.rows == 0 || q.failed != 0 {
             Win.unlock(slot(CPU_LOCK))
             return reply(Response{}, b"CPU log unavailable, check DEVBENCH_CPU_LOG", mut w)
-        }
-        if command == CPU_START && q.written + q.pending >= CPU_ROW_LIMIT {
-            Win.unlock(slot(CPU_LOCK))
-            return reply(Response{}, b"CPU log reached the tick limit", mut w)
         }
         q.recording = bit(command == CPU_START)
         store(slot(CPU_QUEUE), q)

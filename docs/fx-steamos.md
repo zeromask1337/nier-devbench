@@ -65,6 +65,11 @@ binds its guest layer digest and has no renderer source qualification.
    and build stages, and maps guest artifact hashes to local copies. Only then
    does it issue a controller receipt in the Mac evidence store.
 
+Use [`fx sweep --profile-only --cpu-slices`](cpu-profiling.md#live-check)
+for a guarded stock CPU diagnostic. Only this mode accepts `result/cpu.csv`.
+The controller checks its digest, row count and timer coverage against the
+guest receipt and recording status. No FPS windows are collected.
+
 The export contains `result/summary.json`, any captures, `guest/<id>.json`
 and `guest/<id>.out`, `host-telemetry.json` and `vm.json`. Keep the absolute
 export path and the Mac evidence store intact. Verify the **controller** ID

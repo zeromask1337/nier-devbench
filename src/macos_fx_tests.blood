@@ -64,17 +64,44 @@ test "FX host observations and clone lifecycle fail closed" {
     assert (try fx_shutdown(std.json.encode(vm))).is_err()
 }
 
-priv fn fixture_fx_export(dir: str) -> CommandRecord needs { std.sys.Fs, HostBridge } fails { DevError } {
+priv fn fixture_cpu_status() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for key in ["profile", "slices"] { w.field_bool(key, true) }
+    for key in ["recording", "log_error", "log_full"] { w.field_bool(key, false) }
+    for key in ["pending", "dropped", "segment"] { w.field_u64(key, 0) }
+    w.field_u64("written", 1)
+    w.key("subsystems")
+    w.begin_object()
+    for key in CPU_NAMES {
+        w.key(key)
+        w.begin_object()
+        w.field_u64("calls", 1)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { std.sys.Fs, HostBridge } fails { DevError } {
     let argv = "fx sweep --build stock --locations flooded_city --capture".split(" ")
+    if cpu { argv.append_move(["--profile-only", "--cpu-slices"]) }
     let guest_dir = "/home/steamos/fx-run.test/state/runs/sweep-1"
     let output = "$guest_dir/summary.json"
     let header = std.json.encode(backend_platform(.Fx))
     let body = r#""command":"sweep","results":[{"backend":"fx-steamos","capture":"frame.png"}]}"#
+    if cpu {
+        body = body.replace("\"results\":", "\"profile_only\":true,\"fps_comparable\":false,\"results\":[],\"diagnostics\":")
+        body = "\"cpu_recording\":${fixture_cpu_status()},$body"
+    }
     let summary = "${header[0..header.len() - 1]},$body"
     let telemetry = text_digest(FX_TEST_OBSERVATIONS)
     let guest = CommandRecord { identity: backend_platform(.Fx), argv: argv.slice(1, argv.len()), cwd: "/home/steamos",
         started_ns: 2, finished_ns: 3, exit_code: 0, stages: [StageRecord { name: "stock", evidence: "" }],
         output_sha256: text_digest(output), host_telemetry: .Some(FX_TELEMETRY) }
+    let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n1,10,5,50,45,1,1,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,2,3,4,5,6,7,8,9,10,11,12,13\n"
+    if cpu { guest.artifacts.insert("$guest_dir/cpu.csv", text_digest(csv)) }
     guest.artifacts.insert(output.clone(), text_digest(summary))
     guest.artifacts.insert("$guest_dir/frame.png", text_digest("PNG"))
     guest.artifacts.insert(FX_TELEMETRY.clone(), telemetry.clone())
@@ -89,6 +116,10 @@ priv fn fixture_fx_export(dir: str) -> CommandRecord needs { std.sys.Fs, HostBri
     let record = CommandRecord { argv, identity: controller_platform(), cwd: dir.clone(), started_ns: 1,
         finished_ns: 4, exit_code: 0, controller: .Some(controller), host_telemetry: .Some("$dir/host-telemetry.json"),
         output_sha256: text_digest("$dir/result/summary.json") }
+    if cpu {
+        fixture_file("$dir/result/cpu.csv", csv)?
+        record_artifact(mut record, "$dir/result/cpu.csv")?
+    }
     for (name, value) in [("vm.json", std.json.encode(vm)), ("guest/$id.json", json), ("guest/$id.out", output),
         ("host-telemetry.json", FX_TEST_OBSERVATIONS), ("result/summary.json", summary), ("result/frame.png", "PNG")] {
         fixture_file("$dir/$name", value)?
@@ -150,4 +181,31 @@ test "macOS comparison and HTML receipts preserve the exploratory input platform
             assert (try load_record(id, "abba", paths)).is_err()
         }
     } }
+}
+
+test "FX CPU sweep requires bound CSV, all sites and a drained lossless recording" {
+    provide { std.sys.Host, HostBridge } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let dir = host_realpath(temp.path())?
+        let record = fixture_fx_export(dir, true)?
+        verify_fx_export(record, .Some("stock"))?
+        let file = "$dir/result/cpu.csv"
+        let status = std.json.Value.parse(fixture_cpu_status())?
+        let csv = checked_cpu_log(file, status)?
+        let wrong_count = std.json.Value.parse(fixture_cpu_status().replace("\"written\":1", "\"written\":2"))?
+        assert (try checked_cpu_log(file, wrong_count)).is_err()
+        fixture_file(file, csv.replace(",12,13", ",12,"))?
+        assert (try checked_cpu_log(file, status)).is_err()
+        fixture_file(file, csv.replace(",12,13", ",12,14"))?
+        record_artifact(mut record, "$dir/result/cpu.csv")?
+        assert (try verify_fx_export(record, .None)).is_err()
+        let source = fixture_cpu_status()
+        for key in ["pending", "dropped", "segment", "written", "calls", "recording", "log_full", "log_error", "slices", "profile"] {
+            let bad = source.replace(key, "missing")
+            assert (try cpu_recorded_rows(std.json.Value.parse(bad)?)).is_err()
+        }
+        let zero = source.replace("\"calls\":1", "\"calls\":0")
+        assert (try cpu_recorded_rows(std.json.Value.parse(zero)?)).is_err()
+    }
 }

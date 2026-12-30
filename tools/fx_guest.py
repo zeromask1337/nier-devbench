@@ -64,6 +64,7 @@ if run.returncode or len(ids) != 1:
         if "devbench: " + reason in run.stderr:
             # Only select known messages, never print arbitrary child text.
             for message in ("Guest busy", "FX companion", "FX game service", "FX slot", "Expected title",
+                            "Missing CPU calls", "Missing or incomplete CPU recording",
                             "No matching FX", "Guest busy during warmup", "FX Steam", "Missing FX", "Cannot acquire",
                             "FX guard", "Missing or unsafe evidence", "Invalid FX telemetry", "Expected 1440p"):
                 if message in run.stderr:

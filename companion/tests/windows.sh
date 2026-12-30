@@ -2,7 +2,7 @@
 # Called by build.sh --check in its private directory. Use a disposable
 # prefix and home, with no inherited game flags, Steam, display or DLL path.
 set -euo pipefail
-wine=$(realpath -e -- "$1")
+wine=$(realpath "$1")
 server="$(dirname "$wine")/wineserver"
 [[ -x $wine && -x $server ]] || { echo "Expected wine and wineserver together" >&2; exit 1; }
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/devbench-control.XXXXXXXX")

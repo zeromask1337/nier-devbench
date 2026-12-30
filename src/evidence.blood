@@ -272,6 +272,10 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
         },
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } => {
             record_artifact(mut record, output)?
+            if cmd is .Sweep { cpu_slices: true, .. } {
+                let dir = std.path.parent(output) ?? "."
+                record_artifact(mut record, "$dir/cpu.csv")?
+            }
             if record.identity.backend == "fx-steamos" && (cmd is .Sweep { .. } || cmd is .Abba { .. }) {
                 let json = profile_text(output)?
                 let summary = std.json.decode<RunSummary>(json) catch { e => fail json_to_dev(e) }

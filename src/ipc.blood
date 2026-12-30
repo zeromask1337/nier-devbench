@@ -569,3 +569,26 @@ pub fn ProfilerControl.request_capture_ppm(p: ProfilerControl, timeout_s: f64 = 
     p.command("capture", ppm, done, timeout_s)?
     (ppm, done)
 }
+
+// A diagnostic sweep must export one complete recording. A stale companion,
+// incomplete drain or multi-file session cannot silently produce a partial export.
+priv fn cpu_recorded_rows(status: std.json.Value) -> u64 fails { DevError } {
+    let bad = runtime_err("Missing or incomplete CPU recording")
+    for key in ["profile", "slices", "recording", "log_error", "log_full"] {
+        let on = (status.get_view(key) ?? fail bad).as_bool() ?? fail bad
+        if on != (key == "profile" || key == "slices") { fail bad }
+    }
+    for key in ["dropped", "pending", "segment"] {
+        if (status.get_view(key) ?? fail bad).as_u64() != .Some(0) { fail bad }
+    }
+    let written = (status.get_view("written") ?? fail bad).as_u64() ?? 0
+    if written == 0 { fail bad }
+    let timers = status.get_view("subsystems") ?? fail bad
+    for name in CPU_NAMES {
+        let timer = timers.get_view(name) ?? fail bad
+        if ((timer.get_view("calls") ?? fail bad).as_u64() ?? 0) == 0 {
+            fail runtime_err("Missing CPU calls for $name")
+        }
+    }
+    written
+}

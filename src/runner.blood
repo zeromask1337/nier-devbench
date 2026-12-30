@@ -299,6 +299,7 @@ pub fn gamescope_command(fd: i32, paths: RunnerPaths) -> RunnerCommand
 
 pub struct GameOptions {
     pub cpu_profile: bool = false
+    pub cpu_slices: bool = false
     pub cpu_log: bool = false
     pub profiler: bool = true
     pub vvl: bool = false
@@ -309,8 +310,9 @@ pub struct GameOptions {
 }
 
 priv fn cpu_environment(mut env: Map<str, str>, session: SessionInfo, opts: GameOptions) {
-    if opts.cpu_profile { env.insert("DEVBENCH_CPU_PROFILE", "1") }
-    if opts.cpu_log || opts.cpu_profile { env.insert("DEVBENCH_CPU_LOG", "Z:${session.prof_dir}/cpu.csv") }
+    if opts.cpu_slices { env.insert("DEVBENCH_CPU_SLICES", "1") }
+    if opts.cpu_profile || opts.cpu_slices { env.insert("DEVBENCH_CPU_PROFILE", "1") }
+    if opts.cpu_log || opts.cpu_profile || opts.cpu_slices { env.insert("DEVBENCH_CPU_LOG", "Z:${session.prof_dir}/cpu.csv") }
 }
 
 priv fn proxy_name(path: str) -> str fails { DevError } {
@@ -985,6 +987,7 @@ pub enum CompanionChoice {
 
 pub struct StartOptions {
     pub cpu_profile: bool = false
+    pub cpu_slices: bool = false
     pub cpu_log: bool = false
     pub profile: bool = true
     pub capture: bool = false
@@ -1140,7 +1143,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     ready?
     save_session(session, paths)?
     let game_opts = GameOptions { profiler: session.profile, vvl: opts.vvl,
-        cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log,
+        cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }
     let launch = SessionRuntime.command(session, game_opts, paths)?
@@ -1213,7 +1216,7 @@ pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31"
     if opts.ipc_port < 1 || opts.ipc_port > 65535 || opts.retries < 0 { fail value_err("Invalid IPC port or retry count") }
     let source = resolve_build(build, manager.paths)?
     let proxy = resolve_companion(opts.companion, manager.paths)?
-    if proxy.is_none() && (opts.cpu_log || opts.cpu_profile) { fail value_err("CPU recording requires the companion DLL") }
+    if proxy.is_none() && (opts.cpu_log || opts.cpu_profile || opts.cpu_slices) { fail value_err("CPU recording requires the companion DLL") }
     if manager.paths.backend == .Fx {
         if proxy.is_none() || proxy_name(proxy.clone() ?? "")? != "xinput1_4.dll" {
             fail runtime_err("FX requires the xinput1_4.dll companion")

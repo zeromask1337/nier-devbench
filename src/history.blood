@@ -302,12 +302,13 @@ priv fn inspect_history(move entry: HistoryEntry, move record: CommandRecord, pa
     match cmd {
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } =>
             history_benchmark(cmd, record, paths, mut entry)?,
-        .Session { action: .Start, build, opt, profile, cpu_profile, cpu_log, capture, vvl, keep_steam } => {
+        .Session { action: .Start, build, opt, profile, cpu_profile, cpu_log, cpu_slices, capture, vvl, keep_steam } => {
             if record.stages.len() != 1 { fail value_err("Expected one staged session build") }
             let arm = history_arm(record, 0, build, parse_opt_map(opt)?, paths)?
             arm.configuration.append_move(["profile=$profile", "capture=$capture", "vvl=$vvl", "keep_steam=$keep_steam"])
-            if cpu_profile { arm.configuration.push("cpu_profile=true") }
-            if cpu_log || cpu_profile { arm.configuration.push("cpu_log=true") }
+            if cpu_slices { arm.configuration.push("cpu_slices=true") }
+            if cpu_profile || cpu_slices { arm.configuration.push("cpu_profile=true") }
+            if cpu_log || cpu_profile || cpu_slices { arm.configuration.push("cpu_log=true") }
             entry.arms.push(move arm)
         },
         .TestNvr { dxvk, gpu, no_ccache, .. } =>

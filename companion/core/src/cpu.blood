@@ -32,6 +32,7 @@ priv struct CpuRow {
     npcs: u32 = 0
     sim_veto: u32 = 0
     enemy_stop_flag: u32 = 0
+    offsets: [u64; 13] = [0u64; 13]
 }
 
 @repr(C) @derive(Copy)
@@ -77,6 +78,7 @@ priv fn subsystem(obj: u64, dt: f32, flags: u32, index: u8) {
         if Win.tls_get(load<u32>(slot(TLS_INDEX))) == 1 {
             let addr = slot(CPU_TIMINGS) + (i + 1) * std.mem.size_of<CpuTimer>()
             let timer = load<CpuTimer>(addr)
+            store(slot(CPU_STARTS) + i * 8, start)
             timer.merge(cpu_sample(start, end, hz()))
             store(addr, timer)
         }
@@ -117,6 +119,13 @@ priv fn publish_cpu(image: u64, tick: i64, tid: u32, start: i64, end: i64) needs
         npcs: registered(image, RVA_NPC_MANAGER, RVA_NPC_VTABLE),
         sim_veto: load<u32>(image + RVA_SIMULATION_VETO),
         enemy_stop_flag: enemy_stop(load<u32>(image + RVA_SIMULATION_FLAGS), load<u32>(image + RVA_CAMERA_FLAGS)),
+    }
+    // A repeated site has a total but no single interval. Leave its
+    // offset unavailable so the reader can render it as a counter.
+    for i in 0..row.offsets.len() {
+        let calls = timings.timers[i + 1].calls
+        if calls == 1 { row.offsets[i] = cpu_us(load<i64>(slot(CPU_STARTS) + i * 8) - start, hz()) }
+        if calls > 1 { row.offsets[i] = std.u64.MAX }
     }
     Win.lock(slot(CPU_LOCK))
     let stats = load<CpuStats>(slot(CPU_STATS))

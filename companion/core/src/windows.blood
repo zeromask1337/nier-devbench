@@ -99,6 +99,7 @@ priv const CPU_BUSY: u64 = 1304
 priv const CPU_TIMINGS: u64 = 1312
 priv const CPU_STATS: u64 = 1792
 priv const CPU_QUEUE: u64 = 2560
+priv const CPU_STARTS: u64 = 2688
 
 @inline
 priv fn slot(offset: u64) -> u64 needs { Win } {

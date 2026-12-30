@@ -162,6 +162,7 @@ priv enum DevCommand {
         @cli.Command(default: "live-v31") build: str
         profile: bool
         @cli.Command(help: "Time gameplay subsystems and record prof/cpu.csv") cpu_profile: bool
+        @cli.Command(help: "Profile and record measured subsystem start offsets") cpu_slices: bool
         @cli.Command(help: "Record prof/cpu.csv with the normal two hooks") cpu_log: bool
         capture: bool
         vvl: bool
@@ -175,6 +176,7 @@ priv enum DevCommand {
         build: str
         run: BenchmarkArgs
         timing: TimingArgs
+        @cli.Command(help: "Include CPU recording and subsystem offsets with --profile-only") cpu_slices: bool
         @cli.Command(help: "Collect guarded GPU bursts without FPS windows. Diagnostics cannot be compared as FPS.") profile_only: bool
         profile: bool
         profile_draws: bool
@@ -352,6 +354,8 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
         .Camera(.Set { fov: .Some(fov), .. }) if !is_finite_f64(fov) => fail value_err("Expected a finite FOV"),
         .BuildNvr { dxvk, dxvk_cache, .. } | .TestNvr { dxvk, dxvk_cache, .. } =>
             validate_dxvk_cache(dxvk, dxvk_cache)?,
+        .Sweep { cpu_slices: true, profile_only: false, .. } =>
+            fail value_err("CPU slices require --profile-only to keep instrumented runs out of FPS comparisons"),
         .Sweep { timing, warmup, .. } | .Abba { timing, warmup, .. } => {
             check_duration(timing.seconds)?
             if !is_finite_f64(warmup) || warmup < 0.0 || warmup * 1.0e9 >= std.i64.MAX.to_f64() {
@@ -360,7 +364,7 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
             for mode in timing.motion.split(",") { check_motion(mode)? }
         },
         .Analyze(.Cpu { budget_ms, .. }) => check_cpu_budget(budget_ms)?,
-        .Session { action, cpu_profile, cpu_log, .. } if !(action is .Start) && (cpu_profile || cpu_log) =>
+        .Session { action, cpu_profile, cpu_log, cpu_slices, .. } if !(action is .Start) && (cpu_profile || cpu_log || cpu_slices) =>
             fail value_err("CPU recording options require session start"),
         .Analyze(.Profile { require_layout, require_fs, require_color_extent, .. }) => {
             let _ = profile_target(require_layout, require_fs, require_color_extent)?
@@ -688,6 +692,7 @@ priv struct BenchmarkPlan {
     profile: bool = false
     profile_draws: bool = false
     profile_only: bool = false
+    cpu_slices: bool = false
     capture: bool = false
     capture_once: bool = false
     warmup: f64 = 0.0
@@ -742,6 +747,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     w.field_u64("location_visits", visits)
     w.field_u64("timing_windows", windows)
     w.field_bool("profile_only", plan.profile_only)
+    if plan.cpu_slices { w.field_bool("cpu_slices", true) }
     if plan.profile_only { w.field_bool("fps_comparable", false) }
     w.field_u64("profile_bursts", if plan.profile { scenarios } else { 0 })
     w.field_bool("profile_draws", plan.profile_draws)
@@ -793,6 +799,7 @@ priv struct RunSummary {
     phase_timing: PhaseTiming = PhaseTiming {}
     profile_only: bool = false
     @std.Json(omit_empty) fps_comparable: Option<bool> = .None
+    @std.Json(omit_empty) cpu_recording: Option<std.json.Value> = .None
     @std.Json(omit_empty) diagnostics: Vec<DiagnosticRow> = []
     gpu_guard: Vec<GateEvidence> = []
     integrity: Vec<IntegrityCheck> = []
@@ -995,6 +1002,16 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
             summary.results.push(move row)
         }
     }
+    if plan.cpu_slices {
+        let status = ctx.client.cpu_stop()?
+        let target = "${plan.out}/cpu.csv"
+        let source = "${session.prof_dir}/cpu.csv"
+        let bytes = checked_cpu_log(source, status)?
+        let fd = std.sys.Fs.open(target, .CreateNew) catch { e => fail io_to_dev(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes) catch { e => fail io_to_dev(e) }
+        summary.cpu_recording = .Some(move status)
+    }
     for i in first..summary.results.len() {
         if scene_warning(summary.results[i]) is .Some(warning) { std.sys.Stdio.eprintln(warning) }
     }
@@ -1115,7 +1132,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let build = plan.builds[idx]
                 let options = if idx < plan.arm_options.len() { plan.arm_options[idx].clone() } else { Map.new() }
                 let arm: Option<str> = if idx < plan.arm_tags.len() { .Some(plan.arm_tags[idx].clone()) } else { .None }
-                let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl",
+                let opts = StartOptions { profile: true, cpu_slices: plan.cpu_slices, capture: plan.capture, vvl: plan.command == "vvl",
                     keep_steam: true, options }
                 let earliest = if reserved.is_some() { std.sys.Clock.now().to_i64() } else { 0i64 }
                 let first = summary.results.len()
@@ -1206,7 +1223,10 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         if catalog.get_view(id) is .Some(spec) { plan.catalog_combat_free.insert(id.clone(), spec.combat_free) }
     }
     if cmd is .Discover { src, .. } { plan.discover_src = expand_home(src, paths.home) }
-    if cmd is .Sweep { profile_only, .. } { plan.profile_only = profile_only }
+    if cmd is .Sweep { profile_only, cpu_slices, .. } {
+        plan.profile_only = profile_only
+        plan.cpu_slices = cpu_slices
+    }
     if cmd is .Abba { pairs, a, b, opt_a, opt_b, .. } {
         plan.repeats = pairs
         plan.arm_tags = ["a", "b", "b", "a"]
@@ -1301,11 +1321,11 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
         .CpuStop => cli_client()?.cpu_stop()?.encode(),
         .Camera(action) => camera_command(cli_client()?, action)?.encode(),
         .Warp { location, pos } => warp_location(cli_client()?, get_location(location)?, pos)?.encode(),
-        .Session { action, build, profile, cpu_profile, cpu_log, capture, vvl, opt, keep_steam } => {
+        .Session { action, build, profile, cpu_profile, cpu_log, cpu_slices, capture, vvl, opt, keep_steam } => {
             let manager = SessionManager { paths: cli_paths(SessionRuntime.backend()) }
             let options = parse_opt_map(opt)?
             match action {
-                .Start => std.json.encode(manager.start(build, StartOptions { profile, cpu_profile, cpu_log, capture, vvl, options, keep_steam,
+                .Start => std.json.encode(manager.start(build, StartOptions { profile, cpu_profile, cpu_log, cpu_slices, capture, vvl, options, keep_steam,
                     ipc_port: launch_port(manager.paths.backend)? })?),
                 .Stop => std.json.encode(manager.stop(keep_steam)?),
                 .Status => std.json.encode(manager.status()?),
