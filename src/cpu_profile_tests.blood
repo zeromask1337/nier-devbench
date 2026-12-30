@@ -15,6 +15,18 @@ test "CPU CLI and session flags are opt in on both backends" {
         let missing_mode: Option<DevCommand> = try parse_command(sweep.split(" "))
         assert missing_mode.is_none()
         assert parse_command("$sweep --profile-only".split(" "))? is .Sweep { cpu_slices: true, profile_only: true, .. }
+        assert parse_command("$sweep --profile-only --cpu-segment-rows 128".split(" "))? is
+            .Sweep { cpu_segment_rows: .Some(128), .. }
+        assert parse_command("session start --cpu-log --cpu-segment-rows=80000".split(" "))? is
+            .Session { cpu_segment_rows: .Some(80000), .. }
+        for args in ["session start", "session stop --cpu-log", "sweep --build stock --locations flooded_city --profile-only"] {
+            let bad: Option<DevCommand> = try parse_command("$args --cpu-segment-rows 128".split(" "))
+            assert bad.is_none()
+        }
+        for size in ["0", "127", "80001", "xyz", "-1"] {
+            let bad: Option<DevCommand> = try parse_command("$sweep --profile-only --cpu-segment-rows $size".split(" "))
+            assert bad.is_none()
+        }
         let stop: Option<DevCommand> = try parse_command(["session", "stop", "--cpu-log"])
         let missing: Option<DevCommand> = try parse_command(["analyze", "cpu"])
         assert stop.is_none() && missing.is_none()
@@ -26,18 +38,22 @@ test "CPU CLI and session flags are opt in on both backends" {
         std.sys.Env.Test.set("DEVBENCH_CPU_PROFILE", "1")
         std.sys.Env.Test.set("DEVBENCH_CPU_SLICES", "1")
         std.sys.Env.Test.set("DEVBENCH_CPU_LOG", "untrusted")
+        std.sys.Env.Test.set("DEVBENCH_CPU_SEGMENT_ROWS", "256")
         let opts = GameOptions { proxy: .Some("xinput1_4.dll") }
         let paths = runner_paths()
         let session = runner_fixture("/test")
         for mode in 0..4u64 {
             opts.cpu_slices = mode == 3
             opts.cpu_log = mode == 1
+            opts.cpu_segment_rows = if mode == 3 { .Some(128) } else { .None }
             opts.cpu_profile = mode == 2
             let linux = game_command(session, opts, paths)?
             let fx = fx_command(session, opts, paths)?
             for launch in [linux, fx] {
                 assert launch.env.contains("DEVBENCH_CPU_PROFILE") == (mode >= 2)
                 assert launch.env.contains("DEVBENCH_CPU_SLICES") == (mode == 3)
+                if mode == 3 { assert launch.env.get("DEVBENCH_CPU_SEGMENT_ROWS")? == "128" }
+                else { assert !launch.env.contains("DEVBENCH_CPU_SEGMENT_ROWS") }
                 if mode == 0 { assert !launch.env.contains("DEVBENCH_CPU_LOG") }
                 else { assert launch.env.get("DEVBENCH_CPU_LOG")? == "Z:/test/prof/cpu.csv" }
                 if mode >= 2 { assert launch.env.get("DEVBENCH_CPU_PROFILE")? == "1" }
@@ -195,5 +211,110 @@ test "Extended CPU logs render measured offsets and retain repeated calls as tot
         }
         assert (try cpu_tick(line)).is_err()
         assert (try cpu_tick(CPU_FIRST, true)).is_err()
+    }
+}
+
+priv fn fixture_cpu_segment(start: u64, count: u64) -> str {
+    let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n"
+    for i in start..(start + count) {
+        csv.push("$i,$i,5,50,45,1,1,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,2,3,4,5,6,7,8,9,10,11,12,13\n")
+    }
+    csv
+}
+
+test "CPU sweeps preserve segment boundaries and reject incomplete or reordered exports" {
+    provide { std.sys.MemFs } {
+        let json = fixture_cpu_status().replace("\"written\":1", "\"written\":129,\"segment_rows\":128")
+            .replace("\"segment\":0", "\"segment\":1")
+        let status = std.json.Value.parse(json)?
+        let first = fixture_cpu_segment(1, 128)
+        let last = fixture_cpu_segment(129, 1)
+        let hashes = Vec.new<str>()
+        std.sys.write_text("/cpu.csv", first)?
+        let missing = Vec.new<str>()
+        assert (try collect_cpu_segments("/cpu.csv", status, .Some(128), mut missing)).is_err()
+        std.sys.write_text("/cpu.csv.1", last)?
+        std.sys.write_text("/cpu.csv.2", "stale")?
+        let combined = collect_cpu_segments("/cpu.csv", status, .Some(128), mut hashes)?
+        assert combined == fixture_cpu_segment(1, 129)
+        assert hashes.len() == 2 && hashes[0] == text_digest(first) && hashes[1] == text_digest(last)
+        std.sys.write_text("/export", combined)?
+        assert checked_cpu_log("/export", status, .Some(128), hashes)? == combined
+        assert (try checked_cpu_log("/export", status, .Some(128))).is_err()
+        assert (try checked_cpu_log("/export", status, .Some(256), hashes)).is_err()
+        assert (try checked_cpu_log("/export", status, .Some(128), [hashes[1].clone(), hashes[0].clone()])).is_err()
+        for bad in [json.replace("\"segment\":1", "\"segment\":0"), json.replace(":129", ":250001"),
+                    json.replace(":129", ":0"), json.replace(":128", ":127"), json.replace(":128", ":80001")] {
+            let invalid = std.json.Value.parse(bad)?
+            assert (try cpu_recorded_rows(invalid)).is_err()
+        }
+        for bad in [fixture_cpu_segment(128, 1), fixture_cpu_segment(129, 2), "bad\n", last.trim()] {
+            std.sys.write_text("/cpu.csv.1", bad)?
+            let scratch = Vec.new<str>()
+            assert (try collect_cpu_segments("/cpu.csv", status, .Some(128), mut scratch)).is_err()
+        }
+        std.sys.write_text("/cpu.csv", fixture_cpu_segment(1, 127))?
+        std.sys.write_text("/cpu.csv.1", fixture_cpu_segment(128, 2))?
+        let scratch = Vec.new<str>()
+        assert (try collect_cpu_segments("/cpu.csv", status, .Some(128), mut scratch)).is_err()
+    }
+}
+
+test "Enemy stop cycles need continuous gameplay with a stable registered population" {
+    let rows = cpu_rows(fixture_cpu_segment(1, 5))?
+    for i in 0..rows.len() {
+        rows[i].data.enemies = 3
+        rows[i].data.enemy_stop_flag = .Some(i == 1 || i == 2 || i == 4)
+    }
+    let result = enemy_stop_observations(rows)
+    assert result.gameplay_ticks_with_enemies == 5 && result.flagged_gameplay_ticks_with_enemies == 3
+    assert result.set_edges == 2 && result.clear_edges == 1 && result.complete_cycles == 1
+    for i in 0..6u64 {
+        let changed = rows.clone()
+        match i {
+            0 => changed[2].data.enemies = 0,
+            1 => changed[2].data.sim_veto = 1,
+            2 => changed[2].data.tid = 6,
+            3 => changed[2].data.enemies = 4,
+            4 => changed[2].us[1] = 0,
+            _ => changed[0].data.tick = 0,
+        }
+        let partial = enemy_stop_observations(changed)
+        assert partial.complete_cycles == 0
+    }
+}
+
+test "CPU sweep verification checks source counts and segment contents on the native runner" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer t.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let args = "sweep --build stock --locations flooded_city --profile-only --cpu-slices --cpu-segment-rows 128".split(" ")
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let output = "$root/summary.json"
+        let source = fixture_cpu_status().replace("\"written\":1", "\"written\":129,\"segment_rows\":128")
+            .replace("\"segment\":0", "\"segment\":1")
+        let counts = "{\"neither\":0,\"simulation_only\":26,\"camera_only\":103,\"both\":0}"
+        let status = source.replace("\"written\":", "\"enemy_stop_sources\":$counts,\"written\":")
+        let digests: Vec<str> = [text_digest(fixture_cpu_segment(1, 128)), text_digest(fixture_cpu_segment(129, 1))]
+        let hashes = std.json.encode(digests)
+        let summary = "{\"results\":[],\"profile_only\":true,\"fps_comparable\":false,\"cpu_recording\":$status,\"cpu_segment_sha256\":$hashes}"
+        fixture_file("$root/cpu.csv", fixture_cpu_segment(1, 129))?
+        fixture_file(output, summary)?
+        record_result(cmd, mut record, output)?
+        record.output_sha256 = text_digest(output)
+        let id = save_record(record, output, paths)?
+        assert verify_evidence(id, "sweep", .None, .Some("stock"), paths)?.contains("--cpu-segment-rows")
+        for changed in [summary.replace("\"neither\":0", "\"neither\":1"),
+                        summary.replace("\"both\":0", "\"both\":18446744073709551615"),
+                        summary.replace("camera_only", "missing"), summary.replace(hashes, "[]"),
+                        summary.replace("segment_rows\":128", "segment_rows\":129")] {
+            fixture_file(output, changed)?
+            record_artifact(mut record, output)?
+            let bad = save_record(record, output, paths)?
+            assert (try verify_evidence(bad, "sweep", .None, .Some("stock"), paths)).is_err()
+        }
     }
 }

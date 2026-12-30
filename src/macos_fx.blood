@@ -208,13 +208,7 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
         }
     }
     if cpu {
-        if !guest.artifacts.contains("$base/cpu.csv") ||
-            (doc.get_view("profile_only") ?? fail bad).as_bool() != .Some(true) ||
-            (doc.get_view("fps_comparable") ?? fail bad).as_bool() != .Some(false) ||
-            (doc.get_view("results") ?? fail bad).len() != 0 { fail bad }
-        let status = doc.get_view("cpu_recording") ?? fail bad
-        let csv = checked_cpu_log("$dir/result/cpu.csv", status)?
-        if guest.artifacts.get_view("$base/cpu.csv") != .Some(text_digest(csv)) { fail bad }
+        verify_cpu_sweep(cmd, doc, "$dir/result/cpu.csv", guest.artifacts.get("$base/cpu.csv") ?? "")?
         let _ = captures.insert("cpu.csv")
     }
     if rows_seen == 0 || captures.len() + 2 != guest.artifacts.len() { fail bad }

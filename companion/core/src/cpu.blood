@@ -31,7 +31,7 @@ priv struct CpuRow {
     enemies: u32 = 0
     npcs: u32 = 0
     sim_veto: u32 = 0
-    enemy_stop_flag: u32 = 0
+    enemy_stop_mask: u32 = 0
     offsets: [u64; 13] = [0u64; 13]
 }
 
@@ -103,8 +103,9 @@ priv fn registered(image: u64, rva: u64, vtable: u64) -> u32 needs { Win, std.Un
     manager_count(load<u64>(ptr + 0x18))
 }
 
-priv fn enemy_stop(sim: u32, camera_flags: u32) -> u32 {
-    ((sim | camera_flags) >> RVA_ENEMY_STOP_FLAG_BIT) & 1
+// Keep the two native inputs separate. Only their OR is part of the CSV.
+priv fn enemy_stop_mask(sim: u32, camera_flags: u32) -> u32 {
+    ((sim >> RVA_ENEMY_STOP_FLAG_BIT) & 1) | (((camera_flags >> RVA_ENEMY_STOP_FLAG_BIT) & 1) << 1)
 }
 
 priv fn publish_cpu(image: u64, tick: i64, tid: u32, start: i64, end: i64) needs { Win, std.Unsafe } {
@@ -118,7 +119,7 @@ priv fn publish_cpu(image: u64, tick: i64, tid: u32, start: i64, end: i64) needs
         enemies: registered(image, RVA_EMBASE_MANAGER, RVA_EMBASE_VTABLE),
         npcs: registered(image, RVA_NPC_MANAGER, RVA_NPC_VTABLE),
         sim_veto: load<u32>(image + RVA_SIMULATION_VETO),
-        enemy_stop_flag: enemy_stop(load<u32>(image + RVA_SIMULATION_FLAGS), load<u32>(image + RVA_CAMERA_FLAGS)),
+        enemy_stop_mask: enemy_stop_mask(load<u32>(image + RVA_SIMULATION_FLAGS), load<u32>(image + RVA_CAMERA_FLAGS)),
     }
     // A repeated site has a total but no single interval. Leave its
     // offset unavailable so the reader can render it as a counter.

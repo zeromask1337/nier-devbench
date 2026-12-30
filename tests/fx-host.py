@@ -1,5 +1,8 @@
 """Offline checks for the macOS transport. No launcher, SSH or game needed."""
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
 from pathlib import Path
+import runpy
 import plistlib
 import signal
 import sys
@@ -24,6 +27,66 @@ class HostTest(unittest.TestCase):
             p = patch.object(fx, variable, value)
             p.start()
             self.addCleanup(p.stop)
+
+    def test_guest_failure_labels_do_not_disclose_child_output(self):
+        # The guest runs as one Python script sent over stdin. Simulate only
+        # its bootstrap and the failed command, without a mount or SSH.
+        script = Path(fx.__file__).with_name("fx_guest.py")
+        with ExitStack() as stack:
+            for name, result in [
+                ("platform.machine", "aarch64"), ("pathlib.Path.home", Path("/home/steamos")),
+                ("pathlib.Path.is_file", True), ("subprocess.check_output", b"virtiofs"),
+                ("tempfile.mkdtemp", str(self.root)), ("os.chdir", None), ("os.umask", 0),
+                ("shutil.copytree", None), ("sys.excepthook", None),
+                ("pathlib.Path.read_text", '{"argv":["sweep"],"bundle":{}}'),
+            ]:
+                stack.enter_context(patch(name, return_value=result))
+            stack.enter_context(patch.dict("os.environ", {}))
+            run = stack.enter_context(patch("subprocess.run"))
+            for detail, expected in [
+                ("Unexpected CPU segment size", "Unexpected CPU segment size"),
+                ("Invalid or oversized CPU segment 9", "Invalid or oversized CPU segment"),
+                ("Enemy stop samples do not match", "Enemy stop samples"),
+                ("cpu_stop: failed", "CPU stop failed"),
+                ("Guest busy during warmup", "Guest busy during warmup"),
+                ("GPU gate rejected profile", "GPU gate rejected"),
+                ("Timed out waiting for stable gameplay", "Timed out waiting for stable gameplay"),
+                ("stabilize: arrival pending", "stabilize: arrival pending"),
+                ("stabilize: arrival pending after phase mismatch at private",
+                 "stabilize: arrival pending after phase mismatch"),
+                ("stabilize: cannot pin player outside stable gameplay", "stabilize: cannot pin player"),
+                ("stabilize: controlled player unavailable", "stabilize: controlled player unavailable"),
+                ("stabilize: player in action 0xd3", "stabilize: player in action 0xd3"),
+                ("unrecognized", "unclassified failure"),
+            ]:
+                run.return_value = Mock(returncode=1, stderr=f"devbench: {detail} /private/path", stdout="private")
+                output = StringIO()
+                with self.assertRaises(SystemExit), redirect_stdout(output):
+                    runpy.run_path(str(script), run_name="__main__")
+                self.assertEqual(output.getvalue(), f"guest benchmark: {expected}\n")
+                self.assertRegex(output.getvalue().strip(), r"^guest [A-Za-z0-9 :]{1,60}$")
+
+    def test_teardown_failure_preserves_guest_label_and_hides_private_detail(self):
+        machine = Mock(share=self.root)
+        machine.benchmark.side_effect = RuntimeError("FX guest failed (status 1, guest benchmark: CPU row)")
+        machine.close.side_effect = PermissionError("/private/path")
+        with ExitStack() as stack:
+            for name, result in [
+                ("platform.machine", "arm64"), ("os.access", True), ("shutil.which", "fixture"),
+                ("os.umask", 0), ("signal.signal", None),
+            ]:
+                stack.enter_context(patch(name, return_value=result))
+            stack.enter_context(patch.object(fx.sys, "platform", "darwin"))
+            for name, result in [("Machine", machine), ("private_clone", (self.root, 1, 2)),
+                                 ("regular", True), ("stopped", None)]:
+                stack.enter_context(patch.object(fx, name, return_value=result))
+            temp = stack.enter_context(patch.object(fx.tempfile, "TemporaryDirectory"))
+            temp.return_value.__enter__.return_value = str(self.root)
+            with self.assertRaises(RuntimeError) as caught:
+                fx.main(self.root / "result", {}, ["sweep"])
+            self.assertEqual(str(caught.exception), "FX guest failed (status 1, guest benchmark: CPU row). "
+                                                   "FX teardown failed (PermissionError)")
+            machine.close.assert_called_once()
 
     def test_metrics_and_log(self):
         vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 8.\nPages occupied by compressor: 4."
@@ -71,19 +134,66 @@ class HostTest(unittest.TestCase):
 
     @patch.object(fx, "alive", return_value=False)
     @patch.object(fx.os, "killpg")
-    @patch.object(fx, "output", return_value="40 1 40\n41 40 41\n42 40 40\n70 1 70")
+    @patch.object(fx, "output", return_value=f"{fx.os.getpid()} 1 20 1 now\n40 1 40 1 now\n"
+                                           "41 40 41 1 now\n42 40 40 1 now\n70 1 70 1 now")
     def test_teardown_only_owns_vm_and_helper_groups(self, ps, kill, _):
         machine = fx.Machine(self.root)
         machine.vm = Mock(pid=40)
         machine.vm.poll.return_value = None
         machine.close()
         self.assertEqual(machine.groups, {40, 41})
-        self.assertEqual(ps.call_count, 3)
+        self.assertEqual(ps.call_count, 4)
         self.assertEqual(machine.vm.wait.call_count, 2)
         for group in (40, 41):
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 kill.assert_any_call(group, sig)
         self.assertEqual(kill.call_count, 4)
+
+    @patch.object(fx, "output")
+    @patch.object(fx.os, "killpg")
+    def test_expired_and_reused_helper_groups_are_never_signalled(self, kill, ps):
+        controller = f"{fx.os.getpid()} 1 20 1 now\n"
+        machine = fx.Machine(self.root)
+        machine.vm = Mock(pid=40)
+        machine.vm.poll.return_value = None
+        ps.return_value = controller + "40 1 40 1 old\n41 40 41 1 old\n42 40 42 1 old"
+        machine.capture_groups()
+        self.assertEqual(machine.groups, {40, 41, 42})
+        machine.vm.poll.return_value = 0
+        # Group 41 is gone, 42 has been reused, 40 still has a helper.
+        ps.return_value = controller + "42 1 42 1 new\n43 1 40 1 old"
+        machine.capture_groups()
+        self.assertEqual(machine.groups, {40})
+        ps.return_value = controller + "40 1 40 0 new\n41 1 41 1 new\n42 1 42 1 new"
+        machine.close()
+        kill.assert_not_called()
+        self.assertFalse(machine.groups)
+
+    @patch.object(fx.time, "sleep")
+    @patch.object(fx.os, "killpg", side_effect=PermissionError)
+    @patch.object(fx, "output")
+    def test_denied_signal_requires_a_confirmed_exit(self, ps, *_):
+        controller = f"{fx.os.getpid()} 1 20 1 now"
+        present = controller + "\n40 1 40 1 old"
+        machine = fx.Machine(self.root)
+        machine.vm = Mock(pid=40)
+        machine.vm.poll.return_value = None
+        ps.return_value = present
+        self.assertTrue(fx.alive(40))
+        with self.assertRaisesRegex(RuntimeError, "still present"):
+            machine.close()
+        ps.side_effect = [present, present, present, present, controller]
+        machine.close()
+        self.assertFalse(machine.groups)
+
+    @patch.object(fx, "output", return_value="")
+    def test_incomplete_process_list_cannot_clear_known_groups(self, _):
+        machine = fx.Machine(self.root)
+        machine.vm = Mock(pid=40)
+        machine.groups.add(40)
+        with self.assertRaises(ValueError):
+            machine.capture_groups()
+        self.assertEqual(machine.groups, {40})
 
     @patch.object(fx, "alive", return_value=False)
     @patch.object(fx.os, "killpg")
@@ -120,6 +230,7 @@ class HostTest(unittest.TestCase):
         machine.groups.add(40)
         machine.vm = Mock(pid=40)
         machine.vm.poll.return_value = 0
+        machine.capture_groups = Mock()
         with self.assertRaises(RuntimeError):
             machine.close()
 

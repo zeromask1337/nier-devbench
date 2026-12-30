@@ -300,6 +300,7 @@ pub fn gamescope_command(fd: i32, paths: RunnerPaths) -> RunnerCommand
 pub struct GameOptions {
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
+    pub cpu_segment_rows: Option<u64> = .None
     pub cpu_log: bool = false
     pub profiler: bool = true
     pub vvl: bool = false
@@ -310,6 +311,7 @@ pub struct GameOptions {
 }
 
 priv fn cpu_environment(mut env: Map<str, str>, session: SessionInfo, opts: GameOptions) {
+    if opts.cpu_segment_rows is .Some(rows) { env.insert("DEVBENCH_CPU_SEGMENT_ROWS", "$rows") }
     if opts.cpu_slices { env.insert("DEVBENCH_CPU_SLICES", "1") }
     if opts.cpu_profile || opts.cpu_slices { env.insert("DEVBENCH_CPU_PROFILE", "1") }
     if opts.cpu_log || opts.cpu_profile || opts.cpu_slices { env.insert("DEVBENCH_CPU_LOG", "Z:${session.prof_dir}/cpu.csv") }
@@ -988,6 +990,7 @@ pub enum CompanionChoice {
 pub struct StartOptions {
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
+    pub cpu_segment_rows: Option<u64> = .None
     pub cpu_log: bool = false
     pub profile: bool = true
     pub capture: bool = false
@@ -1143,7 +1146,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     ready?
     save_session(session, paths)?
     let game_opts = GameOptions { profiler: session.profile, vvl: opts.vvl,
-        cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices,
+        cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }
     let launch = SessionRuntime.command(session, game_opts, paths)?

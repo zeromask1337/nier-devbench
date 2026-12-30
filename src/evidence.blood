@@ -135,15 +135,31 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         fail runtime_err("Evidence $id does not show a successful $command")
     }
     check_record_files(id, record, paths)?
+    if command == "test-nvr" && record.argv.contains("--require-nvidia") {
+        let path = "${receipt_dir(paths)?}/$id.out"
+        let output = read_evidence_text(path)?
+        if !record.argv.contains("--gpu") || text_digest(output) != record.output_sha256 { fail runtime_err("Invalid NVIDIA test receipt") }
+        check_nvidia_output(output)?
+    }
     if runner_has(["sweep", "abba", "discover", "vvl"], command) {
+        let cpu = command == "sweep" && record.argv.contains("--cpu-slices")
+        let verified_cpu = false
         for file in record.artifacts.keys_view() {
             if file.ends_with("/summary.json") {
                 let json = read_evidence_text(file)?
                 if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
                 let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary_platform(doc)?, record.identity)?
+                if cpu {
+                    let cmd = parse_command(record.argv) catch { _ => fail value_err("Invalid CPU sweep arguments") }
+                    let dir = std.path.parent(file) ?? fail value_err("Expected a CPU sweep directory")
+                    let csv = "$dir/cpu.csv"
+                    verify_cpu_sweep(cmd, doc, csv, record.artifacts.get(csv) ?? "")?
+                    verified_cpu = true
+                }
             }
         }
+        if cpu && !verified_cpu { fail runtime_err("Missing CPU sweep summary") }
     }
     if command == "build-nvr" {
         let path = record.stage_path

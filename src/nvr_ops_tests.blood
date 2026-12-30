@@ -420,3 +420,60 @@ touch "$1/d3d11.dll" "$1/dxgi.dll" "$1/screen.bin"
         }
     }
 }
+
+priv fn nvidia_test_fixture() -> str {
+    let device = "NVIDIA GeForce Test"
+    let output = "$NVIDIA_TEST_PREFIX$device\nParticle composite GPU $device\nPASS particle GPU empty\nSprite GPU $device\n"
+    output.push("PASS sprite GPU 1x, counts\nPASS sprite GPU 8x, counts\n")
+    output.push("PASS motion gating, reset, history parity, bounds, disabled path\n")
+    for size in ["1504x848, display 2560x1440", "2560x1440, display 2560x1440",
+                 "1280x720, display 1920x1080", "1280x720, display 2560x1440",
+                 "848x480, display 2560x1440", "1136x640, display 1920x1080"] {
+        output.push("GPU $device, input $size, phases 8, images 1 MiB\n")
+    }
+    output.push("PASS synthetic Vulkan GPU tests")
+    output
+}
+
+test "Hardware coverage requires agreeing device names and the whole GPU suite" {
+    let args = "test-nvr --src /renderer --require-nvidia"
+    let missing: Option<DevCommand> = try parse_command(args.split(" "))
+    assert missing.is_none()
+    assert parse_command("$args --gpu --dxvk".split(" "))? is .TestNvr { gpu: true, require_nvidia: true, dxvk: true, .. }
+    assert parse_command(["test-nvr", "--src", "/renderer", "--gpu"])? is .TestNvr { require_nvidia: false, .. }
+    let valid = nvidia_test_fixture()
+    check_nvidia_output(valid)?
+    for invalid in ["", "PASS synthetic Vulkan GPU tests", valid.replace("NVIDIA GeForce Test", "llvmpipe"),
+              valid.replace("Sprite GPU NVIDIA", "Sprite GPU llvmpipe"),
+              valid.replace("Particle composite GPU NVIDIA", "Particle composite GPU NVIDIA Other"),
+              valid.replace("Test, input 1504", "Other, input 1504"),
+              valid.replace("848x480", "999x480"), valid.replace("1504x848", "2560x1440"),
+              valid.replace("PASS motion gating", "SKIP motion gating"), valid.replace("PASS particle GPU ", ""),
+              valid.replace("PASS sprite GPU 8x,", ""), valid.replace("PASS synthetic Vulkan GPU tests", ""),
+              "$valid\nSprite GPU NVIDIA GeForce Test"] {
+        assert (try check_nvidia_output(invalid)).is_err()
+    }
+}
+
+test "NVIDIA evidence verifies the bound device and tests even with a matching output hash" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer t.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let src = "$root/nvr"
+        fixture_source(src)?
+        let args: Vec<str> = ["test-nvr", "--src", src.clone(), "--gpu", "--require-nvidia"]
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let output = nvidia_test_fixture()
+        record_result(cmd, mut record, output)?
+        record.output_sha256 = text_digest(output)
+        let id = save_record(record, output, paths)?
+        assert verify_evidence(id, "test-nvr", .Some(src.clone()), .None, paths)?.contains("--require-nvidia")
+        let mismatch = output.replace("Sprite GPU NVIDIA GeForce Test", "Sprite GPU llvmpipe")
+        record.output_sha256 = text_digest(mismatch)
+        let changed = save_record(record, mismatch, paths)?
+        assert (try verify_evidence(changed, "test-nvr", .Some(src.clone()), .None, paths)).is_err()
+    }
+}

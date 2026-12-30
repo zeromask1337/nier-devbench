@@ -9,6 +9,7 @@ pub fn main() {
     camera_commit(0, 0, 0)
     subsystem(0, 0.0, 0, 0)
     let _ = cpu_writer(0)
+    let _ = abi_cpu_log()
     let _ = load_proxy(0, 0, 0)
     let _ = get_state(0, 0)
     let _ = set_state(0, 0)
@@ -65,4 +66,43 @@ pub fn abi_arrive(mut gate: Arrival, now: i64, left_origin: i32, travel: i32, at
 @c_fn("ndb_pin", signal_safe: true)
 pub fn abi_pin(target: Vec3, position: Vec3, velocity: Vec3, yaw: f32, current: f32) -> i32 needs { Crt } {
     pin(target, position, velocity, yaw, current)
+}
+
+// Windows ABI fixture only. Feed the production writer at most a ring at
+// a time and drain between batches. The test host provides a disposable
+// working directory and checks both files after process exit.
+@c_fn("ndb_test_cpu_log")
+priv fn abi_cpu_log() -> i32 {
+    provide { std.Unsafe } { provide { Win } {
+        init_cpu_log()
+        let msg = Message{}
+        let tick = 0u64
+        while tick <= CPU_SEGMENT_ROWS {
+            let _ = cpu_command(CPU_START, mut msg)
+            Win.lock(slot(CPU_LOCK))
+            let q = load<CpuQueue>(slot(CPU_QUEUE))
+            if q.recording == 0 || q.pending != 0 || q.written != tick || q.segment_rows != CPU_SEGMENT_ROWS {
+                Win.unlock(slot(CPU_LOCK))
+                return 0
+            }
+            let count = std.num.min(CPU_CAPACITY, CPU_SEGMENT_ROWS + 1 - tick)
+            let wake = false
+            for _ in 0..count {
+                let .Some(i) = cpu_push(mut q, mut wake) else { Win.unlock(slot(CPU_LOCK)); return 0 }
+                tick += 1
+                let row = CpuRow { tick, qpc_us: tick * 10, tid: 1 }
+                row.us[0] = 5
+                store(q.rows + i * std.mem.size_of<CpuRow>(), row)
+            }
+            store(slot(CPU_QUEUE), q)
+            Win.unlock(slot(CPU_LOCK))
+            Win.wake(slot(CPU_READY))
+            let _ = cpu_command(CPU_STOP, mut msg)
+            Win.lock(slot(CPU_LOCK))
+            q = load<CpuQueue>(slot(CPU_QUEUE))
+            Win.unlock(slot(CPU_LOCK))
+            if q.written != tick || q.pending != 0 || q.dropped != 0 || q.recording != 0 || q.failed != 0 { return 0 }
+        }
+        1
+    } }
 }

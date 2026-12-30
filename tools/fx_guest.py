@@ -60,17 +60,32 @@ run = sp.run([*cli, *args], text=True, capture_output=True)
 ids = re.findall(r"^DevBench evidence ([0-9a-f]{64})$", run.stderr, re.M)
 if run.returncode or len(ids) != 1:
     # Never relay session logs, the Steam environment or arbitrary child output.
-    for reason in ("Guest busy", "Expected", "Missing", "FX", "Cannot", "Invalid", "Unsafe", "Failed", "No "):
-        if "devbench: " + reason in run.stderr:
-            # Only select known messages, never print arbitrary child text.
-            for message in ("Guest busy", "FX companion", "FX game service", "FX slot", "Expected title",
-                            "Missing CPU calls", "Missing or incomplete CPU recording",
-                            "No matching FX", "Guest busy during warmup", "FX Steam", "Missing FX", "Cannot acquire",
-                            "FX guard", "Missing or unsafe evidence", "Invalid FX telemetry", "Expected 1440p"):
-                if message in run.stderr:
-                    reason = message
-            print("guest benchmark: " + reason.strip())
-            break
+    # Match the most specific known prefix first. Paths, tags, IPC details
+    # and environment values never become part of the controller message.
+    labels = (
+        "Unexpected CPU segment size", "Invalid or oversized CPU segment", "Changed CPU segment",
+        "Missing CPU segment digests", "Unexpected CPU segment count", "Missing CPU calls",
+        "Missing or incomplete CPU recording", "Enemy stop samples", "CPU row", "CPU log", "CPU CSV",
+        "Guest busy during warmup", "Guest busy", "FX companion", "FX game service", "FX slot",
+        "Expected title", "No matching FX", "FX Steam", "Missing FX", "Cannot acquire", "FX guard",
+        "Missing or unsafe evidence", "Invalid FX telemetry", "Expected 1440p", "GPU gate rejected",
+        "Incomplete GPU profile", "Incomplete diagnostic profile", "Timed out waiting for stable gameplay",
+        "Timed out waiting for", "Companion closed",
+        "stabilize: arrival pending after phase mismatch", "stabilize: arrival pending after phase match",
+        "stabilize: arrival pending after travel", "stabilize: arrival pending without phase data",
+        "stabilize: arrival pending",
+        "stabilize: cannot pin player", "stabilize: player in action 0xd3", "stabilize: scene loading",
+        "stabilize: scene fading", "stabilize: not in gameplay", "stabilize: controlled player unavailable",
+        "stabilize: player handle zero", "stabilize: player or phase changed",
+        "stabilize: player lost after pose reset", "stabilize: scene mismatch", "warp:", "teleport:", "stabilize:", "state:",
+        "Expected", "Missing", "FX", "Cannot", "Invalid", "Unsafe", "Failed", "No ",
+    )
+    reason = next((label.strip() for label in labels if "devbench: " + label in run.stderr), None)
+    if "devbench: cpu_stop:" in run.stderr:
+        reason = "CPU stop failed"
+    if not reason:
+        reason = f"signal {abs(run.returncode)}" if run.returncode < 0 else "unclassified failure"
+    print("guest benchmark: " + reason)
     raise SystemExit("Guest benchmark failed")
 receipt, = ids
 verified = sp.run([*cli, "verify", receipt, "--command", args[0]], timeout=60,

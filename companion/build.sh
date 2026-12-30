@@ -117,8 +117,10 @@ if [[ ${1:-} == --check ]]; then
     # Compile the portable callbacks from the same shards for an independent
     # ABI consumer. No fixture or C++ code participates in the DLL link.
     api=ndb_camera,ndb_change_camera,ndb_pin,ndb_arrive,ndb_decode,ndb_reply
-    llvm-link "$work"/ir/*-shard_*.ll "$work"/ir/*-const_shard_*.ll "$work"/ir/*-entry.ll |
-        opt -passes='internalize,globaldce,default<O3>' --internalize-public-api-list="$api" -o "$work/control.bc"
+    fixture_ir=("$work"/ir/*-shard_*.ll "$work"/ir/*-const_shard_*.ll "$work"/ir/*-entry.ll)
+    fixture_passes='internalize,globaldce,default<O3>'
+    llvm-link "${fixture_ir[@]}" |
+        opt -passes="$fixture_passes" --internalize-public-api-list="$api" -o "$work/control.bc"
     host_ir="$work/control.bc"
     if [[ $(uname -m) != x86_64 ]]; then
         # The portable ABI client runs on the host. Drop the Windows CPU
@@ -130,7 +132,10 @@ if [[ ${1:-} == --check ]]; then
     g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/control.cpp "$work/host.o" -o "$work/check"
     "$work/check"
     if [[ -n ${DEVBENCH_TEST_WINE:-} ]]; then
-        "${windows[@]}" "$work/control.bc" -o "$work/control.obj"
+        # Only the Windows client can run the real file writer and its worker.
+        llvm-link "$work"/ir/*.ll |
+            opt -passes="$fixture_passes" --internalize-public-api-list="$api,ndb_test_cpu_log" -o "$work/windows.bc"
+        "${windows[@]}" "$work/windows.bc" -o "$work/control.obj"
     fi
 fi
 

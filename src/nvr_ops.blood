@@ -522,3 +522,60 @@ priv fn runner_has(values: [str], value: str) -> bool {
     for s in values { if s == value { return true } }
     false
 }
+
+// A passing software Vulkan run is useful coverage, but cannot certify
+// NVIDIA hardware. Require NVML, then match the devices actually selected
+// by the independent renderer tests. No driver environment overrides.
+priv const NVIDIA_TEST_PREFIX: str = "DevBench NVML GPU 0: "
+
+priv fn nvidia_test_device() -> str needs { NvmlWorker, std.sys.Process } fails { DevError } {
+    if !std.os.linux() { fail runtime_err("NVIDIA hardware testing requires Linux and NVML") }
+    let sampler = NvmlSampler.open()?
+    defer sampler.close()
+    let _ = sampler.read()?
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["-i", "0", "--query-gpu=name", "--format=csv,noheader"]
+    cmd.timeout_ns = 8000000000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail runtime_err("Could not identify NVIDIA GPU 0"),
+        e => fail io_to_dev(e),
+    }
+    let name = result.stdout.trim()
+    if name.is_empty() || name.contains("\n") || name.contains("\r") { fail runtime_err("Expected a single NVIDIA GPU name") }
+    name
+}
+
+priv fn check_nvidia_output(output: str) fails { DevError } {
+    let bad = runtime_err("Incomplete or mismatched NVIDIA GPU tests")
+    let lines = output.split("\n")
+    let name = lines[0].strip_prefix(NVIDIA_TEST_PREFIX) ?? fail bad
+    if !name.starts_with("NVIDIA ") || name.len() <= 7 { fail bad }
+    let particle = false
+    let sprite = false
+    let sizes = Set.new<str>()
+    for line in lines {
+        if line.starts_with("SKIP ") { fail bad }
+        if line.starts_with("Particle composite GPU ") {
+            if particle || line != "Particle composite GPU $name" { fail bad }
+            particle = true
+        } else if line.starts_with("Sprite GPU ") {
+            if sprite || line != "Sprite GPU $name" { fail bad }
+            sprite = true
+        } else if line.starts_with("GPU ") {
+            let dimensions = line.strip_prefix("GPU $name, input ") ?? fail bad
+            let end = dimensions.find(", phases ") ?? fail bad
+            let size = dimensions[..end].clone()
+            if !sizes.insert(move size) { fail bad }
+        }
+    }
+    if !particle || !sprite || !lines.contains("PASS synthetic Vulkan GPU tests") ||
+       !lines.contains("PASS motion gating, reset, history parity, bounds, disabled path") { fail bad }
+    for size in ["1504x848, display 2560x1440", "2560x1440, display 2560x1440",
+                 "1280x720, display 1920x1080", "1280x720, display 2560x1440",
+                 "848x480, display 2560x1440", "1136x640, display 1920x1080"] {
+        if !sizes.contains(size) { fail bad }
+    }
+    for marker in ["PASS particle GPU ", "PASS sprite GPU 1x,", "PASS sprite GPU 8x,"] {
+        if !output.contains("\n$marker") { fail bad }
+    }
+}

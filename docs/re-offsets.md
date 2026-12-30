@@ -136,8 +136,15 @@ scene call, before processing companion mutations.
 Manager slots require a non-null aligned pointer in readable committed
 storage through offset `+1f`, the expected relocated vtable and a u64
 registration count at `+18` no greater than 256. No pointer is retained.
-All profiler reads are observational. Enemy suppression stays under engine
-control.
+The profiler leaves enemy suppression under engine control. In the stock
+image the category `20000` branch at `4a03cd` leads to bit 29 tests at
+`4a0478` and `4a0484`. Either word can select the stop path. The native
+set at `345093` also sets mask `10` in a separate object word. The clears
+at `343e1b` and `34db53` also clear that object mask. A global bit change
+alone would bypass that bookkeeping. The [live observations](cpu-profiling.md#rotation-and-native-stop-observations)
+separate the two sources and filter out vetoed ticks and skipped gameplay
+calls. The CSV has no loading-state column. The observations cannot establish
+safe ownership, restoration or actor-specific effects.
 
 | Timing | Site RVA | Original bytes | Callee RVA |
 |---|---|---|---|

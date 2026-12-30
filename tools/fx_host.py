@@ -123,6 +123,9 @@ def alive(group):
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # A denied probe cannot establish exit. Keep checking membership.
+        return True
 
 
 def stop_child(proc):
@@ -145,17 +148,33 @@ class Machine:
         self.ssh = [*SSH, "-S", self.control, "-o", "BatchMode=yes", "-o", "ProxyCommand=false"]
         self.vm = self.master = self.remote = None
         self.groups = set()
+        self.leaders = {}
 
     def capture_groups(self):
-        # sshpass creates a separate session for ssh. Remember its PGID
-        # too in case the control socket disappears during authentication.
+        # sshpass creates a separate session for SSH. Authentication retries
+        # can leave short-lived leaders whose numeric PGIDs are later reused.
+        # Retain leaderless groups while any member survives, but never send
+        # a teardown signal to a replacement leader.
         parents = {child.pid for child in (self.vm, self.master) if child and child.poll() is None}
-        if not parents:
-            return
-        for line in output("/bin/ps", "-axo", "pid=,ppid=,pgid=").splitlines():
-            pid, parent, group = map(int, line.split())
-            if (pid == self.vm.pid or parent in parents) and pid == group:
-                self.groups.add(group)
+        present, children, leaders = set(), set(), {}
+        saw_controller = False
+        for line in output("/bin/ps", "-axo", "pid=,ppid=,pgid=,uid=,lstart=").splitlines():
+            pid, parent, group, uid, started = line.split(None, 4)
+            pid, parent, group = int(pid), int(parent), int(group)
+            saw_controller |= pid == os.getpid()
+            present.add(group)
+            if pid == group:
+                leaders[group] = (uid, started.strip())
+                if parent in parents or (pid == self.vm.pid and pid in parents):
+                    children.add(group)
+        if not saw_controller:
+            raise ValueError("Incomplete process snapshot")
+        groups = self.groups.intersection(present)
+        for group in self.leaders.keys() & leaders.keys():
+            if self.leaders[group] != leaders[group]:
+                groups.discard(group)
+        self.groups = groups | children
+        self.leaders = {g: leaders.get(g, self.leaders.get(g)) for g in self.groups}
 
     def start(self, disk):
         with socket.socket() as tunnel, socket.socket() as ssh:
@@ -260,6 +279,7 @@ class Machine:
             wait_vm()
         attempt(stop_child, self.remote)
         attempt(stop_child, self.master)
+        denied = set()
         for sig in (signal.SIGTERM, signal.SIGKILL):
             attempt(self.capture_groups)
             for group in self.groups:
@@ -267,13 +287,18 @@ class Machine:
                     os.killpg(group, sig)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    denied.add(group)
                 except OSError as error:
                     errors.append(type(error).__name__)
             if sig == signal.SIGTERM:
                 wait_vm()
         self.vm.wait(timeout=3)
         for _ in range(12):
-            if not any(map(alive, self.groups)):
+            # A group can finish exiting while a signal is in flight. A
+            # denied signal requires independent confirmation from ps.
+            attempt(self.capture_groups)
+            if denied.isdisjoint(self.groups) and not any(map(alive, self.groups)):
                 break
             time.sleep(.25)
         else:
@@ -308,7 +333,13 @@ def main(out, bundle, args):
             machine.start(disk)
             receipt, telemetry = machine.benchmark()
         finally:
-            machine.close()
+            failure = sys.exc_info()[1]
+            try:
+                machine.close()
+            except (OSError, sp.SubprocessError, RuntimeError) as cleanup:
+                if isinstance(failure, RuntimeError) and str(failure).startswith("FX guest failed ("):
+                    raise RuntimeError(f"{failure}. FX teardown failed ({type(cleanup).__name__})") from cleanup
+                raise
         check_running()
         require(source == fingerprint(SOURCE), "Source disk metadata changed")
         require(not machine.control.exists() and not any(log_events(machine.log).values()), "SSH or VM log check failed")

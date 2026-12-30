@@ -44,8 +44,8 @@ test "CPU slots and manager range checks" {
     assert RVA_HAP_TIMER_MS == 0x100d3c0 && RVA_ENTITY_LIVE_COUNT == RVA_ENTITY_CAPACITY + 4
     assert RVA_EMBASE_MANAGER == 0x1017b28 && RVA_EMBASE_VTABLE == 0xc9d8b8
     assert RVA_NPC_MANAGER == 0x101f4b0 && RVA_NPC_VTABLE == 0xca6558
-    assert enemy_stop(0x20000000, 0) == 1 && enemy_stop(0, 0x20000000) == 1
-    assert enemy_stop(0x80000000, 0x200) == 0
+    assert enemy_stop_mask(0x20000000, 0) == 1 && enemy_stop_mask(0, 0x20000000) == 2
+    assert enemy_stop_mask(0x80000000, 0x200) == 0
     assert manager_count(256) == 256 && manager_count(257) == 0 && manager_count(std.u64.MAX) == 0
     let m = Region { state: 0x1000, access: 4, address: 65536, size: 64 }
     assert manager_readable(65568, m) && !manager_readable(65576, m)
@@ -78,7 +78,7 @@ test "CPU stats retain last call across skipped ticks and encode the exact CSV a
     times.timers[0] = cpu_sample(0, 20000, 10000000)
     times.timers[1] = cpu_sample(100, 200, 1000000)
     let row = CpuRow { tick: 7, qpc_us: 101, tid: 8, hap_ms: 0.125, entities: 99, enemies: 11,
-        npcs: 12, sim_veto: 9, enemy_stop_flag: 1 }
+        npcs: 12, sim_veto: 9, enemy_stop_mask: 1 }
     cpu_observe(mut s, times, row)
     let w = Message{}
     cpu_csv(s.last, mut w)
@@ -138,9 +138,50 @@ test "CPU segment rollover keeps recording and uses unique names" {
     assert w.data[..w.used] == b"cpu.csv.12\0"
     cpu_header(true, mut w)
     assert w.data[w.used - 14..w.used] == b"vfx_offset_us\n"
-    let row = CpuRow { enemy_stop_flag: 1 }
+    let row = CpuRow { enemy_stop_mask: 1 }
     row.offsets[0] = 123
     row.offsets[1] = std.u64.MAX
     cpu_csv(row, mut w, true)
     assert w.data[..w.used] == b"0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,123,,0,0,0,0,0,0,0,0,0,0,0\n"
+}
+
+test "CPU rotation validates its startup setting and reports only completed segments" {
+    assert cpu_segment_size(b"") == CPU_SEGMENT_ROWS
+    assert cpu_segment_size(b"128") == 128 && cpu_segment_size(b"80000") == CPU_SEGMENT_ROWS
+    assert cpu_segment_size(b"127") == 0 && cpu_segment_size(b"80001") == 0
+    assert cpu_segment_size(b" 128") == 0 && cpu_segment_size(b"+128") == 0
+    assert cpu_segment_size(b"000128") == 0 && cpu_segment_size(b"128x") == 0
+    let w = Message{}
+    let q = CpuQueue { segment_rows: 128, recording: 1 }
+    for n in [0u64, 127, 128, 129, 256, 257] {
+        q.written = n
+        q.pending = 1
+        let len = cpu_reply(CpuStats{}, q, mut w)
+        let doc = std.json.Cursor.new(w.data[..len])
+        assert doc.field("segment_rows")?.as_u64()? == 128
+        assert doc.field("segment")?.as_u64()? == (if n == 0 { 0u64 } else { (n - 1) / 128 })
+    }
+    q.written = 128
+    cpu_complete(mut q, false)
+    assert q.failed == 1 && q.dropped == 1 && q.recording == 0 && q.written == 128
+}
+
+test "CPU stop sources reflect written rows and keep the original binary CSV flag" {
+    let q = CpuQueue { pending: 6 }
+    let w = Message{}
+    for mask in [0u32, 1, 2, 3, 2] {
+        let sim = if (mask & 1) != 0 { 0x20000001u32 } else { 1u32 }
+        let camera = if (mask & 2) != 0 { 0xa0000000u32 } else { 0x80000000u32 }
+        let row = CpuRow { enemy_stop_mask: enemy_stop_mask(sim, camera) }
+        assert row.enemy_stop_mask == mask
+        cpu_csv(row, mut w, true)
+        assert w.data[44] == (if mask == 0 { '0' } else { '1' })
+        cpu_complete(mut q, true, row.enemy_stop_mask)
+    }
+    cpu_complete(mut q, false, 3)
+    let n = cpu_reply(CpuStats{}, q, mut w)
+    let sources = std.json.Cursor.new(w.data[..n]).field("enemy_stop_sources")?
+    assert sources.field("neither")?.as_u64()? == 1 && sources.field("both")?.as_u64()? == 1
+    assert sources.field("simulation_only")?.as_u64()? == 1 && sources.field("camera_only")?.as_u64()? == 2
+    assert q.dropped == 1 && q.written == 5
 }

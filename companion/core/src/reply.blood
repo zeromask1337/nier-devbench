@@ -356,7 +356,7 @@ priv fn cpu_csv(row: CpuRow, mut w: Message, slices: bool = false) {
     }
     if slices {
         w.byte(',')
-        w.unsigned(row.enemy_stop_flag.to_u64())
+        w.unsigned(bit(row.enemy_stop_mask != 0).to_u64())
         for offset in row.offsets {
             w.byte(',')
             if offset != std.u64.MAX { w.unsigned(offset) }
@@ -392,7 +392,8 @@ priv fn cpu_reply(s: CpuStats, q: CpuQueue, mut w: Message) -> u64 {
     w.flag(b"log_error", q.failed != 0)
     w.flag(b"log_full", false)
     w.flag(b"slices", q.slices != 0)
-    w.integer(b"segment", (if q.written == 0 { 0u64 } else { (q.written - 1) / CPU_SEGMENT_ROWS }).to_i64())
+    w.integer(b"segment_rows", q.segment_rows.to_i64())
+    w.integer(b"segment", (if q.written == 0 { 0u64 } else { (q.written - 1) / q.segment_rows }).to_i64())
     w.integer(b"pending", q.pending.to_i64())
     w.integer(b"written", q.written.to_i64())
     w.integer(b"dropped", q.dropped.to_i64())
@@ -404,7 +405,13 @@ priv fn cpu_reply(s: CpuStats, q: CpuQueue, mut w: Message) -> u64 {
     w.integer(b"enemies_registered", s.last.enemies.to_i64())
     w.integer(b"npcs_registered", s.last.npcs.to_i64())
     w.integer(b"sim_veto", s.last.sim_veto.to_i64())
-    w.flag(b"enemy_stop_flag", s.last.enemy_stop_flag != 0)
+    w.flag(b"enemy_stop_flag", s.last.enemy_stop_mask != 0)
+    w.text(b",\"enemy_stop_sources\":{\"neither\":")
+    w.unsigned(q.stop_sources[0])
+    w.integer(b"simulation_only", q.stop_sources[1].to_i64())
+    w.integer(b"camera_only", q.stop_sources[2].to_i64())
+    w.integer(b"both", q.stop_sources[3].to_i64())
+    w.byte('}')
     w.text(b",\"subsystems\":{")
     for i in 0..s.totals.timers.len() {
         if i != 0 { w.byte(',') }

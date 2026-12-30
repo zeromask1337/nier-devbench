@@ -9,6 +9,7 @@ priv struct CpuLog {
     path: [u8; 2048] = [0u8; 2048]
     len: u64 = 0
     slices: u8 = 0
+    segment_rows: u64 = CPU_SEGMENT_ROWS
 }
 
 // The oldest pending entry stays reserved throughout its WriteFile. Only
@@ -20,9 +21,12 @@ priv struct CpuQueue {
     pending: u64 = 0
     written: u64 = 0
     dropped: u64 = 0
+    // Index by bit 29 in the simulation and camera words, after a successful write.
+    stop_sources: [u64; 4] = [0u64; 4]
     recording: u8 = 0
     failed: u8 = 0
     slices: u8 = 0
+    segment_rows: u64 = CPU_SEGMENT_ROWS
 }
 
 priv fn cpu_push(mut q: CpuQueue, mut wake: bool) -> Option<u64> {
@@ -33,7 +37,7 @@ priv fn cpu_push(mut q: CpuQueue, mut wake: bool) -> Option<u64> {
     .Some(i)
 }
 
-priv fn cpu_complete(mut q: CpuQueue, ok: bool) {
+priv fn cpu_complete(mut q: CpuQueue, ok: bool, stop_mask: u32 = 0) {
     if !ok {
         q.failed = 1
         q.recording = 0
@@ -44,6 +48,7 @@ priv fn cpu_complete(mut q: CpuQueue, ok: bool) {
     q.head = (q.head + 1) % CPU_CAPACITY
     q.pending -= 1
     q.written += 1
+    q.stop_sources[stop_mask.to_u64()] += 1
 }
 
 priv fn cpu_write(file: u64, data: [u8]) -> bool needs { Win } {
@@ -69,15 +74,15 @@ priv fn cpu_writer(initial: u64) -> u32 {
             }
             let row = load<CpuRow>(q.rows + q.head * std.mem.size_of<CpuRow>())
             Win.unlock(slot(CPU_LOCK))
-            if q.written != 0 && q.written % CPU_SEGMENT_ROWS == 0 {
+            if q.written != 0 && q.written % log.segment_rows == 0 {
                 let _ = Win.close(file)
-                file = cpu_file(log, q.written / CPU_SEGMENT_ROWS)
+                file = cpu_file(log, q.written / log.segment_rows)
             }
             cpu_csv(row, mut w, log.slices != 0)
             let ok = file != std.u64.MAX && w.used <= w.data.len() && cpu_write(file, w.data[..w.used])
             Win.lock(slot(CPU_LOCK))
             q = load<CpuQueue>(slot(CPU_QUEUE))
-            cpu_complete(mut q, ok)
+            cpu_complete(mut q, ok, row.enemy_stop_mask)
             store(slot(CPU_QUEUE), q)
             Win.unlock(slot(CPU_LOCK))
             if q.pending == 0 { Win.wake(slot(CPU_DRAINED)) }
@@ -107,7 +112,7 @@ priv fn open_cpu_log(log: CpuLog) -> bool needs { Win, std.Unsafe } {
     if rows == 0 { let _ = Win.close(file); return false }
     store(rows + CPU_CAPACITY * std.mem.size_of<CpuRow>(), log)
     Win.lock(slot(CPU_LOCK))
-    store(slot(CPU_QUEUE), CpuQueue { rows, recording: 1, slices: log.slices })
+    store(slot(CPU_QUEUE), CpuQueue { rows, recording: 1, slices: log.slices, segment_rows: log.segment_rows })
     Win.unlock(slot(CPU_LOCK))
     let worker = Win.thread(0, 0, Win.writer().raw(), file, 0, 0)
     if worker != 0 { let _ = Win.close(worker); return true }
@@ -119,13 +124,28 @@ priv fn open_cpu_log(log: CpuLog) -> bool needs { Win, std.Unsafe } {
     false
 }
 
+// Small segments exercise the production rollover path in short smoke tests.
+priv fn cpu_segment_size(value: [u8]) -> u64 {
+    if value.is_empty() { return CPU_SEGMENT_ROWS }
+    if value.len() > 5 { return 0 }
+    let rows = 0u64
+    for b in value {
+        if b < '0' || b > '9' { return 0 }
+        rows = rows * 10 + (b - '0').to_u64()
+    }
+    if rows < 128 || rows > CPU_SEGMENT_ROWS { 0 } else { rows }
+}
+
 priv fn init_cpu_log() needs { Win, std.Unsafe } {
     let path = [0u8; 2048]
     let n = Win.env(c"DEVBENCH_CPU_LOG", mut path, 2048)
     if n == 0 { return }
     let v = [0u8; 2]
     let slices = Win.env(c"DEVBENCH_CPU_SLICES", mut v, 2) == 1 && v[0] == '1'
-    if n >= 2048 || !open_cpu_log(CpuLog { path, len: n.to_u64(), slices: bit(slices) }) {
+    let size = [0u8; 6]
+    let m = Win.env(c"DEVBENCH_CPU_SEGMENT_ROWS", mut size, 6).to_u64()
+    let segment_rows = if m < size.len() { cpu_segment_size(size[..m]) } else { 0u64 }
+    if n >= 2048 || segment_rows == 0 || !open_cpu_log(CpuLog { path, len: n.to_u64(), slices: bit(slices), segment_rows }) {
         Win.lock(slot(CPU_LOCK))
         store(slot(CPU_QUEUE), CpuQueue { failed: 1 })
         Win.unlock(slot(CPU_LOCK))

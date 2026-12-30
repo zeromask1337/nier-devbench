@@ -151,6 +151,20 @@ test "scene dry run distinguishes catalog risk from unknown and enforces strict 
     } }
 }
 
+test "pin rejection diagnoses arrival without changing other failures" {
+    let (spec, _, _) = scene_quality_fixture()?
+    let state = std.json.Value.parse(SCENE_STATE)?
+    let pending = runtime_err("stabilize: arrival pending")
+    let other = timeout_err("Timed out waiting for stabilize")
+    assert pin_failure(other.clone(), spec, state) == other
+    assert pin_failure(pending.clone(), spec, .Null).message.ends_with("without phase data at a_2")
+    assert pin_failure(pending.clone(), spec, state).message.ends_with("after phase match at a_2")
+    spec.subphase = .Some("different")
+    assert pin_failure(pending.clone(), spec, state).message.ends_with("after phase mismatch at a_2")
+    spec.transporter_id = .Str("ft_CC")
+    assert pin_failure(move pending, spec, state).message.ends_with("after travel at a_2")
+}
+
 test "scene preparation retains the actual IPC pin reply and explicit legacy rejection" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let listener = std.os.tcp_listen(0x7f000001, 0, 8)?

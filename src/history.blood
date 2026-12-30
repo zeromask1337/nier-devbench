@@ -226,6 +226,8 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
         arm.configuration.append_move(["seconds=${std.json.encode(plan.seconds)}", "warmup=${std.json.encode(plan.warmup)}",
             "profile=${plan.profile}", "profile_draws=${plan.profile_draws}", "capture=${plan.capture}",
             "capture_once=${plan.capture_once}", "stabilize=${plan.stabilize}", "keep_steam=${plan.keep_steam}"])
+        if plan.cpu_slices { arm.configuration.push("cpu_slices=true") }
+        if plan.cpu_segment_rows is .Some(size) { arm.configuration.push("cpu_segment_rows=$size") }
         entry.arms.push(move arm)
     }
     if record.exit_code != 0 { return }
@@ -302,17 +304,21 @@ priv fn inspect_history(move entry: HistoryEntry, move record: CommandRecord, pa
     match cmd {
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } =>
             history_benchmark(cmd, record, paths, mut entry)?,
-        .Session { action: .Start, build, opt, profile, cpu_profile, cpu_log, cpu_slices, capture, vvl, keep_steam } => {
+        .Session { action: .Start, build, opt, profile, cpu_profile, cpu_log, cpu_slices, cpu_segment_rows, capture, vvl, keep_steam } => {
             if record.stages.len() != 1 { fail value_err("Expected one staged session build") }
             let arm = history_arm(record, 0, build, parse_opt_map(opt)?, paths)?
             arm.configuration.append_move(["profile=$profile", "capture=$capture", "vvl=$vvl", "keep_steam=$keep_steam"])
+            if cpu_segment_rows is .Some(rows) { arm.configuration.push("cpu_segment_rows=$rows") }
             if cpu_slices { arm.configuration.push("cpu_slices=true") }
             if cpu_profile || cpu_slices { arm.configuration.push("cpu_profile=true") }
             if cpu_log || cpu_profile || cpu_slices { arm.configuration.push("cpu_log=true") }
             entry.arms.push(move arm)
         },
-        .TestNvr { dxvk, gpu, no_ccache, .. } =>
-            entry.arms.push(HistoryArm { configuration: ["gpu=$gpu", "dxvk=$dxvk", "no_ccache=$no_ccache"] }),
+        .TestNvr { dxvk, gpu, no_ccache, require_nvidia, .. } => {
+            let arm = HistoryArm { configuration: ["gpu=$gpu", "dxvk=$dxvk", "no_ccache=$no_ccache"] }
+            if require_nvidia { arm.configuration.push("require_nvidia=true") }
+            entry.arms.push(move arm)
+        },
         .BuildNvr { name, dxvk, no_ccache, .. } => {
             let build = if record.exit_code == 0 { std.path.file_name(record.stage_path) ?? "" } else { name.clone() ?? "" }
             if name is .Some(tag) && tag != build { fail value_err("Mismatched staged build name") }
