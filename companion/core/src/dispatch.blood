@@ -115,6 +115,7 @@ priv fn dispatch(mut msg: Message, n: u64, mut fields: [Field]) -> u64 needs { W
     let req = Request{}
     let res = Response{}
     let reason = if decode(mut msg.data[..n], mut fields, mut req) is .Some(err) { err.as_ptr() }
+        else if req.command >= CPU_STATUS && req.command <= CPU_STOP { return cpu_command(req.command, mut msg) }
         else { handle(req, msg.data[..n], mut res) }
     if reason == 0 { return reply(res, [], mut msg) }
     let bytes = [0u8; 128]

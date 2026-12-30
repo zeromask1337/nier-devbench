@@ -3,6 +3,9 @@ namespace companion
 // Only these game-thread callbacks may follow in-game pointers or call
 // the engine. All addresses and call signatures come from offsets.blood.
 priv extern service Engine {
+    @indirect fn update(fp: u64)
+    @indirect fn update_object(fp: u64, obj: u64)
+    @indirect fn update_callbacks(fp: u64, obj: u64, dt: f32, flags: u32)
     @indirect fn scene(fp: u64, scene: u64) -> i32
     @indirect fn player(fp: u64) -> u64
     @indirect fn reset(fp: u64, player: u64, mut pos: Vector, mut rot: Vector)
@@ -299,8 +302,8 @@ priv fn Simulation.step(mut sim: Simulation, image: u64, scene: u64, mut s: Stat
     0
 }
 
-priv fn tick(image: u64, scene: u64) needs { Engine, Win, Crt, std.Unsafe } {
-    let s = StateSnapshot { timestamp: now(), tid: Win.tid() }
+priv fn tick(image: u64, scene: u64, start: i64, end: i64) needs { Engine, Win, Crt, std.Unsafe } {
+    let s = StateSnapshot { timestamp: end, tid: Win.tid() }
     Win.lock(slot(STATE_LOCK))
     let shared = load<Shared>(slot(SHARED))
     s.ticks = shared.state.ticks + 1
@@ -315,6 +318,7 @@ priv fn tick(image: u64, scene: u64) needs { Engine, Win, Crt, std.Unsafe } {
         store(slot(SHARED), shared)
     }
     Win.unlock(slot(STATE_LOCK))
+    publish_cpu(image, s.ticks, s.tid, start, end)
     sample_scene(image, mut s)
     let sim = load<Simulation>(slot(SIMULATION))
     let failure = sim.step(image, scene, mut s, claimed, shared.command)
@@ -339,8 +343,24 @@ priv fn scene_tick(scene: u64) -> i32 {
         let image = base()
         let tls = load<u32>(slot(TLS_INDEX))
         if Win.tls_get(tls) != 0 || Win.tls_set(tls, 1) == 0 { return Engine.scene(image + CODE_SCENE_TICK, scene) }
+        // The simulation scratch space, like Simulation itself, has one
+        // owner. A concurrent or recursive call only invokes the original.
+        Win.lock(slot(CPU_LOCK))
+        let busy = load<u64>(slot(CPU_BUSY)) != 0
+        if !busy { store(slot(CPU_BUSY), 1u64) }
+        Win.unlock(slot(CPU_LOCK))
+        if busy {
+            let _ = Win.tls_set(tls, 0)
+            return Engine.scene(image + CODE_SCENE_TICK, scene)
+        }
+        store(slot(CPU_TIMINGS), CpuTimings{})
+        let start = now()
         let result = Engine.scene(image + CODE_SCENE_TICK, scene)
-        tick(image, scene)
+        let end = now()
+        tick(image, scene, start, end)
+        Win.lock(slot(CPU_LOCK))
+        store(slot(CPU_BUSY), 0u64)
+        Win.unlock(slot(CPU_LOCK))
         let _ = Win.tls_set(tls, 0)
         result
     } }

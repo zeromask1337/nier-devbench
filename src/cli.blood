@@ -101,6 +101,12 @@ priv enum AnalysisCommand {
         @cli.Command(positional: true, allow_non_letter_hyphens: true) start_mono_ns: i64
         @cli.Command(positional: true, allow_non_letter_hyphens: true) end_mono_ns: i64
     }
+    /// Summarize companion CPU tick durations and simulation counters
+    Cpu {
+        @cli.Command(positional: true) path: str
+        @cli.Command(default: "8.333") budget_ms: f64
+        @cli.Command(help: "Write a new Chrome JSON trace for Perfetto") trace: Option<str>
+    }
     /// Find missed frame budgets and export bounded context to Perfetto
     Timeline {
         @cli.Command(positional: true) prof_dir: str
@@ -142,6 +148,12 @@ priv enum DevCommand {
     }
     /// Inspect current companion state
     State
+    /// Inspect CPU counters, subsystem timings and recorder health
+    CpuStatus
+    /// Resume recording to the configured CPU log
+    CpuStart
+    /// Pause CPU recording and drain queued rows
+    CpuStop
     /// Inspect or control the gameplay camera
     Camera(CameraCommand)
     /// Manage the isolated game session
@@ -149,6 +161,8 @@ priv enum DevCommand {
         @cli.Command(positional: true) action: SessionAction
         @cli.Command(default: "live-v31") build: str
         profile: bool
+        @cli.Command(help: "Time gameplay subsystems and record prof/cpu.csv") cpu_profile: bool
+        @cli.Command(help: "Record prof/cpu.csv with the normal two hooks") cpu_log: bool
         capture: bool
         vvl: bool
         keep_steam: bool
@@ -345,6 +359,9 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
             }
             for mode in timing.motion.split(",") { check_motion(mode)? }
         },
+        .Analyze(.Cpu { budget_ms, .. }) => check_cpu_budget(budget_ms)?,
+        .Session { action, cpu_profile, cpu_log, .. } if !(action is .Start) && (cpu_profile || cpu_log) =>
+            fail value_err("CPU recording options require session start"),
         .Analyze(.Profile { require_layout, require_fs, require_color_extent, .. }) => {
             let _ = profile_target(require_layout, require_fs, require_color_extent)?
         },
@@ -454,6 +471,7 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str, backend: Backend = 
             w.end_object()
             w.finish()
         },
+        .Cpu { path, budget_ms, trace } => analyze_cpu(path, budget_ms, trace)?,
         .Timeline { prof_dir, pid, summary, tag, fps, before, after, trace } =>
             analyze_timeline(prof_dir, pid, summary, tag, fps, before, after, trace)?,
         .Discover { src, profiles, prof_dir } => {
@@ -1278,13 +1296,16 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
     match cmd {
         .Fx => fail value_err("Expected fx sweep or fx abba"),
         .State => cli_client()?.state()?.encode(),
+        .CpuStatus => cli_client()?.cpu_status()?.encode(),
+        .CpuStart => cli_client()?.cpu_start()?.encode(),
+        .CpuStop => cli_client()?.cpu_stop()?.encode(),
         .Camera(action) => camera_command(cli_client()?, action)?.encode(),
         .Warp { location, pos } => warp_location(cli_client()?, get_location(location)?, pos)?.encode(),
-        .Session { action, build, profile, capture, vvl, opt, keep_steam } => {
+        .Session { action, build, profile, cpu_profile, cpu_log, capture, vvl, opt, keep_steam } => {
             let manager = SessionManager { paths: cli_paths(SessionRuntime.backend()) }
             let options = parse_opt_map(opt)?
             match action {
-                .Start => std.json.encode(manager.start(build, StartOptions { profile, capture, vvl, options, keep_steam,
+                .Start => std.json.encode(manager.start(build, StartOptions { profile, cpu_profile, cpu_log, capture, vvl, options, keep_steam,
                     ipc_port: launch_port(manager.paths.backend)? })?),
                 .Stop => std.json.encode(manager.stop(keep_steam)?),
                 .Status => std.json.encode(manager.status()?),

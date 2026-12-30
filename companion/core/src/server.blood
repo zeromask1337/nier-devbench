@@ -75,11 +75,15 @@ priv fn run_server(listener: u64, port: u32, size: u64) needs { Win, Socket, Crt
     store(slot(SCRIPT_STATE), Script{})
     store(slot(SHARED), Shared{})
     store(slot(SIMULATION), Simulation{})
-    if !install_hooks(size) {
+    let flag = [0u8; 2]
+    let profile = Win.env(c"DEVBENCH_CPU_PROFILE", mut flag, 2) == 1 && flag[0] == '1'
+    store(slot(CPU_STATS), CpuStats { profile: bit(profile) })
+    if !install_hooks(size, profile) {
         let _ = Win.tls_free(index)
-        log_line(b"failed to install paired call hooks")
+        log_line(b"failed to install call hooks")
         return
     }
+    init_cpu_log()
     log_listening(port)
     // Each field needs at least five bytes. Only this worker uses the
     // scratch records, which are reused across all connections.
@@ -142,7 +146,7 @@ priv fn initialize(_arg: u64) -> u32 {
 }
 
 @c_fn("DllMain")
-pub fn dll_main(module: u64, reason: u32, _reserved: u64) -> i32 {
+pub fn dll_main(module: u64, reason: u32, reserved: u64) -> i32 {
     provide { std.Unsafe } { provide { Win } {
         if reason == 1 {
             store(slot(SELF), module)
@@ -151,7 +155,7 @@ pub fn dll_main(module: u64, reason: u32, _reserved: u64) -> i32 {
                 let thread = Win.thread(0, 0, Win.initializer().raw(), 0, 0, 0)
                 if thread != 0 { let _ = Win.close(thread) }
             }
-        } else if reason == 0 { detach() }
+        } else if reason == 0 { detach(reserved != 0) }
         1
     } }
 }

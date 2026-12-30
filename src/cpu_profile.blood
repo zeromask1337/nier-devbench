@@ -1,0 +1,216 @@
+namespace devbench
+
+priv const CPU_HEADER: str = "tick,qpc_us,tid,scene_us,gameplay_us,layout_us,pre_cb_us,hap_ms,combat_us,beh1_us,beh2_us,obj_col_us,world_col_us,beh3_us,beh4_us,camera_us,beh5_us,vfx_us,entities,enemies,npcs,sim_veto"
+priv const CPU_NAMES: [str; 14] = [
+    "scene_tick", "gameplay_tick", "layout_stream", "pre_callbacks_hap", "combat_hit", "behavior_p1",
+    "behavior_p2", "obj_collision", "world_collision", "behavior_p3", "behavior_p4", "camera", "behavior_p5", "vfx_update",
+]
+priv const CPU_MAX_ROWS: u64 = 250000
+priv const CPU_TRACE_ROWS: u64 = 4096
+
+@derive(Copy, std.Json)
+priv struct CpuCounters {
+    tick: u64
+    qpc_us: u64
+    tid: u64
+    hap_ms: f64
+    entities: u64
+    enemies: u64
+    npcs: u64
+    sim_veto: u64
+}
+
+@derive(Copy)
+priv struct CpuTick {
+    data: CpuCounters
+    us: [u64; 14] = [0u64; 14]
+}
+
+priv fn check_cpu_budget(ms: f64) fails { DevError } {
+    if !is_finite_f64(ms) || ms <= 0.0 { fail value_err("Expected a positive finite CPU budget in milliseconds") }
+}
+
+priv fn cpu_tick(line: view str) -> CpuTick fails { DevError } {
+    if line.contains("\"") { fail value_err("Expected unquoted CPU fields") }
+    let fields = csv_cells(line, 22)
+    if fields.len() != 22 { fail value_err("Expected 22 numeric CPU fields") }
+    let n = [0u64; 22]
+    for i in 0..fields.len() {
+        let field: view str = fields[i]
+        if field.is_empty() { fail value_err("Empty CPU field") }
+        if i == 7 { continue }
+        n[i] = profile_uint(field)?
+    }
+    let hap = profile_float(fields[7])?
+    if hap < 0.0 || hap > 3.4028235e38 || n[2] == 0 || n[2] > std.u32.MAX.to_u64() ||
+        n[18] > std.u32.MAX.to_u64() || n[19] > 256 || n[20] > 256 || n[21] > std.u32.MAX.to_u64() {
+        fail value_err("CPU counter outside engine range")
+    }
+    let row = CpuTick { data: CpuCounters { tick: n[0], qpc_us: n[1], tid: n[2], hap_ms: hap,
+        entities: n[18], enemies: n[19], npcs: n[20], sim_veto: n[21] } }
+    for i in 0..row.us.len() {
+        row.us[i] = n[if i < 4 { i + 3 } else { i + 4 }]
+        if row.us[i] > n[3] { fail value_err("Subsystem exceeds inclusive scene duration") }
+    }
+    if n[3] == 0 { fail value_err("Expected a positive scene duration") }
+    row
+}
+
+priv fn cpu_rows(source: str) -> Vec<CpuTick> fails { DevError } {
+    if source.is_empty() { fail value_err("Empty CPU log") }
+    let bytes: [u8] = source
+    let at = 0u64
+    let header = std.bytes.next_line(bytes, mut at)
+    if source[..header] != CPU_HEADER { fail value_err("Expected companion CPU CSV header") }
+    let rows = Vec.new<CpuTick>()
+    while at < bytes.len() {
+        if rows.len() == CPU_MAX_ROWS { fail value_err("CPU log exceeds $CPU_MAX_ROWS ticks") }
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if end - start > 16384 { fail value_err("CPU CSV record exceeds 16 KiB") }
+        let row = cpu_tick(source[start..end]) catch { e => fail value_err("CPU row ${rows.len() + 2}: ${e.message}") }
+        if !rows.is_empty() {
+            let prev = rows[rows.len() - 1].data
+            if row.data.tick <= prev.tick || row.data.qpc_us <= prev.qpc_us {
+                fail value_err("CPU tick and QPC must increase")
+            }
+        }
+        rows.push(row)
+    }
+    if rows.is_empty() { fail value_err("Empty CPU log") }
+    rows
+}
+
+@derive(Copy, std.Json)
+priv struct CpuDistribution {
+    calls: u64 = 0
+    mean_ms: f64 = 0.0
+    p50_ms: f64 = 0.0
+    p95_ms: f64 = 0.0
+    p99_ms: f64 = 0.0
+    max_ms: f64 = 0.0
+    scene_pct: f64 = 0.0
+    over_budget_ticks: u64 = 0
+}
+
+priv fn cpu_distribution(rows: [CpuTick], i: u64, budget: f64, scene_us: f64) -> CpuDistribution {
+    let ms = Vec.with_capacity<f64>(rows.len())
+    let total = 0.0
+    let misses = 0u64
+    for row in rows {
+        if row.us[i] == 0 { continue }
+        let us = row.us[i].to_f64()
+        total += us
+        ms.push(us / 1000.0)
+        if us / 1000.0 > budget { misses += 1 }
+    }
+    if ms.is_empty() { return CpuDistribution{} }
+    let (mean, median) = sort_mean_median(mut ms)
+    CpuDistribution { calls: ms.len(), mean_ms: mean, p50_ms: median,
+        p95_ms: percentile(ms, 0.95), p99_ms: percentile(ms, 0.99), max_ms: ms[ms.len() - 1],
+        scene_pct: 100.0 * total / scene_us, over_budget_ticks: misses }
+}
+
+@derive(Copy, std.Json)
+priv struct CpuRange { min: u64 = std.u64.MAX, mean: f64 = 0.0, max: u64 = 0 }
+
+priv fn CpuRange.add(mut r: CpuRange, n: u64) {
+    r.min = std.num.min(r.min, n)
+    r.max = std.num.max(r.max, n)
+    r.mean += n.to_f64()
+}
+
+// Only scene start and duration are known. Child timings are counters at
+// that start, never synthetic slices or a sum of overlapping measurements.
+priv fn cpu_trace(rows: [CpuTick]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("traceEvents")
+    w.begin_array()
+    trace_track(mut w, 1, 0, "Companion CPU / QPC")
+    for row in rows {
+        let ts = (row.data.qpc_us - rows[0].data.qpc_us).to_f64()
+        trace_event(mut w, 1, row.data.tid, "scene_tick", ts, .Some(row.us[0].to_f64()), row.data)
+        w.begin_object()
+        w.field_str("ph", "C")
+        w.field_u64("pid", 1)
+        w.field_u64("tid", row.data.tid)
+        w.field_str("name", "Subsystem duration (us)")
+        w.field_f64("ts", ts)
+        w.key("args")
+        w.begin_object()
+        for i in 1..CPU_NAMES.len() { w.field_u64(CPU_NAMES[i], row.us[i]) }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn cpu_output(path: str, budget: f64, trace: Option<str>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    check_cpu_budget(budget)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size > 64 * 1024 * 1024 { fail value_err("CPU CSV exceeds 64 MiB") }
+    let source = std.text.from_utf8(std.sys.Fs.read_exact_at(fd, 0, size)?) ?? fail value_err("Invalid UTF-8 CPU log")
+    let rows = cpu_rows(source)?
+    let traced = 0u64
+    let trace_hash: Option<str> = .None
+    if trace is .Some(file) {
+        traced = std.num.min(CPU_TRACE_ROWS, rows.len())
+        let out = std.sys.Fs.open(file, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move out)
+        errdefer { let _ = try profiler_unlink(file) }
+        let events = cpu_trace(rows.view_of()[..traced])
+        std.sys.Fs.write_all(out, events)?
+        trace_hash = .Some(text_digest(events))
+    }
+    let scene = 0.0
+    let vetoed = 0u64
+    let entities = CpuRange{}
+    let enemies = CpuRange{}
+    let npcs = CpuRange{}
+    for row in rows {
+        scene += row.us[0].to_f64()
+        if row.data.sim_veto != 0 { vetoed += 1 }
+        entities.add(row.data.entities)
+        enemies.add(row.data.enemies)
+        npcs.add(row.data.npcs)
+    }
+    entities.mean /= rows.len().to_f64()
+    enemies.mean /= rows.len().to_f64()
+    npcs.mean /= rows.len().to_f64()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("csv_sha256", text_digest(source))
+    w.field_u64("ticks", rows.len())
+    w.field_u64("missing_ticks", rows[rows.len() - 1].data.tick - rows[0].data.tick - (rows.len() - 1))
+    w.field_f64("budget_ms", budget)
+    w.field_u64("vetoed_ticks", vetoed)
+    w.field("entities", entities)
+    w.field("enemies", enemies)
+    w.field("npcs", npcs)
+    let inclusive = cpu_distribution(rows, 0, budget, scene)
+    w.field_u64("over_budget_ticks", inclusive.over_budget_ticks)
+    w.key("subsystems")
+    w.begin_object()
+    w.field(CPU_NAMES[0], inclusive)
+    for i in 1..CPU_NAMES.len() { w.field(CPU_NAMES[i], cpu_distribution(rows, i, budget, scene)) }
+    w.end_object()
+    w.field("trace", trace)
+    w.field("trace_sha256", trace_hash)
+    w.field_u64("trace_ticks", traced)
+    w.field_bool("trace_truncated", trace.is_some() && traced < rows.len())
+    w.end_object()
+    w.finish()
+}
+
+priv fn analyze_cpu(csv: str, budget: f64, trace: Option<str>) -> str needs { std.sys.Fs } fails { DevError } {
+    cpu_output(csv, budget, trace) catch {
+        std.sys.IoError { path, kind } => fail io_to_dev(.{ path, kind }),
+        _ => ?,
+    }
+}

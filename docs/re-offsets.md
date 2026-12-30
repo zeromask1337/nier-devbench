@@ -4,7 +4,9 @@ Static investigation of `NieRAutomata.exe` with SHA-256
 `09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`.
 No game launch, process attachment, patches, save access or live tests. The
 [companion address book](../companion/core/src/offsets.blood) carries the machine-readable
-layouts and 38 byte patterns. The runtime verifies 23 of those patterns before enabling the companion. Names there describe observed use.
+layouts, the original 38 patterns and the optional CPU table below. The
+runtime verifies 23 base patterns before enabling the companion. Names
+describe observed use.
 
 **Confidence.** Addresses, bytes, reads, writes, call edges and asset spellings
 below were checked directly. Interpretations of control flow are identified as
@@ -110,6 +112,58 @@ Evidence for the distinction follows.
   `7632D0 → 8645D0 → 862540`. These paths do not prove a single OS thread
   owns every operation. Use the simulation context and verify ownership at
   runtime. The message pump is useful for telemetry only.
+
+## CPU telemetry and optional calls
+
+**Static evidence only.** The CALL bytes, destinations and callee entry
+patterns match Steam build 26534214 with the SHA-256 above. The observed
+register use and proposed counter meanings still need live confirmation.
+The [CPU profiler](cpu-profiling.md) reads these locations after the normal
+scene call, before processing companion mutations.
+
+| RVA | Read | Interpretation |
+|---|---|---|
+| `100d3c0` | f32 | HAP millisecond accumulator updated at `3effa9` |
+| `1029850`, `1029854` | u32 each | Entity handle capacity and live count |
+| `12504cc` | u32 | Nonzero simulation veto associated with an unfinished high-grid cell |
+| `1017b28` | pointer | EmBase manager, vtable RVA `c9d8b8` |
+| `101f4b0` | pointer | NPC manager, vtable RVA `ca6558` |
+| `1029b10`, `1029bbc` | u32 each | Bit 29 in either word indicates native enemy suppression (`Mrb_StopObj`) |
+
+Manager slots require a non-null aligned pointer in readable committed
+storage through offset `+1f`, the expected relocated vtable and a u64
+registration count at `+18` no greater than 256. No pointer is retained.
+All profiler reads are observational. Enemy suppression stays under engine
+control.
+
+| Timing | Site RVA | Original bytes | Callee RVA |
+|---|---|---|---|
+| `scene_tick` | `75ff29` | `E8 C2 0C 00 00` | `760bf0` |
+| `gameplay_tick` | `760edf` | `E8 6C 25 00 00` | `763450` |
+| `layout_stream` | `763779` | `E8 32 4C 0C 00` | `8283b0` |
+| `pre_callbacks_hap` | `763856` | `E8 75 AD FF FF` | `75e5d0` |
+| `combat_hit` | `7638f3` | `E8 08 A6 06 00` | `7cdf00` |
+| `behavior_p1` | `763922` | `E8 29 0E D8 FF` | `4e4750` |
+| `behavior_p2` | `763947` | `E8 A4 D5 D9 FF` | `500ef0` |
+| `obj_collision` | `76396b` | `E8 E0 A5 09 00` | `7fdf50` |
+| `world_collision` | `76397c` | `E8 1F 4D 06 00` | `7c86a0` |
+| `behavior_p3` | `763988` | `E8 D3 D9 D7 FF` | `4e1360` |
+| `behavior_p4` | `7639f0` | `E8 1B D8 D7 FF` | `4e1210` |
+| `camera` | `763a17` | `E8 E4 17 FC FF` | `725200` |
+| `behavior_p5` | `763a39` | `E8 72 EA D0 FF` | `4724b0` |
+| `vfx_update` | `763b2e` | `E8 6D E6 FE FF` | `7521a0` |
+
+Only the first row is part of the default pair with camera commit at
+`743cf6`. With `DEVBENCH_CPU_PROFILE=1` the guard also checks the gameplay
+entry, all 13 extra calls and 12 bytes at each destination. It rechecks
+after suspending peers and prepares every selected page before writing
+any call. The near page goes from writable to executable before use.
+The optional stubs supply an index in R9B. The pre-callback uses RCX,
+XMM1 and R8D, and the object calls use RCX. Gameplay, layout, world
+collision, camera and VFX have no observed input arguments at these sites.
+The optional callers discard the return. The scene adapter preserves EAX.
+Other paths to the same functions, including world collision at `76398f`,
+are outside this instrumentation.
 
 ## Scene changes and phase records
 

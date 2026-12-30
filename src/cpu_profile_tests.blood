@@ -1,0 +1,148 @@
+namespace devbench
+
+priv const CPU_FIRST: str = "1,9000000,42,6000,4000,0,500,0.125,100,200,300,400,500,600,700,100,200,300,40,4,0,0"
+priv const CPU_SECOND: str = "3,9010000,42,10000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,60,8,2,7"
+
+test "CPU CLI and session flags are opt in on both backends" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert parse_command(["cpu-status"])? is .CpuStatus
+        assert parse_command(["cpu-start"])? is .CpuStart
+        assert parse_command(["cpu-stop"])? is .CpuStop
+        assert parse_command(["session", "start", "--cpu-profile"])? is .Session { cpu_profile: true, .. }
+        assert parse_command(["session", "start", "--cpu-log"])? is .Session { cpu_log: true, cpu_profile: false, .. }
+        let stop: Option<DevCommand> = try parse_command(["session", "stop", "--cpu-log"])
+        let missing: Option<DevCommand> = try parse_command(["analyze", "cpu"])
+        assert stop.is_none() && missing.is_none()
+        for bad in ["0", "-1", "inf", "NaN", "1e999"] {
+            let parsed: Option<DevCommand> = try parse_command(["analyze", "cpu", "test.csv", "--budget-ms=$bad"])
+            assert parsed.is_none()
+        }
+        std.sys.Env.Test.set("HOME", "/test/home")
+        std.sys.Env.Test.set("DEVBENCH_CPU_PROFILE", "1")
+        std.sys.Env.Test.set("DEVBENCH_CPU_LOG", "untrusted")
+        let opts = GameOptions { proxy: .Some("xinput1_4.dll") }
+        let paths = runner_paths()
+        let session = runner_fixture("/test")
+        for mode in 0..3u64 {
+            opts.cpu_log = mode == 1
+            opts.cpu_profile = mode == 2
+            let linux = game_command(session, opts, paths)?
+            let fx = fx_command(session, opts, paths)?
+            for launch in [linux, fx] {
+                assert launch.env.contains("DEVBENCH_CPU_PROFILE") == (mode == 2)
+                if mode == 0 { assert !launch.env.contains("DEVBENCH_CPU_LOG") }
+                else { assert launch.env.get("DEVBENCH_CPU_LOG")? == "Z:/test/prof/cpu.csv" }
+                if mode == 2 { assert launch.env.get("DEVBENCH_CPU_PROFILE")? == "1" }
+            }
+        }
+    }
+}
+
+test "CPU analyzer reports inclusive shares, skipped calls, strict budget and actual QPC trace anchors" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        let csv = "$CPU_HEADER\r\n$CPU_FIRST\r\n$CPU_SECOND"
+        std.sys.write_text("/cpu.csv", csv)?
+        let args: Vec<str> = ["analyze", "cpu", "/cpu.csv", "--budget-ms", "6", "--trace", "/cpu.json"]
+        let output = dispatch(parse_command(args)?)?
+        let doc = std.json.Cursor.new(output)
+        assert doc.field("csv_sha256")?.as_str()? == text_digest(csv)
+        assert doc.field("ticks")?.as_u64()? == 2 && doc.field("missing_ticks")?.as_u64()? == 1
+        assert doc.field("over_budget_ticks")?.as_u64()? == 1 && doc.field("vetoed_ticks")?.as_u64()? == 1
+        let stats = doc.field("subsystems")?
+        let scene = stats.field("scene_tick")?.decode<CpuDistribution>()?
+        assert scene.calls == 2 && scene.mean_ms == 8.0 && scene.p50_ms == 8.0
+        assert scene.p95_ms == 9.8 && scene.p99_ms == 9.96 && scene.max_ms == 10.0 && scene.scene_pct == 100.0
+        let game = stats.field("gameplay_tick")?.decode<CpuDistribution>()?
+        assert game.calls == 1 && game.mean_ms == 4.0 && game.scene_pct == 25.0
+        assert stats.field("layout_stream")?.field("calls")?.as_u64()? == 0
+        assert stats.field("pre_callbacks_hap")?.field("p95_ms")?.as_f64()? == 0.5
+        assert stats.field("combat_hit")?.field("max_ms")?.as_f64()? == 0.1
+        assert stats.field("vfx_update")?.field("max_ms")?.as_f64()? == 0.3
+        let counts = doc.field("entities")?.decode<CpuRange>()?
+        assert counts.min == 40 && counts.mean == 50.0 && counts.max == 60
+        assert doc.field("enemies")?.field("mean")?.as_f64()? == 6.0 && doc.field("npcs")?.field("min")?.as_u64()? == 0
+        let trace = std.sys.Fs.read_text("/cpu.json")?
+        let events = std.json.Cursor.new(trace).field("traceEvents")?
+        let slices = 0u64
+        let counters = 0u64
+        while events.next_elem()? is .Some(event) {
+            let ph = event.field("ph")?.as_str()?
+            if ph == "X" {
+                assert event.field("name")?.as_str()? == "scene_tick" && event.field("tid")?.as_u64()? == 42
+                assert event.field("ts")?.as_f64()? == slices.to_f64() * 10000.0
+                assert event.field("dur")?.as_f64()? == 6000.0 + slices.to_f64() * 4000.0
+                assert event.field("args")?.field("tick")?.as_u64()? == 1 + 2 * slices
+                slices += 1
+            } else if ph == "C" {
+                assert event.field("args")?.field("gameplay_tick")?.as_u64()? == (if counters == 0 { 4000u64 } else { 0u64 })
+                counters += 1
+            }
+        }
+        assert slices == 2 && counters == 2
+        assert (try dispatch(parse_command(args)?)).is_err()
+        assert std.sys.Fs.read_text("/cpu.json")? == trace
+        let default_output = dispatch(parse_command(["analyze", "cpu", "/cpu.csv"])?)?
+        assert std.json.Cursor.new(default_output).field("budget_ms")?.as_f64()? == 8.333
+    } } }
+}
+
+test "CPU CSV rejects malformed, nonmonotone, out-of-range and oversized data before export" {
+    provide { std.sys.MemFs } {
+        for text in ["", CPU_HEADER.clone(), "bad\n$CPU_FIRST", "$CPU_HEADER\n1,2", "$CPU_HEADER\n$CPU_FIRST,5",
+            "$CPU_HEADER\n$CPU_FIRST\n$CPU_FIRST", "$CPU_HEADER\n$CPU_FIRST\n${CPU_SECOND.replace("9010000", "8000000")}",
+            "$CPU_HEADER\n${"1".repeat(16385)}"] {
+            assert (try cpu_rows(text)).is_err()
+        }
+        for bad in [CPU_FIRST.replace("0.125", "NaN"), CPU_FIRST.replace("0.125", "-1"),
+            CPU_FIRST.replace("0.125", ""), CPU_FIRST.replace("4000", "6001"),
+            CPU_FIRST.replace("4000", "-1"), CPU_FIRST.replace("6000", "18446744073709551616"),
+            CPU_FIRST.replace("40,4,0,0", "40,257,0,0"), CPU_FIRST.replace("40,4,0,0", "40,4,257,0")] {
+            assert (try cpu_tick(bad)).is_err()
+        }
+        std.sys.Fs.write("/bad.csv", [255u8])?
+        assert (try analyze_cpu("/bad.csv", 8.333, .Some("/trace"))).is_err()
+        assert !std.sys.Fs.exists("/trace")?
+    }
+}
+
+test "CPU trace is capped separately from summary statistics" {
+    provide { std.sys.MemFs } {
+        let csv = "$CPU_HEADER\n"
+        for i in 1..=(CPU_TRACE_ROWS + 1) {
+            csv.push("$i,$i,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1\n")
+        }
+        std.sys.write_text("/cpu.csv", csv)?
+        let output = analyze_cpu("/cpu.csv", 8.333, .Some("/trace"))?
+        let doc = std.json.Cursor.new(output)
+        assert doc.field("trace_truncated")?.as_bool()? && doc.field("trace_ticks")?.as_u64()? == CPU_TRACE_ROWS
+        assert doc.field("vetoed_ticks")?.as_u64()? == CPU_TRACE_ROWS + 1
+    }
+}
+
+test "CPU evidence binds command, parsed CSV bytes, output and trace" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let file = "$root/cpu.csv"
+        let trace = "$root/trace.json"
+        let csv = "$CPU_HEADER\n$CPU_FIRST\n"
+        std.sys.write_text(file, csv)?
+        let args: Vec<str> = ["analyze", "cpu", file.clone(), "--trace", trace.clone()]
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let output = analyze_cpu(file, 8.333, .Some(trace.clone()))?
+        record_result(cmd, mut record, output)?
+        record.output_sha256 = text_digest(output)
+        let id = save_record(record, output, paths)?
+        assert verify_evidence(id, "analyze", .None, .None, paths)?.contains("cpu.csv")
+        assert (try verify_evidence(id, "report", .None, .None, paths)).is_err()
+        std.sys.write_text(file, "$csv$CPU_SECOND")?
+        assert (try verify_evidence(id, "analyze", .None, .None, paths)).is_err()
+        assert (try record_result(cmd, mut record, output)).is_err()
+        std.sys.write_text(file, csv)?
+        std.sys.write_text(trace, "{}")?
+        assert (try verify_evidence(id, "analyze", .None, .None, paths)).is_err()
+    }
+}

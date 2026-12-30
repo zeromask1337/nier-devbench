@@ -40,11 +40,16 @@ priv fn validate_image(image: u64) -> u64 needs { Win, std.Unsafe } {
                 RVA_SETTINGS_HEIGHT, RVA_SETTINGS_AA, RVA_SMAA, RVA_DEVICE] {
         if !mapped(image, rva, PHASE_SIZE) { return 0 }
     }
+    for rva in [RVA_HAP_TIMER_MS, RVA_ENTITY_CAPACITY, RVA_ENTITY_LIVE_COUNT, RVA_SIMULATION_VETO,
+                RVA_SIMULATION_FLAGS, RVA_CAMERA_FLAGS, RVA_EMBASE_MANAGER, RVA_NPC_MANAGER,
+                RVA_EMBASE_VTABLE, RVA_NPC_VTABLE] {
+        if !mapped(image, rva, 8) { return 0 }
+    }
     if !mapped(image, RVA_CAMERA, CAMERA_SIZE) { return 0 }
     size
 }
 
-// The two original unaligned calls must change together. Build the handle
+// All selected unaligned calls must change together. Build the handle
 // list first. Never allocate, log, or acquire a user lock while a peer is
 // suspended. Every exit resumes all paused threads in reverse order.
 priv struct Peers {
@@ -113,8 +118,8 @@ priv fn Peers.close(mut p: Peers) needs { Win, std.Unsafe } {
 @repr(C) @derive(Copy)
 priv struct Hooks {
     page: u64 = 0
-    scene: [u8; 5] = [0u8; 5]
-    camera: [u8; 5] = [0u8; 5]
+    count: u64 = 2
+    changed: [[u8; 5]; 15] = [[0u8; 5]; 15]
 }
 
 priv fn reserve_near(image: u64, size: u64) -> u64 needs { Win } {
@@ -136,49 +141,81 @@ priv fn reserve_near(image: u64, size: u64) -> u64 needs { Win } {
     0
 }
 
-priv fn prepare_call(addr: u64, page: u64, target: u64, mut next: [u8; 5]) -> bool needs { std.Unsafe } {
+priv fn hook_site(i: u64) -> u64 {
+    if i == 0 { CODE_NORMAL_TICK_CALL } else if i == 1 { CODE_CAMERA_COMMIT_CALL } else { CPU_SITES[i - 2].call }
+}
+
+priv fn original_call(i: u64) -> [u8; 5] {
+    if i == 0 { SIG_NORMAL_TICK_CALL } else if i == 1 { SIG_CAMERA_COMMIT_CALL } else { CPU_SITES[i - 2].signature }
+}
+
+priv fn cpu_signatures(image: u64, size: u64) -> bool needs { Win, std.Unsafe } {
+    if !matches_code(image, size, CODE_GAMEPLAY_TICK, SIG_GAMEPLAY_TICK) { return false }
+    for site in CPU_SITES {
+        if !matches_code(image, size, site.call, site.signature) ||
+           !matches_code(image, size, site.target, site.entry) { return false }
+    }
+    true
+}
+
+priv fn encode_call(addr: u64, page: u64, target: u64, i: u64, mut next: [u8; 5], mut stub: [u8; 16]) -> bool {
     let delta = page.to_i64() - (addr + 5).to_i64()
     if delta < -2147483648 || delta > 2147483647 || target == 0 { return false }
     let disp = page.wrapping_sub(addr + 5)
     next[0] = 0xe8
-    for i in 0..4u64 { next[i + 1] = ((disp >> (8 * i)) & 255).to_u8() }
-    // Preserve the established x64 call adapter and 16-byte spacing.
-    store(page, 0x48u8)
-    store(page + 1, 0xb8u8)
-    for i in 0..8u64 { store(page + 2 + i, ((target >> (8 * i)) & 255).to_u8()) }
-    store(page + 10, 0xffu8)
-    store(page + 11, 0xe0u8)
+    for j in 0..4u64 { next[j + 1] = ((disp >> (8 * j)) & 255).to_u8() }
+    // Optional sites use at most RCX, XMM1 and R8D. Pass the site index
+    // in the unused fourth Win64 argument (mov r9b, imm8), then tail-jump.
+    let at = 0u64
+    if i >= 2 {
+        stub[0] = 0x41
+        stub[1] = 0xb1
+        stub[2] = (i - 2).to_u8()
+        at = 3
+    }
+    stub[at] = 0x48
+    stub[at + 1] = 0xb8
+    for j in 0..8u64 { stub[at + 2 + j] = ((target >> (8 * j)) & 255).to_u8() }
+    stub[at + 10] = 0xff
+    stub[at + 11] = 0xe0
     true
 }
 
 priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { Win, std.Unsafe } {
-    let sites = [image + CODE_NORMAL_TICK_CALL, image + CODE_CAMERA_COMMIT_CALL]
-    let original = [SIG_NORMAL_TICK_CALL, SIG_CAMERA_COMMIT_CALL]
-    let changed = [hooks.scene, hooks.camera]
-    let prior = [0u32; 2]
+    // All sites sharing a page are contiguous in the table. Protect each
+    // page once and restore the original protection even on partial failure.
+    let pages = [0u64; 15]
+    let prior = [0u32; 15]
     let writable = 0u64
-    for i in 0..2u64 {
-        let expected = if install { original[i] } else { changed[i] }
-        if !equal_bytes(sites[i], expected) || Win.protect(sites[i], 5, 4, mut prior[i]) == 0 { break }
-        writable += 1
+    let checked = 0u64
+    for i in 0..hooks.count {
+        let addr = image + hook_site(i)
+        let expected = if install { original_call(i) } else { hooks.changed[i] }
+        if !equal_bytes(addr, expected) { break }
+        let page = addr - addr % 4096
+        if writable == 0 || pages[writable - 1] != page {
+            if Win.protect(page, 4096, 4, mut prior[writable]) == 0 { break }
+            pages[writable] = page
+            writable += 1
+        }
+        checked += 1
     }
-    let ok = writable == 2
-    if ok {
-        for i in 0..2u64 {
-            let replacement = if install { changed[i] } else { original[i] }
-            for j in 0..5u64 { store(sites[i] + j, replacement[j]) }
+    if checked == hooks.count {
+        for i in 0..hooks.count {
+            let replacement = if install { hooks.changed[i] } else { original_call(i) }
+            for j in 0..5u64 { store(image + hook_site(i) + j, replacement[j]) }
         }
     }
     while writable != 0 {
         writable -= 1
-        let addr = sites[writable]
+        let addr = pages[writable]
         let prev = 0u32
-        if Win.protect(addr, 5, prior[writable], mut prev) == 0 {
-            let _ = Win.protect(addr, 5, 0x20, mut prev)
+        if Win.protect(addr, 4096, prior[writable], mut prev) == 0 {
+            let _ = Win.protect(addr, 4096, 0x20, mut prev)
         }
-        let _ = Win.flush(Win.process(), addr, 5)
+        let _ = Win.flush(Win.process(), addr, 4096)
     }
-    ok
+    checked == hooks.count
 }
 
 priv fn install_checked(image: u64, size: u64, h: Hooks) -> bool needs { Win, std.Unsafe } {
@@ -189,20 +226,29 @@ priv fn install_checked(image: u64, size: u64, h: Hooks) -> bool needs { Win, st
     let peers = Peers{}
     if !peers.pause() { peers.close(); return false }
     let site = mismatch(image, size)
-    let ok = site == 0 && replace_calls(image, h, true)
+    let ok = site == 0 && (h.count == 2 || cpu_signatures(image, size)) && replace_calls(image, h, true)
     peers.close()
     if site != 0 { log_mismatch(site) }
     ok
 }
 
-priv fn install_hooks(size: u64) -> bool needs { Win, std.Unsafe } {
+priv fn install_hooks(size: u64, profile: bool) -> bool needs { Win, std.Unsafe } {
     let image = base()
+    if profile && !cpu_signatures(image, size) { log_line(b"CPU signature mismatch"); return false }
     let page = reserve_near(image, size)
     if page == 0 { return false }
-    let hooks = Hooks { page }
-    if !prepare_call(image + CODE_NORMAL_TICK_CALL, page, Win.tick().raw(), mut hooks.scene) ||
-       !prepare_call(image + CODE_CAMERA_COMMIT_CALL, page + 16, Win.commit().raw(), mut hooks.camera) ||
-       !install_checked(image, size, hooks) {
+    let hooks = Hooks { page, count: if profile { 15 } else { 2 } }
+    for i in 0..hooks.count {
+        let target = if i == 0 { Win.tick().raw() } else if i == 1 { Win.commit().raw() } else { Win.subsystem().raw() }
+        let stub = [0u8; 16]
+        let addr = page + i * 16
+        if !encode_call(image + hook_site(i), addr, target, i, mut hooks.changed[i], mut stub) {
+            let _ = Win.release(page, 0, 0x8000)
+            return false
+        }
+        store(addr, stub)
+    }
+    if !install_checked(image, size, hooks) {
         let _ = Win.release(page, 0, 0x8000)
         return false
     }
@@ -210,10 +256,16 @@ priv fn install_hooks(size: u64) -> bool needs { Win, std.Unsafe } {
     true
 }
 
-priv fn detach() needs { Win, std.Unsafe } {
+priv fn detach(terminating: bool) needs { Win, std.Unsafe } {
     let hooks = load<Hooks>(slot(HOOKS))
     if hooks.page == 0 { return }
-    if replace_calls(base(), hooks, false) {
+    // The DLL is pinned before installation. At process termination the OS
+    // already stopped peers. Never free a stub a live peer may be executing.
+    let peers = Peers{}
+    if !terminating && !peers.pause() { peers.close(); return }
+    let restored = replace_calls(base(), hooks, false)
+    peers.close()
+    if terminating && restored {
         let _ = Win.release(hooks.page, 0, 0x8000)
         let _ = Win.tls_free(load<u32>(slot(TLS_INDEX)))
     }

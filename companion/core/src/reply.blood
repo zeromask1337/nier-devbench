@@ -90,7 +90,11 @@ priv fn Message.key(mut w: Message, key: [u8]) {
 priv fn Message.integer(mut w: Message, key: [u8], n: i64) {
     w.key(key)
     if n < 0 { w.byte('-') }
-    let value = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+    w.unsigned(if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() })
+}
+
+priv fn Message.unsigned(mut w: Message, n: u64) {
+    let value = n
     let digits = [0u8; 20]
     let at = digits.len()
     loop {
@@ -317,5 +321,78 @@ pub fn reply(r: Response, err: [u8], mut w: Message) -> u64 {
         }
     }
     w.text(b"}\n")
+    if w.used > w.data.len() { 0 } else { w.used }
+}
+
+priv fn cpu_csv(row: CpuRow, mut w: Message) {
+    w.used = 0
+    w.unsigned(row.tick)
+    w.byte(',')
+    w.unsigned(row.qpc_us)
+    w.byte(',')
+    w.unsigned(row.tid.to_u64())
+    for i in 0..row.us.len() {
+        w.byte(',')
+        w.unsigned(row.us[i])
+        if i == 3 { w.byte(','); w.scalar(row.hap_ms) }
+    }
+    for n in [row.entities, row.enemies, row.npcs, row.sim_veto] {
+        w.byte(',')
+        w.unsigned(n.to_u64())
+    }
+    w.byte(10)
+}
+
+priv fn cpu_name(mut w: Message, i: u64) {
+    match i {
+        0 => w.quoted(b"scene_tick"),
+        1 => w.quoted(b"gameplay_tick"),
+        2 => w.quoted(b"layout_stream"),
+        3 => w.quoted(b"pre_callbacks_hap"),
+        4 => w.quoted(b"combat_hit"),
+        5 => w.quoted(b"behavior_p1"),
+        6 => w.quoted(b"behavior_p2"),
+        7 => w.quoted(b"obj_collision"),
+        8 => w.quoted(b"world_collision"),
+        9 => w.quoted(b"behavior_p3"),
+        10 => w.quoted(b"behavior_p4"),
+        11 => w.quoted(b"camera"),
+        12 => w.quoted(b"behavior_p5"),
+        _ => w.quoted(b"vfx_update"),
+    }
+}
+
+priv fn cpu_reply(s: CpuStats, q: CpuQueue, mut w: Message) -> u64 {
+    w.used = 0
+    w.text(b"{\"ok\":true")
+    w.flag(b"profile", s.profile != 0)
+    w.flag(b"recording", q.recording != 0)
+    w.flag(b"log_error", q.failed != 0)
+    w.flag(b"log_full", q.written + q.pending >= CPU_ROW_LIMIT)
+    w.integer(b"pending", q.pending.to_i64())
+    w.integer(b"written", q.written.to_i64())
+    w.integer(b"dropped", q.dropped.to_i64())
+    w.integer(b"tick", s.last.tick.to_i64())
+    w.integer(b"qpc_us", s.last.qpc_us.to_i64())
+    w.integer(b"tid", s.last.tid.to_i64())
+    w.single(b"hap_ms", s.last.hap_ms)
+    w.integer(b"entities_live", s.last.entities.to_i64())
+    w.integer(b"enemies_registered", s.last.enemies.to_i64())
+    w.integer(b"npcs_registered", s.last.npcs.to_i64())
+    w.integer(b"sim_veto", s.last.sim_veto.to_i64())
+    w.flag(b"enemy_stop_flag", s.last.enemy_stop_flag != 0)
+    w.text(b",\"subsystems\":{")
+    for i in 0..s.totals.timers.len() {
+        if i != 0 { w.byte(',') }
+        cpu_name(mut w, i)
+        let t = s.totals.timers[i]
+        w.text(b":{\"calls\":")
+        w.unsigned(t.calls)
+        w.integer(b"total_us", t.total_us.to_i64())
+        w.integer(b"max_us", t.max_us.to_i64())
+        w.integer(b"last_us", t.last_us.to_i64())
+        w.byte('}')
+    }
+    w.text(b"}}\n")
     if w.used > w.data.len() { 0 } else { w.used }
 }

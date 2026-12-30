@@ -1,0 +1,122 @@
+namespace companion
+
+priv fn call_destination(site: u64, bytes: [u8; 5]) -> u64 {
+    let displacement = 0i64
+    for i in 0..4u64 { displacement += bytes[i + 1].to_i64() << (8 * i).to_i64() }
+    if displacement >= 2147483648 { displacement -= 4294967296 }
+    (site.to_i64() + 5 + displacement).to_u64()
+}
+
+test "stock CPU call edges and near stubs preserve the two default slots" {
+    let calls = [0x75ff29u64, 0x743cf6, 0x760edf, 0x763779, 0x763856, 0x7638f3, 0x763922, 0x763947,
+        0x76396b, 0x76397c, 0x763988, 0x7639f0, 0x763a17, 0x763a39, 0x763b2e]
+    let targets = [0x760bf0u64, 0x184190, 0x763450, 0x8283b0, 0x75e5d0, 0x7cdf00, 0x4e4750, 0x500ef0,
+        0x7fdf50, 0x7c86a0, 0x4e1360, 0x4e1210, 0x725200, 0x4724b0, 0x7521a0]
+    assert Hooks{}.count == 2 && CPU_SITES.len() + 2 == calls.len()
+    for i in 0..calls.len() {
+        assert hook_site(i) == calls[i] && calls[i] % 4096 <= 4091
+        let sig = original_call(i)
+        assert sig[0] == 0xe8 && call_destination(calls[i], sig) == targets[i]
+        if i >= 2 { assert CPU_SITES[i - 2].target == targets[i] }
+        let call = [0u8; 5]
+        let code = [0u8; 16]
+        let addr = 0x140000000 + calls[i]
+        for page in [0x130000000u64, 0x150000000u64] {
+            let slot_addr = page + i * 16
+            assert encode_call(addr, slot_addr, 0x8877665544332211, i, mut call, mut code)
+            assert call[0] == 0xe8 && call_destination(addr, call) == slot_addr
+            let start = if i < 2 { 0u64 } else { 3u64 }
+            if i >= 2 { assert code[..3] == [0x41u8, 0xb1, (i - 2).to_u8()] }
+            assert code[start..start + 12] == [0x48u8, 0xb8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0xff, 0xe0]
+        }
+        assert !encode_call(addr, addr + 5 + 2147483648, 1, i, mut call, mut code)
+        assert !encode_call(addr, addr + 5 - 2147483649, 1, i, mut call, mut code)
+        assert !encode_call(addr, addr, 0, i, mut call, mut code)
+    }
+}
+
+test "CPU slots and manager range checks" {
+    assert SIMULATION + std.mem.size_of<Simulation>() <= CPU_LOCK
+    assert CPU_BUSY + 8 <= CPU_TIMINGS
+    assert CPU_TIMINGS + std.mem.size_of<CpuTimings>() <= CPU_STATS
+    assert CPU_STATS + std.mem.size_of<CpuStats>() <= CPU_QUEUE
+    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= 4096
+    assert RVA_HAP_TIMER_MS == 0x100d3c0 && RVA_ENTITY_LIVE_COUNT == RVA_ENTITY_CAPACITY + 4
+    assert RVA_EMBASE_MANAGER == 0x1017b28 && RVA_EMBASE_VTABLE == 0xc9d8b8
+    assert RVA_NPC_MANAGER == 0x101f4b0 && RVA_NPC_VTABLE == 0xca6558
+    assert enemy_stop(0x20000000, 0) == 1 && enemy_stop(0, 0x20000000) == 1
+    assert enemy_stop(0x80000000, 0x200) == 0
+    assert manager_count(256) == 256 && manager_count(257) == 0 && manager_count(std.u64.MAX) == 0
+    let m = Region { state: 0x1000, access: 4, address: 65536, size: 64 }
+    assert manager_readable(65568, m) && !manager_readable(65576, m)
+    assert !manager_readable(0, m) && !manager_readable(65537, m)
+    m.access = 0x104
+    assert !manager_readable(65536, m)
+    m.access = 1
+    assert !manager_readable(65536, m)
+}
+
+test "CPU recorder preserves unread slots through wraparound and counts failed writes" {
+    let q = CpuQueue { recording: 1 }
+    let wake = false
+    for i in 0..CPU_CAPACITY {
+        assert cpu_push(mut q, mut wake) == .Some(i)
+        assert wake == (i == 0)
+    }
+    assert cpu_push(mut q, mut wake).is_none() && q.dropped == 1 && q.head == 0
+    cpu_complete(mut q, true)
+    assert q.written == 1 && q.head == 1 && cpu_push(mut q, mut wake) == .Some(0)
+    cpu_complete(mut q, false)
+    assert q.recording == 0 && q.failed == 1 && q.pending == 0 && q.dropped == CPU_CAPACITY + 1
+}
+
+test "CPU stats retain last call across skipped ticks and encode the exact CSV and JSON fields" {
+    assert cpu_us(1234567890123, 10000000) == 123456789012
+    assert cpu_sample(0, 0, 10000000).last_us == 1
+    let s = CpuStats { profile: 1 }
+    let times = CpuTimings{}
+    times.timers[0] = cpu_sample(0, 20000, 10000000)
+    times.timers[1] = cpu_sample(100, 200, 1000000)
+    let row = CpuRow { tick: 7, qpc_us: 101, tid: 8, hap_ms: 0.125, entities: 99, enemies: 11,
+        npcs: 12, sim_veto: 9, enemy_stop_flag: 1 }
+    cpu_observe(mut s, times, row)
+    let w = Message{}
+    cpu_csv(s.last, mut w)
+    assert w.data[..w.used] == b"7,101,8,2000,100,0,0,0.125,0,0,0,0,0,0,0,0,0,0,99,11,12,9\n"
+    times.timers[0] = cpu_sample(0, 500, 1000000)
+    times.timers[1] = CpuTimer{}
+    cpu_observe(mut s, times, row)
+    assert s.last.us[1] == 0 && s.totals.timers[1].last_us == 100
+    let n = cpu_reply(s, CpuQueue { dropped: 2 }, mut w)
+    assert n > 0 && n < 8192 && w.data[n - 1] == 10
+    let doc = std.json.Cursor.new(w.data[..n])
+    assert doc.field("enemy_stop_flag")?.as_bool()? && doc.field("dropped")?.as_u64()? == 2
+    assert doc.field("hap_ms")?.as_f64()? == 0.125 && doc.field("sim_veto")?.as_u64()? == 9
+    let stats = doc.field("subsystems")?
+    let scene = stats.field("scene_tick")?
+    assert scene.field("calls")?.as_u64()? == 2 && scene.field("total_us")?.as_u64()? == 2500
+    assert scene.field("max_us")?.as_u64()? == 2000 && scene.field("last_us")?.as_u64()? == 500
+    assert stats.field("vfx_update")?.field("calls")?.as_u64()? == 0
+}
+
+test "CPU commands use distinct wire IDs without changing the camera command range" {
+    provide { Crt } {
+        let names = ["cpu_start", "cpu_stop", "cpu_status", "cpu_stats", "camera_get"]
+        let ids = [CPU_START, CPU_STOP, CPU_STATUS, CPU_STATUS, CAMERA_GET]
+        for i in 0..names.len() {
+            let data = std.bytes.of_str("{\"cmd\":\"${names[i]}\"}")
+            let fields = [Field{}; 4]
+            let req = Request{}
+            assert decode(mut data, mut fields, mut req).is_none() && req.command == ids[i]
+        }
+    }
+}
+
+test "CPU row limit still wakes an idle writer to drain the final sample" {
+    let q = CpuQueue { recording: 1, written: CPU_ROW_LIMIT - 1 }
+    let wake = false
+    assert cpu_push(mut q, mut wake).is_some()
+    assert wake && q.pending == 1 && q.recording == 0
+    cpu_complete(mut q, true)
+    assert q.pending == 0 && q.written == CPU_ROW_LIMIT
+}

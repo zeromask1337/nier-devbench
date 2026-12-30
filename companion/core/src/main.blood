@@ -7,6 +7,8 @@ pub fn main() {
     let _ = initialize(0)
     let _ = scene_tick(0)
     camera_commit(0, 0, 0)
+    subsystem(0, 0.0, 0, 0)
+    let _ = cpu_writer(0)
     let _ = load_proxy(0, 0, 0)
     let _ = get_state(0, 0)
     let _ = set_state(0, 0)

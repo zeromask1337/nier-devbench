@@ -73,8 +73,10 @@ again before changing compilers.
 The default path forwards XInput only. An explicit IPC port or
 `DEVBENCH_ENABLE=1` starts the worker. [guard.blood](core/src/guard.blood)
 validates the image against [offsets.blood](core/src/offsets.blood) and checks
-the signatures again before installing the paired calls. It resumes paused
-threads before writing diagnostics.
+the signatures again before installing the selected calls. The default pair
+measures inclusive scene time and controls the camera. [CPU profiling](../docs/cpu-profiling.md)
+can add 13 gameplay calls at startup. The installer resumes paused threads
+before writing diagnostics.
 
 The single socket worker accepts one newline-terminated request per loopback
 connection, up to 8192 bytes including the newline. It decodes escapes in

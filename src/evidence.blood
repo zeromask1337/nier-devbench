@@ -286,6 +286,18 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
             }
         },
         .Analyze(.Capture { .. }) => record_artifact(mut record, output)?,
+        .Analyze(.Cpu { path, trace, .. }) => {
+            // Bind the bytes actually parsed. Reject a recording which grew
+            // while we were summarizing it.
+            let doc = std.json.Cursor.new(output)
+            let hash = doc.str_or("csv_sha256", "") catch { e => fail json_to_dev(e) }
+            record.artifacts.insert(host_realpath(path)?, hash.clone())
+            if trace is .Some(file) {
+                let digest = doc.str_or("trace_sha256", "") catch { e => fail json_to_dev(e) }
+                record.artifacts.insert(host_realpath(file)?, digest.clone())
+            }
+            verify_artifacts(record)?
+        },
         .Analyze(.Spirv { path, sha256 }) => {
             record.artifacts.insert(expand_home(path, home), to_lower_ascii(sha256))
             verify_artifacts(record)?

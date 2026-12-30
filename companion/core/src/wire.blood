@@ -254,9 +254,15 @@ priv const CAMERA_GET: u32 = 6
 priv const CAMERA_UNLOCK: u32 = 7
 priv const CAMERA_SET: u32 = 8
 priv const CAMERA_MOTION: u32 = 9
+priv const CPU_STATUS: u32 = 10
+priv const CPU_START: u32 = 11
+priv const CPU_STOP: u32 = 12
 
 priv fn command(data: [u8], fields: [Field]) -> Request needs { Crt } fails { BadRequest } {
     let cmd = check(lookup(data, fields, b"cmd"), TEXT)?.text
+    if matches(data, cmd, b"cpu_status") || matches(data, cmd, b"cpu_stats") { return Request { command: CPU_STATUS } }
+    if matches(data, cmd, b"cpu_start") { return Request { command: CPU_START } }
+    if matches(data, cmd, b"cpu_stop") { return Request { command: CPU_STOP } }
     if matches(data, cmd, b"ping") { return Request { command: PING } }
     if matches(data, cmd, b"state") { return Request { command: STATE } }
     if matches(data, cmd, b"camera_get") { return Request { command: CAMERA_GET } }

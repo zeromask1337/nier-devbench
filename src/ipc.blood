@@ -160,6 +160,18 @@ pub fn CompanionClient.state(c: CompanionClient) -> std.json.Value needs { std.o
     c.simple("state")?
 }
 
+pub fn CompanionClient.cpu_status(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.simple("cpu_status")?
+}
+
+pub fn CompanionClient.cpu_start(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.simple("cpu_start")?
+}
+
+pub fn CompanionClient.cpu_stop(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    c.simple("cpu_stop")?
+}
+
 pub fn CompanionClient.camera_get(c: CompanionClient) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     c.simple("camera_get")?
 }
