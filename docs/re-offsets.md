@@ -220,13 +220,17 @@ Each phase record is `{int32 group, uint32 hash, char name[32]}`, stride
 | 102A36C | scene fade ID i32 | 7616E8 / 761713 stores it, 75FE52 polls it |
 
 State 2 of the **phase** machine compares current and requested records at
-`86293C`. State 0 can have no active phase. Require scene state 1, phase
-state 2, no pending request, matching current and requested records, expected
-group and name, and a valid phase object before declaring the destination
-settled. This is a conservative proposed gate. `85E320` additionally checks
-phase resources before progress. `ResourceControlAction.isLoading` is registered
-at `B1C73` and compares its own +20 to `6825C6AE` at `342570`. It cannot
-establish global streaming or collision readiness.
+`86293C`. State 0 can have no active phase. The companion checks for scene
+state 1, phase state 2, matching current and requested group and name, and a
+non-null phase object. A player, a gameplay group and a completed fade are
+also required for `in_gameplay`. Named jumps wait for the requested group
+and subphase on 20 distinct simulation frames. On the stock build,
+`phase_pending` remained 1 during stable gameplay, including both ends of a
+pinned Desert Center sample. Record this word for diagnosis. Requiring
+zero would block real gameplay. `85E320` additionally checks phase resources
+before progress. `ResourceControlAction.isLoading` is registered at `B1C73`
+and compares its own +20 to `6825C6AE` at `342570`. It cannot establish
+global streaming or collision readiness.
 
 ## Destinations from the installed game
 
@@ -266,6 +270,13 @@ change the spawn.
 | Resistance Camp | 0x200 | 48 | `130_00_A_Resistance_Camp` | 276.6 9.48 654 120 |
 | Abandoned Factory | 0x100 | 15 | `00_85_A_RobotM_Pro_2ndArea` | -553.56 38.39 367.42 180 |
 | Bunker | 0x300 | 15 | `30_00_CD_Bunker_2B` | -70 142 0.4 90 |
+
+**Desert Center on build 26534214.** A jump via restart 36 settled in
+group 256 with subphase CRC32 `3575822199`, which matches restart 38
+(`52_AB_Danchi_Haikyo`). The catalog requests that phase directly and
+retains the original desert player and camera coordinates. The stock
+companion confirmed the pin and rendered view at both sample endpoints.
+CRC32 serves only as a bounded diagnostic. Arrival compares the full name.
 
 The crater-floor association uses negative Y and the city story context.
 `p200 / 00_AB_Ruined_City` explicitly describes the immediate aftermath of

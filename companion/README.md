@@ -48,10 +48,10 @@ DEVBENCH_TEST_WINE="/path/to/bin/wine" ./companion/build.sh --check
 The Windows check uses a temporary home, private runtime directory and
 prefix without a display or inherited game flags. On a Linux Steam host,
 `DEVBENCH_TEST_WINE="$HOME/.local/share/Steam/steamapps/common/Proton 11.0/files/bin/wine"`
-selects the Proton Wine binary. The Windows test client feeds 80,001
+selects the Proton Wine binary. The Windows test client feeds 250,001
 synthetic ticks through the real CPU queue, writer thread and stop/start
-commands. The test checks both CSV headers, row order and rollover at
-80,000 rows. The fixture entry point is excluded from the shipping DLL.
+commands. The test checks all four CSV headers, row order and rollover
+every 80,000 rows. The fixture entry point is excluded from the shipping DLL.
 
 The client loads the DLL under a distinct filename, checks
 lazy XInput lookup and confirms that the enabled proxy rejects the synthetic

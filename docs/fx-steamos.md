@@ -63,9 +63,11 @@ binds its guest layer digest and has no renderer source qualification.
    process groups and removes the private directory. The transport tracks
    group membership and leader start times so an expired SSH retry cannot
    turn a reused group ID into a teardown target. A failed guest command
-   returns a fixed error category. For an unresolved player arrival the
-   category distinguishes fast travel from a phase match, mismatch or
-   missing phase data at the start of sample preparation. A simultaneous
+   returns a bounded error category. Camera failures identify the mismatched
+   field. A phase mismatch may include the numeric gameplay group and the
+   CRC32 of the observed subphase. Location strings, raw subphases and
+   paths stay inside the guest. Managed FX travel allows up to 90 seconds
+   per jump for cold loads. It never resubmits a jump. A simultaneous
    teardown failure preserves that category and blocks export. The Mac checks the
    original guest receipt against its ID, confirms the exact guest arguments
    and build stages, and maps guest artifact hashes to local copies. Only then

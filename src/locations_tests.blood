@@ -12,6 +12,8 @@ test "locations seed schema" {
             assert spec.verified && spec.player_pos.is_some()
             assert spec.stabilize
         }
+        let desert = get_location("desert_center")?
+        assert desert.phase_group == .Some(0x100) && desert.subphase == .Some("52_AB_Danchi_Haikyo")
         assert get_location("forest_kingdom")?.combat_free == .Some(false)
         assert get_location("city_ruins_center")?.transporter_id == .Str("ft_CC")
         assert (try get_location("absent")).is_err()
@@ -66,5 +68,35 @@ test "locations duplicate and schema version" {
         }
         std.sys.write_text(path, r#"{"schema_version":1,"locations":[]}"#)?
         assert (try load_locations(path)).is_err()
+    }
+}
+
+test "Tower observation uses the authored spawn outside every benchmark plan" {
+    provide { std.sys.Host } {
+        let tower = get_location("tower_9s")?
+        assert tower.phase_group == .Some(0x300) && tower.subphase == .Some("277_CD_Tower_2Bbtl_9S")
+        assert tower.player_pos.is_none() && tower.camera_eye.is_none() && tower.transporter_id == .None
+        assert !tower.stabilize && !tower.verified && tower.combat_free == .Some(false)
+        let catalog = load_locations()?
+        let cmd = parse_command("sweep --build stock --locations all --profile-only".split(" "))?
+        let plan = benchmark_plan(cmd, catalog, RunnerPaths {})?
+        assert plan.locations.len() == 10 && !plan.locations.contains("tower_9s")
+        assert (try validate_benchmark_location("tower_9s", catalog)).is_err()
+        assert (try validate_benchmark_location("tower_9s", load_locations("", true)?)).is_err()
+    }
+}
+
+test "warp-only diagnostics reject ambiguous names and benchmark claims" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let path = "locations.json"
+        let entry = LOCATION_FIXTURE
+        let reserved = entry.replace("true", "false")
+        let tower = reserved.replace("a_2", "tower")
+        for bad in ["null", "[$reserved]", "[$tower,$tower]", "[${entry.replace("a_2", "tower")}]"] {
+            std.sys.write_text(path, "{\"schema_version\":1,\"locations\":[$entry],\"warp_only\":$bad}")?
+            assert (try load_locations(path, true)).is_err()
+        }
+        std.sys.write_text(path, "{\"schema_version\":1,\"locations\":[$entry],\"warp_only\":[$tower]}")?
+        assert load_locations(path)?.len() == 1 && get_location("tower", path)?.id == "tower"
     }
 }

@@ -70,14 +70,16 @@ pub fn abi_pin(target: Vec3, position: Vec3, velocity: Vec3, yaw: f32, current: 
 
 // Windows ABI fixture only. Feed the production writer at most a ring at
 // a time and drain between batches. The test host provides a disposable
-// working directory and checks both files after process exit.
+// working directory. Cross three file boundaries and the previous 250k
+// lifetime limit, then check every segment after process exit.
 @c_fn("ndb_test_cpu_log")
 priv fn abi_cpu_log() -> i32 {
     provide { std.Unsafe } { provide { Win } {
         init_cpu_log()
         let msg = Message{}
         let tick = 0u64
-        while tick <= CPU_SEGMENT_ROWS {
+        let total = 250001u64
+        while tick < total {
             let _ = cpu_command(CPU_START, mut msg)
             Win.lock(slot(CPU_LOCK))
             let q = load<CpuQueue>(slot(CPU_QUEUE))
@@ -85,7 +87,7 @@ priv fn abi_cpu_log() -> i32 {
                 Win.unlock(slot(CPU_LOCK))
                 return 0
             }
-            let count = std.num.min(CPU_CAPACITY, CPU_SEGMENT_ROWS + 1 - tick)
+            let count = std.num.min(CPU_CAPACITY, total - tick)
             let wake = false
             for _ in 0..count {
                 let .Some(i) = cpu_push(mut q, mut wake) else { Win.unlock(slot(CPU_LOCK)); return 0 }
@@ -101,7 +103,8 @@ priv fn abi_cpu_log() -> i32 {
             Win.lock(slot(CPU_LOCK))
             q = load<CpuQueue>(slot(CPU_QUEUE))
             Win.unlock(slot(CPU_LOCK))
-            if q.written != tick || q.pending != 0 || q.dropped != 0 || q.recording != 0 || q.failed != 0 { return 0 }
+            if q.written != tick || q.stop_sources[0] != tick || q.pending != 0 ||
+                q.dropped != 0 || q.recording != 0 || q.failed != 0 { return 0 }
         }
         1
     } }

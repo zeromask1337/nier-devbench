@@ -122,6 +122,22 @@ priv fn check_record_files(id: str, record: CommandRecord, paths: RunnerPaths)
     verify_artifacts(record)?
 }
 
+priv fn verify_proton_sweep(doc: std.json.Value, requested: bool, backend: str) fails { DevError } {
+    let bad = runtime_err("Inconsistent supplemental Proton component evidence")
+    let digest = doc.get_view("proton_amd_sha256")
+    let plan = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
+    let staged = plan.get_view("proton_amd_contrib")
+    if !requested {
+        if digest.is_some() || staged.is_some() { fail bad }
+        return
+    }
+    if backend != "linux-nvidia" || (staged ?? fail bad).as_bool() != .Some(true) ||
+        !is_hex64((digest ?? fail bad).as_str() ?? "") ||
+        (doc.get_view("profile_only") ?? fail bad).as_bool() != .Some(true) ||
+        (doc.get_view("fps_comparable") ?? fail bad).as_bool() != .Some(false) ||
+        (doc.get_view("results") ?? fail bad).len() != 0 { fail bad }
+}
+
 priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let record = read_record(id, paths)?
@@ -135,31 +151,46 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         fail runtime_err("Evidence $id does not show a successful $command")
     }
     check_record_files(id, record, paths)?
-    if command == "test-nvr" && record.argv.contains("--require-nvidia") {
-        let path = "${receipt_dir(paths)?}/$id.out"
-        let output = read_evidence_text(path)?
-        if !record.argv.contains("--gpu") || text_digest(output) != record.output_sha256 { fail runtime_err("Invalid NVIDIA test receipt") }
-        check_nvidia_output(output)?
+    if command == "test-nvr" {
+        let bad = runtime_err("Invalid renderer test receipt")
+        let cmd = parse_command(record.argv) catch { _ => fail bad }
+        let .TestNvr { require_nvidia, spirv_replay, .. } = cmd else { fail bad }
+        if require_nvidia || spirv_replay.is_some() {
+            let output = read_evidence_text("${receipt_dir(paths)?}/$id.out")?
+            if text_digest(output) != record.output_sha256 { fail bad }
+            if require_nvidia { check_nvidia_output(output)? }
+            if spirv_replay is .Some(spec) {
+                let replay = parse_spirv_replay(spec, paths.state_root)?
+                if record.artifacts.len() != replay.hashes.len() { fail bad }
+                for hash in replay.hashes {
+                    if record.artifacts.get_view("${replay.dir}/$hash.spv") != .Some(hash) { fail bad }
+                }
+                check_replay_output(replay, output)?
+            }
+        }
     }
     if runner_has(["sweep", "abba", "discover", "vvl"], command) {
         let cpu = command == "sweep" && record.argv.contains("--cpu-slices")
-        let verified_cpu = false
+        let supplemental = command == "sweep" && record.argv.contains("--proton-amd-contrib")
+        let verified_summary = false
         for file in record.artifacts.keys_view() {
             if file.ends_with("/summary.json") {
                 let json = read_evidence_text(file)?
                 if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
                 let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary_platform(doc)?, record.identity)?
+                verify_proton_sweep(doc, supplemental, record.identity.backend)?
+                if supplemental && !record.argv.contains("--profile-only") { fail value_err("Expected diagnostic Proton sweep") }
                 if cpu {
                     let cmd = parse_command(record.argv) catch { _ => fail value_err("Invalid CPU sweep arguments") }
                     let dir = std.path.parent(file) ?? fail value_err("Expected a CPU sweep directory")
                     let csv = "$dir/cpu.csv"
                     verify_cpu_sweep(cmd, doc, csv, record.artifacts.get(csv) ?? "")?
-                    verified_cpu = true
                 }
+                verified_summary = true
             }
         }
-        if cpu && !verified_cpu { fail runtime_err("Missing CPU sweep summary") }
+        if (cpu || supplemental) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
     }
     if command == "build-nvr" {
         let path = record.stage_path
@@ -306,12 +337,19 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
             }
         },
         .Analyze(.Capture { .. }) => record_artifact(mut record, output)?,
-        .Analyze(.Cpu { path, trace, .. }) => {
+        .Analyze(.Cpu { path, trace, segments, .. }) => {
             // Bind the bytes actually parsed. Reject a recording which grew
             // while we were summarizing it.
             let doc = std.json.Cursor.new(output)
             let hash = doc.str_or("csv_sha256", "") catch { e => fail json_to_dev(e) }
             record.artifacts.insert(host_realpath(path)?, hash.clone())
+            if segments > 1 {
+                let hashes = doc.field("cpu_segment_sha256")?.decode<Vec<str>>() catch { e => fail json_to_dev(e) }
+                if hashes.len() != segments || hashes[0] != hash { fail value_err("Invalid CPU segment digests") }
+                for i in 1..segments {
+                    record.artifacts.insert(host_realpath("$path.$i")?, hashes[i].clone())
+                }
+            }
             if trace is .Some(file) {
                 let digest = doc.str_or("trace_sha256", "") catch { e => fail json_to_dev(e) }
                 record.artifacts.insert(host_realpath(file)?, digest.clone())

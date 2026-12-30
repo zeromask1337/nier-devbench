@@ -757,3 +757,89 @@ test "runner Steam cleanup only stops the dedicated scope and verifies its membe
         assert std.sys.Fs.read_text("/proc/40/cgroup")? == desktop
     }
 }
+
+test "Proton AMD supplement is explicit and uses its own compatibility prefix and caches" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/test/home")
+        let paths = runner_paths()
+        paths.state_root = "/test"
+        let session = runner_fixture("/test")
+        session.proton_amd_contrib = true
+        let launch = game_command(session, GameOptions { profiler: false }, paths)?
+        let common = "/test/home/.local/share/Steam/steamapps/common"
+        let root = "/test/sessions/$TEST_SID/runtime"
+        assert launch.argv.contains("$root/Proton 11.0/proton")
+        assert launch.env.get("STEAM_COMPAT_TOOL_PATHS")? == "$root/Proton 11.0:$common/SteamLinuxRuntime_4"
+        assert launch.env.get("STEAM_COMPAT_DATA_PATH")? == "$root/prefix"
+        assert launch.env.get("PRESSURE_VESSEL_FILESYSTEMS_RW")? == "/test"
+        for key in ["DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH", "__GL_SHADER_DISK_CACHE_PATH",
+                    "XDG_CACHE_HOME", "PRESSURE_VESSEL_VARIABLE_DIR"] {
+            assert launch.env.get(key)?.starts_with("$root/cache")
+        }
+        let stored = std.json.decode<SessionInfo>(std.json.encode(session))?
+        assert stored.proton_amd_contrib
+        assert proton_paths(paths, stored).state_root == root
+        assert proton_paths(paths, runner_fixture("/test")).state_root == paths.state_root
+    }
+}
+
+test "Proton AMD diagnostics keep the Linux runtime choice out of FX and FPS comparisons" {
+    let args = "sweep --build stock --locations desert_center --proton-amd-contrib"
+    assert parse_command("session start --proton-amd-contrib".split(" "))? is .Session { proton_amd_contrib: true, .. }
+    assert parse_command("$args --profile-only".split(" "))? is .Sweep { proton_amd_contrib: true, .. }
+    for line in ["session stop --proton-amd-contrib", "session status --proton-amd-contrib", args.clone()] {
+        let bad: Option<DevCommand> = try parse_command(line.split(" "))
+        assert bad.is_none()
+    }
+    assert (try fx_request("fx $args --profile-only".split(" "))).is_err()
+}
+
+test "Proton staging selects a regular component and never edits installed packages" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { steam: "$root/steam" }
+        let common = "${paths.steam}/steamapps/common"
+        let stable = "$common/Proton 11.0"
+        let contrib = "contrib/amdxcffx64.dll"
+        let fallback = "$common/Proton - Experimental/$contrib"
+        fixture_file("$stable/proton", "stable launcher")?
+        fixture_file("$common/Proton - Experimental/proton", "experimental launcher")?
+        assert (try proton_contrib_source(paths)).is_err()
+        fixture_file(fallback, "")?
+        assert (try proton_contrib_source(paths)).is_err()
+        fixture_file(fallback, "experimental component")?
+        make_dirs("$root/staging")?
+        let staged = "$root/staging/Proton 11.0"
+        let hash = stage_proton_contrib(paths, "$root/staging")?
+        assert hash == text_digest("experimental component")
+        assert digest_file("$staged/$contrib")? == hash
+        assert std.sys.Fs.read_text("$staged/proton")? == "stable launcher"
+        assert !std.sys.Fs.exists("$stable/$contrib")?
+        assert (try stage_proton_contrib(paths, "$root/staging")).is_err()
+        make_dirs("$stable/contrib")?
+        host_symlink(fallback, "$stable/$contrib")?
+        assert (try proton_contrib_source(paths)).is_err()
+        std.sys.Fs.remove("$stable/$contrib")?
+        fixture_file("$stable/$contrib", "stable component")?
+        assert proton_contrib_source(paths)? == "$stable/$contrib"
+        make_dirs("$root/retry")?
+        assert stage_proton_contrib(paths, "$root/retry")? == text_digest("stable component")
+        assert digest_file(fallback)? == hash
+    }
+}
+
+test "Proton staging evidence matches the command, backend and diagnostic plan" {
+    let json = r#"{"phase_timing":{"plan":{"proton_amd_contrib":true}},"profile_only":true,"fps_comparable":false,"results":[],"proton_amd_sha256":"HASH"}"#
+    let valid = json.replace("HASH", text_digest("fixture"))
+    let doc = std.json.Value.parse(valid)?
+    verify_proton_sweep(doc, true, "linux-nvidia")?
+    verify_proton_sweep(std.json.Value.parse("{}")?, false, "linux-nvidia")?
+    assert (try verify_proton_sweep(doc, false, "linux-nvidia")).is_err()
+    assert (try verify_proton_sweep(doc, true, "fx-steamos")).is_err()
+    for bad in [json.clone(), valid.replace("true", "false"), valid.replace("false", "true"),
+                valid.replace("proton_amd_sha256", "missing"), valid.replace("[]", "[{}]"), "{}"] {
+        assert (try verify_proton_sweep(std.json.Value.parse(bad)?, true, "linux-nvidia")).is_err()
+    }
+}

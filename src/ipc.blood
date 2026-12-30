@@ -300,39 +300,94 @@ pub fn CompanionClient.warp_to(c: CompanionClient, phase_group: Option<i64>, sub
     let _ = c.request("warp", move w, end)?
     if transporter_id != .None {
         ipc_pause(end, "fast travel fade", 2500000000)?
-        return c._settle(end, 20, .None)?
+        return settle_companion(c, end, 20, .None)?
     }
-    c._settle(end, 20, phase_group)?
+    settle_companion(c, end, 20, phase_group, subphase)?
 }
 
-pub fn CompanionClient.wait_ready(c: CompanionClient, timeout_s: f64 = 30.0, settle_frames: i64 = 30)
-    -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
-    c._settle(ipc_deadline(timeout_s)?, settle_frames, .None)?
+pub fn CompanionClient.wait_ready(c: CompanionClient, timeout_s: f64 = 30.0, settle_frames: i64 = 30,
+    camera: Option<LocationSpec> = .None) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let end = ipc_deadline(timeout_s)?
+    if camera is .Some(spec) {
+        return settle_companion(c, end, settle_frames, spec.phase_group, spec.subphase, camera)?
+    }
+    settle_companion(c, end, settle_frames, .None)?
 }
 
-priv fn CompanionClient._settle(c: CompanionClient, end: u64, frames: i64, phase: Option<i64>)
+// A phase group can contain many restart points. Require exact identity
+// for named jumps. The raw phase_pending word can stay 1 during gameplay.
+priv fn destination_ready(state: std.json.Value, phase: Option<i64>, name: Option<str>) -> bool {
+    if !ipc_truth(state.get("in_gameplay") ?? .Null) || ipc_truth(state.get("is_loading") ?? .Null) ||
+       ipc_truth(state.get("is_fading") ?? .Null) { return false }
+    if phase.is_some() && (state.get("phase_group") ?? .Null).as_i64() != phase { return false }
+    name.is_none() || (state.get("subphase") ?? .Null).as_str() == name
+}
+
+// Limit guest diagnostics to a numeric pair, without echoing engine strings.
+priv fn observed_phase(state: std.json.Value) -> str {
+    let .Some(group) = (state.get("phase_group") ?? .Null).as_i64() else { return "" }
+    let .Some(name) = (state.get("subphase") ?? .Null).as_str() else { return "" }
+    " observed $group ${std.hash.crc32(name)}"
+}
+
+// The camera commit can trail simulation by several ticks after a jump.
+// A lock acknowledgement alone does not establish the rendered view.
+priv fn camera_wait_reason(state: std.json.Value, spec: LocationSpec) -> str {
+    let pose = scene_snapshot(state).pose
+    let .Some(eye) = pose.camera_eye else { return "camera eye" }
+    let .Some(target) = pose.camera_target else { return "camera target" }
+    let .Some(up) = pose.camera_up else { return "camera up" }
+    let .Some(base_eye) = spec.camera_eye else { return "camera eye" }
+    let .Some(base_target) = spec.camera_target else { return "camera target" }
+    let .Some(base_up) = spec.camera_up else { return "camera up" }
+    if spec.camera_fov is .Some(fov) {
+        let .Some(actual) = pose.camera_fov_deg else { return "camera FOV" }
+        if std.f64.abs(fov - actual) > 0.05 { return "camera FOV" }
+    }
+    if pose.camera_locked != .Some(true) || pose.camera_motion != .Some("still") { return "camera lock" }
+    if !camera_matches("still", eye, target, base_eye, base_target) { return "camera path" }
+    if vec3_dist(up, base_up) > CAMERA_EPS { return "camera up" }
+    ""
+}
+
+priv fn settle_companion(c: CompanionClient, end: u64, frames: i64, phase: Option<i64>,
+    name: Option<str> = .None, camera: Option<LocationSpec> = .None)
     -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let stable = 0i64
-    let last = std.json.Value.Null
+    let last: Option<u64> = .None
+    let reason = "stable gameplay"
     loop {
-        let state = c.request("state", ipc_command("state"), end)?
-        let ready = ipc_truth(state.get("in_gameplay") ?? .Null) &&
-            !ipc_truth(state.get("is_loading") ?? .Null) && !ipc_truth(state.get("is_fading") ?? .Null)
-        if phase is .Some(expected) {
-            if state.get_view("phase_group") is .Some(actual) { ready = ready && actual.as_i64() == .Some(expected) }
+        let state = c.request("state", ipc_command("state"), end) catch {
+            e => {
+                if e.kind == "TimeoutError" { fail timeout_err("Timed out waiting for $reason") }
+                fail e
+            },
         }
-        let frame = state.get("frame") ?? .Null
-        if !ready {
+        let ready = destination_ready(state, phase, name)
+        reason = "stable gameplay"
+        if !ready && destination_ready(state, .None, .None) { reason = "destination phase${observed_phase(state)}" }
+        if ready && camera is .Some(spec) {
+            let mismatch = camera_wait_reason(state, spec)
+            if !mismatch.is_empty() {
+                reason = move mismatch
+                ready = false
+            }
+        }
+        // Preserve the generic readiness check for older peers without a
+        // frame counter. A named destination or pose needs advancing ticks.
+        let frame = (state.get("frame") ?? .Null).as_u64()
+        if !ready || (frame.is_none() && (name.is_some() || camera.is_some())) {
             stable = 0
-            last = .Null
-        } else if frame.is_null() || frame != last {
+            last = .None
+        } else if frame.is_none() || frame != last {
+            if (frame ?? 0) < (last ?? 0) { stable = 0 }
             stable += 1
             if stable >= frames { return state }
-            last = move frame
+            last = frame
         }
         let fps = (state.get("fps") ?? .Null).as_f64() ?? 60.0
         let rate = if fps == 0.0 { 60.0 } else { std.num.clamp(fps, 10.0, 120.0) }
-        ipc_pause(end, "stable gameplay", (1.0e9 / rate).to_u64())?
+        ipc_pause(end, reason, (1.0e9 / rate).to_u64())?
     }
 }
 

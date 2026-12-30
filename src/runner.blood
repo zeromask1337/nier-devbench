@@ -233,6 +233,8 @@ pub struct SessionInfo {
     pub sink_module_id: Option<u64> = .None
     pub default_sink: Option<str> = .None
     pub prefix_ready: bool = false
+    pub proton_amd_contrib: bool = false
+    @std.Json(omit_empty) pub proton_amd_sha256: Option<str> = .None
     pub launcher_pid: Option<u64> = .None
     pub window_id: Option<u64> = .None
     pub gameplay_verified: Option<bool> = .None
@@ -346,13 +348,22 @@ priv fn renderer_key(key: str) -> bool {
     true
 }
 
+// Keep the supplemental component, prefix and caches inside the private
+// session directory. The regular session lock and evidence store still apply.
+priv fn proton_paths(paths: RunnerPaths, session: SessionInfo) -> RunnerPaths {
+    let runtime = paths.clone()
+    if session.proton_amd_contrib { runtime.state_root = "${paths.state_root}/sessions/${session.id}/runtime" }
+    runtime
+}
+
 pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) -> RunnerCommand
     needs { std.sys.Env } fails { DevError } {
     let work: view str = session.work_dir
     let logs: view str = session.log_dir
-    let state: view str = paths.state_root
+    let runtime_paths = proton_paths(paths, session)
+    let state: view str = runtime_paths.state_root
     let steam: view str = paths.steam
-    let proton = "$steam/steamapps/common/Proton 11.0"
+    let proton = if session.proton_amd_contrib { "$state/Proton 11.0" } else { "$steam/steamapps/common/Proton 11.0" }
     let runtime = "$steam/steamapps/common/SteamLinuxRuntime_4"
     let layers = "${paths.project}/layers"
     let save_parent = std.path.parent(paths.saves) ?? "."
@@ -369,7 +380,7 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
     env.insert("STEAM_COMPAT_INSTALL_PATH", work.to_owned())
     env.insert("STEAM_COMPAT_LIBRARY_PATHS", "$steam/steamapps")
     env.insert("STEAM_COMPAT_TOOL_PATHS", "$proton:$runtime")
-    env.insert("PRESSURE_VESSEL_FILESYSTEMS_RW", state.to_owned())
+    env.insert("PRESSURE_VESSEL_FILESYSTEMS_RW", paths.state_root.clone())
     env.insert("PRESSURE_VESSEL_FILESYSTEMS_RO", "${paths.game}:${paths.lab}:$layers:$save_parent")
     env.insert("PRESSURE_VESSEL_VARIABLE_DIR", "$state/cache/vessel")
     env.insert("PROTON_LOG", "1")
@@ -988,6 +999,7 @@ pub enum CompanionChoice {
 }
 
 pub struct StartOptions {
+    pub proton_amd_contrib: bool = false
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
     pub cpu_segment_rows: Option<u64> = .None
@@ -1108,6 +1120,7 @@ priv fn new_session(build: str, opts: StartOptions, proxy: Option<str>, paths: R
     let fx = paths.backend == .Fx
     SessionInfo { backend: backend_name(paths.backend), id: id.clone(), build: build.clone(), work_dir: "$root/game", log_dir, prof_dir,
         ipc_port: opts.ipc_port, sink: if fx { "" } else { "devbench-null_$id" },
+        proton_amd_contrib: opts.proton_amd_contrib,
         highfps: !fx && (opts.highfps ?? (build != "stock")),
         profile: fx || opts.profile || opts.capture, capture: opts.capture, companion: proxy.clone(),
         vvl: opts.vvl || (opts.syncval ?? false) }
@@ -1173,7 +1186,9 @@ priv fn remove_session_files(session: SessionInfo, paths: RunnerPaths) needs { s
     let sessions = "${paths.state_root}/sessions"
     let root = "$sessions/${session.id}"
     if !safe_absolute(root)? { fail runtime_err("Unsafe session cleanup path") }
-    if paths.backend == .Nvidia && session.prefix_ready { discard_saves(paths)? }
+    if paths.backend == .Nvidia && session.prefix_ready {
+        discard_saves(proton_paths(paths, session))?
+    }
     remove_runner_tree(root)?
     if host_stat("$sessions/active.json")?.exists != 0 {
         std.sys.Fs.remove("$sessions/active.json") catch { e => fail io_to_dev(e) }
@@ -1217,6 +1232,10 @@ pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31"
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
     if manager.paths.backend != SessionRuntime.backend() { fail runtime_err("Session backend mismatch") }
     if opts.ipc_port < 1 || opts.ipc_port > 65535 || opts.retries < 0 { fail value_err("Invalid IPC port or retry count") }
+    if opts.proton_amd_contrib {
+        if manager.paths.backend != .Nvidia { fail value_err("The Proton AMD component requires the Linux NVIDIA backend") }
+        let _ = proton_contrib_source(manager.paths)?
+    }
     let source = resolve_build(build, manager.paths)?
     let proxy = resolve_companion(opts.companion, manager.paths)?
     if proxy.is_none() && (opts.cpu_log || opts.cpu_profile || opts.cpu_slices) { fail value_err("CPU recording requires the companion DLL") }

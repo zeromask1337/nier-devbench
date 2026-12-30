@@ -153,7 +153,8 @@ pub fn catalog_path() -> str needs { std.sys.Fs, std.sys.Process } {
     CATALOG
 }
 
-pub fn load_locations(path: str = "") -> Map<str, LocationSpec> needs { std.sys.Fs, std.sys.Process } fails { DevError } {
+pub fn load_locations(path: str = "", include_warps: bool = false) -> Map<str, LocationSpec>
+    needs { std.sys.Fs, std.sys.Process } fails { DevError } {
     let src = std.sys.Fs.read_text(if path.is_empty() { catalog_path() } else { path.clone() }) catch {
         std.Malformed { .. } => fail value_err("Invalid UTF-8 catalog"),
         e => fail io_to_dev(e),
@@ -164,16 +165,22 @@ pub fn load_locations(path: str = "") -> Map<str, LocationSpec> needs { std.sys.
     let rows = doc.get_view("locations") ?? fail value_err(schema)
     if version.as_i64() != .Some(1) || !rows.is_array() || rows.len() == 0 { fail value_err(schema) }
     let catalog = Map.new<str, LocationSpec>()
-    for i in 0..rows.len() {
-        let row = rows.at_view(i) ?? fail value_err(schema)
-        let spec = LocationSpec.from_dict(row)?
-        if catalog.contains(spec.id) { fail value_err("Duplicate location ${spec.id}") }
-        catalog.insert(spec.id.clone(), move spec)
+    // Keep diagnostic restarts out of all benchmark plans and comparisons.
+    for section in ["locations", "warp_only"] {
+        if section == "warp_only" && !include_warps { break }
+        let .Some(entries) = doc.get_view(section) else { continue }
+        if !entries.is_array() { fail value_err(schema) }
+        for i in 0..entries.len() {
+            let spec = LocationSpec.from_dict(entries.at_view(i) ?? fail value_err(schema))?
+            if catalog.contains(spec.id) { fail value_err("Duplicate location ${spec.id}") }
+            if section == "warp_only" && spec.verified { fail value_err("A diagnostic warp cannot be a benchmark location") }
+            catalog.insert(spec.id.clone(), move spec)
+        }
     }
     catalog
 }
 
 pub fn get_location(id: str, path: str = "") -> LocationSpec needs { std.sys.Fs, std.sys.Process } fails { DevError } {
-    let catalog = load_locations(path)?
+    let catalog = load_locations(path, true)?
     catalog.remove(id) ?? fail err("KeyError", id)
 }

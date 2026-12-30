@@ -458,14 +458,7 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
             env.insert("NVR_TEST_SPIRV_REPLAY_SHA256", std.text.join(selection.hashes, ","))
         }
         let result = nvr_suite(src, work, mut env, paths)?
-        if replay is .Some(selection) {
-            let lines = result.split("\n")
-            for hash in selection.hashes {
-                if !lines.contains("PASS SPIR-V replay $hash") {
-                    fail runtime_err("Missing SPIR-V replay evidence for $hash")
-                }
-            }
-        }
+        if replay is .Some(selection) { check_replay_output(selection, result)? }
         if gpu {
             result.push(checked_run(runner_command(["./tests/gpu.sh"], work, env))?)
             result.push("\nPASS synthetic Vulkan GPU tests")

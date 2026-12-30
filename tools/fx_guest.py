@@ -70,6 +70,9 @@ if run.returncode or len(ids) != 1:
         "Expected title", "No matching FX", "FX Steam", "Missing FX", "Cannot acquire", "FX guard",
         "Missing or unsafe evidence", "Invalid FX telemetry", "Expected 1440p", "GPU gate rejected",
         "Incomplete GPU profile", "Incomplete diagnostic profile", "Timed out waiting for stable gameplay",
+        "Timed out waiting for destination phase", "Expected destination phase", "Timed out waiting for camera lock",
+        "Timed out waiting for camera path", "Timed out waiting for camera FOV",
+        "Timed out waiting for camera up", "Timed out waiting for camera eye", "Timed out waiting for camera target",
         "Timed out waiting for", "Companion closed",
         "stabilize: arrival pending after phase mismatch", "stabilize: arrival pending after phase match",
         "stabilize: arrival pending after travel", "stabilize: arrival pending without phase data",
@@ -81,6 +84,18 @@ if run.returncode or len(ids) != 1:
         "Expected", "Missing", "FX", "Cannot", "Invalid", "Unsafe", "Failed", "No ",
     )
     reason = next((label.strip() for label in labels if "devbench: " + label in run.stderr), None)
+    if reason in {"stabilize: arrival pending after phase mismatch", "Timed out waiting for destination phase",
+                  "Expected destination phase"}:
+        # Only the four gameplay groups and a bounded unsigned hash may
+        # leave the guest. The raw subphase and location never do.
+        where = "" if reason.startswith("Timed out") else r" at [a-z0-9_]{1,64}"
+        observed = re.findall(
+            rf"^devbench: {re.escape(reason)}{where} "
+            r"observed (256|512|768|1024) (0|[1-9][0-9]{0,9})$", run.stderr, re.M)
+        if len(observed) == 1:
+            group, phase_hash = map(int, observed[0])
+            if phase_hash <= 0xffffffff:
+                reason = f"phase mismatch group {group} hash {phase_hash}"
     if "devbench: cpu_stop:" in run.stderr:
         reason = "CPU stop failed"
     if not reason:

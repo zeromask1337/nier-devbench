@@ -79,7 +79,7 @@
       "name": "Desert: Center",
       "zone": "Desert",
       "phase_group": 256,
-      "subphase": "51_AB_MainDesert",
+      "subphase": "52_AB_Danchi_Haikyo",
       "transporter_id": null,
       "player_pos": [-596.89984, 0.61724365, -218.43243],
       "player_rot_y": -2.2415261,
@@ -184,6 +184,28 @@
       "motion_presets": ["still", "orbit360", "pan_lr"],
       "bottleneck_notes": "Monochrome interior lighting, post-processing, and low-geometry CPU-bound ceiling.",
       "verified": true,
+      "fallback_method": "phase_jump"
+    }
+  ],
+  "warp_only": [
+    {
+      "id": "tower_9s",
+      "name": "Tower 9S encounter",
+      "zone": "Tower",
+      "phase_group": 768,
+      "subphase": "277_CD_Tower_2Bbtl_9S",
+      "transporter_id": null,
+      "player_pos": null,
+      "player_rot_y": null,
+      "camera_eye": null,
+      "camera_target": null,
+      "camera_up": null,
+      "camera_fov": null,
+      "motion_presets": [],
+      "bottleneck_notes": "Observe the engine's enemy stop bit at the native spawn. No reference camera or quiet benchmark pose.",
+      "verified": false,
+      "combat_free": false,
+      "stabilize": false,
       "fallback_method": "phase_jump"
     }
   ]

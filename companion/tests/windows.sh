@@ -18,19 +18,19 @@ cp check.exe "$scratch"
 cp xinput1_4.dll "$scratch/devbench-test.dll"
 cd "$scratch"
 "${clean[@]}" timeout 75 "$wine" ./check.exe
-# Check every tick and the second header, including the default rollover.
+# Check every tick, all four headers and the exact rotation boundaries.
 awk -F, '
     FNR == 1 {
+        if (tick != segments * 80000) exit 1
+        ++segments
         if (NR == 1) header = $0
         if ($0 != header || $1 != "tick" || NF != 22) exit 1
         next
     }
     { ++tick }
     NF != 22 || $1 != tick || $2 != tick * 10 || $3 != 1 || $4 != 5 { exit 1 }
-    FILENAME == "cpu.csv" && tick > 80000 { exit 1 }
-    FILENAME == "cpu.csv.1" && tick != 80001 { exit 1 }
-    END { if (tick != 80001 || NR != 80003) exit 1 }
-' cpu.csv cpu.csv.1
-[[ ! -e cpu.csv.2 ]]
+    END { if (tick != 250001 || segments != 4 || NR != 250005) exit 1 }
+' cpu.csv cpu.csv.1 cpu.csv.2 cpu.csv.3
+[[ ! -e cpu.csv.4 ]]
 echo "Windows companion callbacks and DLL load passed"
-echo "Windows CPU writer verified 80,001 rows and the default rotation boundary"
+echo "Windows CPU writer verified 250,001 rows across four segments"

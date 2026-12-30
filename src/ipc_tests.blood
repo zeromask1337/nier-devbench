@@ -117,7 +117,7 @@ test "ipc profiler publication, capture and timeout cleanup" {
 }
 
 priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 = 0,
-    stop_command: str = "", pin_reply: str = "") -> Vec<std.json.Value>
+    stop_command: str = "", pin_reply: str = "", camera: Option<LocationSpec> = .None) -> Vec<std.json.Value>
     needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let requests = Vec.new<std.json.Value>()
     let states = 0i64
@@ -148,15 +148,41 @@ priv fn serve_companion(listener: std.os.Fd, pending: u64 = 0, stop_after: u64 =
         let response = match cmd {
             "state" => {
                 states += 1
-                match states {
-                    1 => r#"{"is_loading":true}"#,
-                    2 => r#"{"is_fading":true}"#,
-                    3 => r#"{"in_gameplay":true}"#,
-                    4 => r#"{"in_gameplay":true,"phase_group":100}"#,
-                    _ => {
-                        let frame = std.num.max(6i64, states)
-                        "{\"in_gameplay\":true,\"phase_group\":200,\"frame\":$frame,\"fps\":120}"
-                    },
+                if camera is .Some(spec) {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_i64("frame", states)
+                    w.field_i64("camera_commits", states)
+                    w.field_f64("fps", 120.0)
+                    w.field_bool("in_gameplay", true)
+                    w.field_opt("phase_group", spec.phase_group)
+                    w.field_opt("subphase", spec.subphase)
+                    w.field_bool("camera_locked", true)
+                    w.field_str("camera_motion", "still")
+                    ipc_vec(mut w, "camera_eye", spec.camera_eye ?? fail runtime_err("Missing test pose"))?
+                    ipc_vec(mut w, "camera_target", spec.camera_target ?? fail runtime_err("Missing test pose"))?
+                    ipc_vec(mut w, "camera_up", spec.camera_up ?? fail runtime_err("Missing test pose"))?
+                    // The lock is visible two frames before its pose.
+                    if states == 2 || states == 3 { w.field_f64("camera_fov_deg", 10.0) }
+                    else { w.field_opt("camera_fov_deg", spec.camera_fov) }
+                    w.end_object()
+                    w.finish()
+                } else {
+                    match states {
+                        1 => r#"{"is_loading":true}"#,
+                        2 => r#"{"is_fading":true}"#,
+                        3 => r#"{"in_gameplay":true}"#,
+                        4 => r#"{"in_gameplay":true,"phase_group":100}"#,
+                        5 => r#"{"in_gameplay":true,"phase_group":200,"subphase":"other","frame":5}"#,
+                        6 => r#"{"in_gameplay":true,"phase_group":200,"subphase":"start"}"#,
+                        7 => r#"{"in_gameplay":true,"phase_group":200,"subphase":"start","frame":9}"#,
+                        8 => r#"{"in_gameplay":true,"phase_group":200,"subphase":"start","frame":8}"#,
+                        9 => r#"{"in_gameplay":true,"phase_group":200,"subphase":"start","frame":8}"#,
+                        _ => {
+                            let frame = states
+                            "{\"in_gameplay\":true,\"phase_group\":200,\"subphase\":\"start\",\"frame\":$frame,\"fps\":120}"
+                        },
+                    }
                 }
             },
             "camera_unlock" => {
@@ -267,7 +293,7 @@ priv fn exercise_companion(client: CompanionClient) needs { std.os.Libc, std.sys
     let _ = client.camera_get()?
     let warp = client.warp(200, "start")?
     assert (warp.get("phase_group") ?? .Null).as_i64() == .Some(200)
-    assert (warp.get("frame") ?? .Null).as_i64() == .Some(25)
+    assert (warp.get("frame") ?? .Null).as_i64() == .Some(28)
     let .Err(locked) = try client.camera_unlock() else { fail runtime_err("Expected lock error") }
     assert locked.message.contains("locked")
     let .Err(timeout) = try client.wait_ready(0.01, 30) else { fail runtime_err("Expected timeout") }
@@ -285,7 +311,7 @@ test "ipc loopback round trip, settling and absolute deadline" {
             let run = try exercise_companion(client)
             let seen = std.tasks.Task.join(move server)?
             run?
-            assert seen.len() == 32
+            assert seen.len() == 35
             assert seen[0].get("cmd")?.as_str() == .Some("ping")
             assert seen[4].get("cmd")?.as_str() == .Some("camera_set")
             let up = seen[4].get("up")?

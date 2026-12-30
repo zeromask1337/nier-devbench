@@ -131,7 +131,7 @@ priv fn fx_request(argv: Vec<str>) -> (Vec<str>, Option<str>, Vec<str>) fails { 
     }
     let cmd = parse_command(args) catch { _ => fail bad }
     let builds: Vec<str> = match cmd {
-        .Sweep { build, run, .. } if run.out.is_none() => [build.clone()],
+        .Sweep { build, run, proton_amd_contrib: false, .. } if run.out.is_none() => [build.clone()],
         .Abba { a, b, run, .. } if run.out.is_none() => [a.clone(), b.clone()],
         _ => fail bad,
     }

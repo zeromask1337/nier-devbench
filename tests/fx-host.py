@@ -43,7 +43,7 @@ class HostTest(unittest.TestCase):
                 stack.enter_context(patch(name, return_value=result))
             stack.enter_context(patch.dict("os.environ", {}))
             run = stack.enter_context(patch("subprocess.run"))
-            for detail, expected in [
+            failures = [
                 ("Unexpected CPU segment size", "Unexpected CPU segment size"),
                 ("Invalid or oversized CPU segment 9", "Invalid or oversized CPU segment"),
                 ("Enemy stop samples do not match", "Enemy stop samples"),
@@ -58,13 +58,33 @@ class HostTest(unittest.TestCase):
                 ("stabilize: controlled player unavailable", "stabilize: controlled player unavailable"),
                 ("stabilize: player in action 0xd3", "stabilize: player in action 0xd3"),
                 ("unrecognized", "unclassified failure"),
-            ]:
-                run.return_value = Mock(returncode=1, stderr=f"devbench: {detail} /private/path", stdout="private")
-                output = StringIO()
-                with self.assertRaises(SystemExit), redirect_stdout(output):
-                    runpy.run_path(str(script), run_name="__main__")
-                self.assertEqual(output.getvalue(), f"guest benchmark: {expected}\n")
-                self.assertRegex(output.getvalue().strip(), r"^guest [A-Za-z0-9 :]{1,60}$")
+            ]
+            cases = [(f"devbench: {detail} /private/path", expected) for detail, expected in failures]
+            label = "stabilize: arrival pending after phase mismatch"
+            prefix = f"devbench: {label} at desert_center observed "
+            cases.extend([
+                ("devbench: Timed out waiting for camera FOV /private", "Timed out waiting for camera FOV"),
+                ("devbench: Timed out waiting for destination phase observed 256 42", "phase mismatch group 256 hash 42"),
+                ("devbench: Expected destination phase at desert_center observed 512 8", "phase mismatch group 512 hash 8"),
+                ("devbench: Timed out waiting for destination phase observed 256 42 /private",
+                 "Timed out waiting for destination phase"),
+                (f"private\n{prefix}256 0\n", "phase mismatch group 256 hash 0"),
+                (prefix + "1024 4294967295", "phase mismatch group 1024 hash 4294967295"),
+                (prefix.replace("desert_center", "/private/path") + "256 123", label),
+                ("private " + prefix + "256 123", label),
+                (prefix + "256 123\n" + prefix + "512 456", label),
+            ])
+            for invalid in ["256 51_AB_MainDesert", "256 /private/path", "256 42 private", "256 42/path",
+                            "256 -1", "256 007", "256 ٠", "256 4294967296", "256 10000000000", "999 123"]:
+                cases.append((prefix + invalid, label))
+            for stderr, expected in cases:
+                with self.subTest(stderr=stderr):
+                    run.return_value = Mock(returncode=1, stderr=stderr, stdout="private")
+                    output = StringIO()
+                    with self.assertRaises(SystemExit), redirect_stdout(output):
+                        runpy.run_path(str(script), run_name="__main__")
+                    self.assertEqual(output.getvalue(), f"guest benchmark: {expected}\n")
+                    self.assertRegex(output.getvalue().strip(), r"^guest [A-Za-z0-9 :]{1,60}$")
 
     def test_teardown_failure_preserves_guest_label_and_hides_private_detail(self):
         machine = Mock(share=self.root)
