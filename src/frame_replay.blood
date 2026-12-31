@@ -176,3 +176,87 @@ priv fn play_frames(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan,
         }
     }
 }
+
+// These are historical fingerprints. A later installation of the tool
+// need not contain the same binaries to verify an archived recording.
+priv fn frame_tools(project: str, record: bool) -> Map<str, str> needs { std.sys.Fs } fails { DevError } {
+    let tools = Map.new<str, str>()
+    let dir = "$project/replay/build"
+    tools.insert("d3d11.dll", digest_file("$dir/d3d11.dll")?)
+    if record { tools.insert("dxgi.dll", digest_file("$dir/dxgi.dll")?) }
+    tools
+}
+
+priv fn check_frame_summary(doc: std.json.Value, command: CommandRecord, file: str, paths: RunnerPaths)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let mode = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
+    let bad = value_err("Inconsistent D3D11 frame evidence")
+    let capture = report_field(mode, "record_frames").as_bool() ?? false
+    let replay = report_get(mode, "replay_frames", "")
+    let recording = comparison_recording(doc)?
+    let streams = Set.new<str>()
+    for path in command.artifacts.keys_view() {
+        if path.ends_with(".ndb") { let _ = streams.insert(path.clone()) }
+    }
+    let has_request = command.argv.contains("--record-frames") || command.argv.contains("--replay-frames") ||
+        command.argv.find_index { arg => arg.starts_with("--replay-frames=") }.is_some()
+    if !has_request && !capture && replay.is_empty() && recording.is_empty() && streams.is_empty() &&
+        command.frame_tools.is_empty() && doc.get_view("recorded_frames").is_none() { return }
+    let cmd = parse_command(command.argv) catch { _ => fail bad }
+    let (requested, id, only) = match cmd {
+        .Sweep { timing, profile_only, .. } => (timing.record_frames, timing.replay_frames ?? "", profile_only),
+        .Abba { timing, .. } => (timing.record_frames, timing.replay_frames ?? "", false),
+        _ => fail bad,
+    }
+    if command.identity.backend != "linux-nvidia" || capture != requested || capture != only ||
+        replay != recording || replay != id || capture != replay.is_empty() ||
+        streams.is_empty() { fail bad }
+    if !command.frame_tools.is_empty() {
+        if command.frame_tools.len() != (if capture { 2u64 } else { 1u64 }) ||
+            !is_hex64(command.frame_tools.get("d3d11.dll") ?? "") ||
+            (capture && !is_hex64(command.frame_tools.get("dxgi.dll") ?? "")) { fail bad }
+    }
+    let parent = std.path.parent(file) ?? fail bad
+    if capture {
+        let keys = doc.get_view("recorded_frames") ?? fail bad
+        let rows = doc.get_view("diagnostics") ?? fail bad
+        if keys.len() != rows.len() || rows.len() != streams.len() ||
+            report_field(doc, "profile_only").as_bool() != .Some(true) ||
+            report_field(doc, "fps_comparable").as_bool() != .Some(false) ||
+            report_field(doc, "results").len() != 0 { fail bad }
+        let seen = Set.new<str>()
+        for i in 0..rows.len() {
+            let row = rows.at_view(i) ?? fail bad
+            let key = frame_key(report_get(row, "location", ""), report_get(row, "motion", ""))?
+            if !seen.insert(key.clone()) || (keys.at_view(i) ?? fail bad).as_str() != .Some(key.clone()) ||
+                !streams.contains("$parent/$key.ndb") || !command.artifacts.contains_str("$parent/$key.reference.png") { fail bad }
+        }
+        return
+    }
+    // A replay must bind the actual bytes of its parent. Read the immutable
+    // receipt by digest without recursively following arbitrary parent links.
+    let origin = read_record(recording, paths)?
+    if origin.exit_code != 0 || origin.version != 1 || origin.controller.is_some() { fail bad }
+    check_platform(origin.identity, command.identity)?
+    let parsed = parse_command(origin.argv) catch { _ => fail bad }
+    let .Sweep { timing, profile_only, .. } = parsed else { fail bad }
+    if !profile_only || !timing.record_frames || timing.replay_frames.is_some() { fail bad }
+    let source = ""
+    for path in origin.artifacts.keys_view() {
+        if path.ends_with("/summary.json") {
+            if !source.is_empty() { fail bad }
+            source = std.path.parent(path) ?? fail bad
+        }
+    }
+    if source.is_empty() || !source.starts_with("${paths.state_root}/") { fail bad }
+    for path in command.artifacts.keys_view() {
+        if path.ends_with(".ndb") && command.artifacts.get_view(path) != origin.artifacts.get_view(path) { fail bad }
+    }
+    let rows = doc.get_view("results") ?? fail bad
+    if rows.len() == 0 || doc.get_view("recorded_frames").is_some() { fail bad }
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail bad
+        let key = frame_key(report_get(row, "location", ""), report_get(row, "motion", ""))?
+        if !streams.contains("$source/$key.ndb") { fail bad }
+    }
+}

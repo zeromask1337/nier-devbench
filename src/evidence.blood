@@ -33,6 +33,7 @@ priv struct CommandRecord {
     stage_sha256: str = ""
     @std.Json(omit_empty) controller: Option<FxController> = .None
     @std.Json(omit_empty) host_telemetry: Option<str> = .None
+    @std.Json(omit_empty) frame_tools: Map<str, str> = Map.new()
     artifacts: Map<str, str> = Map.new()
     output_sha256: str = ""
 }
@@ -188,6 +189,7 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
                 if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
                 let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary_platform(doc)?, record.identity)?
+                check_frame_summary(doc, record, file, paths)?
                 verify_proton_sweep(doc, supplemental, record.identity.backend)?
                 verify_fx_ao(doc, sweep)?
                 if cpu {
@@ -296,6 +298,7 @@ priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> Com
     }
     match cmd {
         .Sweep { timing, .. } | .Abba { timing, .. } if timing.record_frames || timing.replay_frames.is_some() => {
+            record.frame_tools = frame_tools(paths.project, timing.record_frames)?
             if timing.replay_frames is .Some(id) {
                 let capture = frame_recording(id, paths)?
                 for file in capture.artifacts.keys_view() {
@@ -501,6 +504,13 @@ priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Resul
         }
         for stage in record.stages {
             if stage_record(stage.name, paths)? != stage { fail runtime_err("FX layer changed during execution") }
+        }
+    }
+    if result.is_ok() && !record.frame_tools.is_empty() {
+        let recording = record.frame_tools.contains_str("dxgi.dll")
+        let current = frame_tools(paths.project, recording)?
+        for name in record.frame_tools.keys_view() {
+            if current.get_view(name) != record.frame_tools.get_view(name) { fail runtime_err("Frame proxy changed during run") }
         }
     }
     let output: view str = match result {
