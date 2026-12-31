@@ -154,6 +154,10 @@ int main() {
     auto pin = parse(R"({"cmd":"stabilize","enabled":true,"pos":[1,2,3]})");
     assert(pin.command == Command::Stabilize && pin.pinPlayer && pin.hasPosition && !pin.hasYaw);
     assert(!parse(R"({"cmd":"stabilize","enabled":false})").pinPlayer);
+    assert(!pin.freezeEnemies);
+    assert(parse(R"({"cmd":"stabilize","enabled":true,"freeze_enemies":true})").freezeEnemies);
+    assert(!parse(R"({"cmd":"stabilize","enabled":true,"pin_player":false,"freeze_enemies":true})").freezeEnemies);
+    assert(!parse(R"({"cmd":"stabilize","enabled":false,"freeze_enemies":true})").freezeEnemies);
     parse(R"({"cmd":"ping","c\u006dd":"ping"})", "duplicate field");
     parse(R"({"cmd":"ping","x":1,"x":1})", "duplicate field");
     parse(R"({"cmd":"ping"}!)", "trailing JSON");

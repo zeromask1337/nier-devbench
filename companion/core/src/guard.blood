@@ -154,6 +154,7 @@ priv fn Peers.stable(p: Peers, iterator: u64) -> bool needs { Win, std.Unsafe } 
 priv fn inside_phase_patch(image: u64, rip: u64) -> bool {
     if rip < image { return false }
     let rva = rip - image
+    if rva > HOLD_SITE && rva < HOLD_SITE + 10 { return true }
     for i in FIRST_PHASE..HOOK_COUNT {
         let at = hook_site(i)
         if rva > at && rva < at + hook_width(i) { return true }
@@ -234,6 +235,8 @@ priv const STUB_SIZE: u64 = 48
 priv struct Hooks {
     page: u64 = 0
     count: u64 = 2
+    hold: bool = false
+    hold_call: [u8; 10] = [0u8; 10]
     changed: [[u8; 7]; 31] = [[0u8; 7]; 31]
 }
 
@@ -370,8 +373,8 @@ priv fn encode_call(addr: u64, page: u64, target: u64, i: u64, mut next: [u8; 7]
 priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { Win, std.Unsafe } {
     // A depth copy and several flush calls share the same page. Make
     // every distinct page writable once, before changing any instruction.
-    let pages = [0u64; 31]
-    let prior = [0u32; 31]
+    let pages = [0u64; 32]
+    let prior = [0u32; 32]
     let writable = 0u64
     let checked = 0u64
     for i in 0..hooks.count {
@@ -391,7 +394,23 @@ priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { W
         checked += 1
     }
     let ready = checked == hooks.count
+    if ready && hooks.hold {
+        // This site occupies its own page, disjoint from all other hooks.
+        let expected = if install { HOLD_ORIGINAL } else { hooks.hold_call }
+        let addr = image + HOLD_SITE
+        let page = addr - addr % 4096
+        if !equal_bytes(addr, expected) || Win.protect(page, 4096, 4, mut prior[writable]) == 0 {
+            ready = false
+        } else {
+            pages[writable] = page
+            writable += 1
+        }
+    }
     if ready {
+        if hooks.hold {
+            let code = if install { hooks.hold_call } else { HOLD_ORIGINAL }
+            for j in 0..code.len() { store(image + HOLD_SITE + j, code[j]) }
+        }
         for i in 0..hooks.count {
             let replacement = if install { hooks.changed[i] } else { original_call(i) }
             for j in 0..hook_width(i) { store(image + hook_site(i) + j, replacement[j]) }
@@ -415,15 +434,16 @@ priv fn install_checked(image: u64, size: u64, h: Hooks) -> bool needs { Win, st
         return false
     }
     let peers = Peers{}
-    if !peers.pause(h.count != 2) { peers.close(); return false }
+    if !peers.pause(h.count != 2 || h.hold) { peers.close(); return false }
     let site = mismatch(image, size)
-    let ok = site == 0 && (h.count == 2 || cpu_signatures(image, size)) && replace_calls(image, h, true)
+    let ok = site == 0 && (h.count == 2 || cpu_signatures(image, size))
+        && (!h.hold || hold_signatures(image, size)) && replace_calls(image, h, true)
     peers.close()
     if site != 0 { log_mismatch(site) }
     ok
 }
 
-priv fn install_hooks(size: u64, profile: bool) -> bool needs { Win, std.Unsafe } {
+priv fn install_hooks(size: u64, profile: bool, hold: bool) -> bool needs { Win, std.Unsafe } {
     let image = base()
     if profile {
         // Resolve before pausing peers. Under suspension only compare
@@ -435,7 +455,16 @@ priv fn install_hooks(size: u64, profile: bool) -> bool needs { Win, std.Unsafe 
     }
     let page = reserve_near(image, size)
     if page == 0 { return false }
-    let hooks = Hooks { page, count: if profile { HOOK_COUNT } else { 2 } }
+    let hooks = Hooks { page, hold, count: if profile { HOOK_COUNT } else { 2 } }
+    if hold {
+        let stub = [0u8; 48]
+        if !hold_signatures(image, size) ||
+            !encode_hold(image, page + HOLD_STUB, slot(HOLD_ENABLED), mut hooks.hold_call, mut stub) {
+            let _ = Win.release(page, 0, 0x8000)
+            return false
+        }
+        store(page + HOLD_STUB, stub)
+    }
     for i in 0..hooks.count {
         if i >= FIRST_RT {
             let j = i - FIRST_RT
@@ -476,7 +505,7 @@ priv fn detach(terminating: bool) needs { Win, std.Unsafe } {
     // The DLL is pinned before installation. At process termination the OS
     // already stopped peers. Never free a stub a live peer may be executing.
     let peers = Peers{}
-    if !terminating && !peers.pause(hooks.count != 2) { peers.close(); return }
+    if !terminating && !peers.pause(hooks.count != 2 || hooks.hold) { peers.close(); return }
     let restored = replace_calls(base(), hooks, false)
     peers.close()
     if terminating && restored {

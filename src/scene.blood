@@ -7,6 +7,7 @@ priv struct Stabilization {
     command_supported: Option<bool> = .None
     stabilized: Option<bool> = .None
     enemy_ai_frozen: Option<bool> = .None
+    @std.Json(omit_empty) enemy_hold_since: Option<u64> = .None
 }
 
 priv fn stabilization_reply(reply: Option<std.json.Value>) -> Stabilization {
@@ -15,6 +16,7 @@ priv fn stabilization_reply(reply: Option<std.json.Value>) -> Stabilization {
         command_supported: .Some(true),
         stabilized: (s.get("stabilized") ?? .Null).as_bool(),
         enemy_ai_frozen: (s.get("enemy_ai_frozen") ?? .Null).as_bool(),
+        enemy_hold_since: (s.get("enemy_hold_since") ?? .Null).as_u64(),
     }
 }
 
@@ -55,6 +57,9 @@ priv struct SceneSnapshot {
     has_player: Option<bool>
     stabilized: Option<bool>
     enemy_ai_frozen: Option<bool>
+    @std.Json(omit_empty) enemy_hold_since: Option<u64> = .None
+    @std.Json(omit_empty) enemy_hold_blocked: Option<u64> = .None
+    @std.Json(omit_empty) enemy_hold_ticks: Option<u64> = .None
 }
 
 priv fn scene_snapshot(s: std.json.Value) -> SceneSnapshot {
@@ -71,6 +76,8 @@ priv fn scene_snapshot(s: std.json.Value) -> SceneSnapshot {
         camera_motion: (s.get("camera_motion") ?? .Null).as_str(),
     }
     SceneSnapshot {
+        enemy_hold_blocked: (s.get("enemy_hold_blocked") ?? .Null).as_u64(),
+        enemy_hold_ticks: (s.get("enemy_hold_ticks") ?? .Null).as_u64(),
         pose, frame: (s.get("frame") ?? .Null).as_u64(),
         camera_commits: (s.get("camera_commits") ?? .Null).as_u64(),
         scene_state: (s.get("scene_state") ?? .Null).as_i64(),
@@ -82,6 +89,7 @@ priv fn scene_snapshot(s: std.json.Value) -> SceneSnapshot {
         has_player: (s.get("has_player") ?? .Null).as_bool(),
         stabilized: (s.get("stabilized") ?? .Null).as_bool(),
         enemy_ai_frozen: (s.get("enemy_ai_frozen") ?? .Null).as_bool(),
+        enemy_hold_since: (s.get("enemy_hold_since") ?? .Null).as_u64(),
     }
 }
 
@@ -205,6 +213,41 @@ priv fn check_snapshot(mut reasons: Vec<str>, side: str, s: SceneSnapshot, spec:
     check_pose(mut reasons, side, p, spec, mode)
 }
 
+// A newly armed pin cannot have suppressed any calls yet. Require a live
+// run of consecutive decisions before timing. A pin that was released or
+// replaced cannot satisfy this request, even if its camera stayed still.
+priv fn wait_for_enemy_hold(client: CompanionClient, pin: Stabilization)
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    if pin.stabilized != .Some(true) || pin.enemy_ai_frozen != .Some(false) || (pin.enemy_hold_since ?? 0) == 0 {
+        fail runtime_err("Companion did not arm enemy control")
+    }
+    let end = ipc_deadline(5.0)?
+    loop {
+        let s = scene_snapshot(client.state()?)
+        if s.stabilized != .Some(true) || s.enemy_hold_since != pin.enemy_hold_since {
+            fail runtime_err("Lost the pinned enemy control interval")
+        }
+        if s.enemy_ai_frozen == .Some(true) && (s.enemy_hold_ticks ?? 0) >= 6 && (s.enemy_hold_blocked ?? 0) >= 6 { return }
+        ipc_pause(end, "six consecutive enemy stop observations", 8000000)?
+    }
+}
+
+priv fn held_interval(pin: Stabilization, a: SceneSnapshot, b: SceneSnapshot) -> bool {
+    let .Some(since) = pin.enemy_hold_since else { return false }
+    let .Some(start) = a.frame else { return false }
+    let .Some(end) = b.frame else { return false }
+    let .Some(first) = a.enemy_hold_blocked else { return false }
+    let .Some(last) = b.enemy_hold_blocked else { return false }
+    let .Some(left) = a.enemy_hold_ticks else { return false }
+    let .Some(right) = b.enemy_hold_ticks else { return false }
+    since > 0 && pin.enemy_ai_frozen == .Some(false) &&
+        a.enemy_hold_since == pin.enemy_hold_since && b.enemy_hold_since == pin.enemy_hold_since &&
+        a.enemy_ai_frozen == .Some(true) && b.enemy_ai_frozen == .Some(true) &&
+        end > start && start >= since && left >= 6 && left <= start - since &&
+        right > left && right - left == end - start && first >= left &&
+        last > first && last - first >= end - start
+}
+
 priv fn scene_quality(spec: LocationSpec, mode: str, seconds: f64, pin: Stabilization, motion: std.json.Value,
     move before: SceneSnapshot, move after: SceneSnapshot) -> SceneQuality {
     let requested = pin.command_supported.is_some()
@@ -235,19 +278,22 @@ priv fn scene_quality(spec: LocationSpec, mode: str, seconds: f64, pin: Stabiliz
         if before.camera_commits is .Some(start) && after.camera_commits is .Some(end) && end <= start {
             reasons.push("camera_stale")
         }
-        if before.enemy_ai_frozen.is_none() || after.enemy_ai_frozen.is_none() ||
+        if pin.enemy_hold_since.is_some() {
+            frozen = held_interval(pin, before, after)
+            if !frozen { reasons.push("enemy_hold_incomplete") }
+        } else if before.enemy_ai_frozen.is_none() || after.enemy_ai_frozen.is_none() ||
            (pin.command_supported == .Some(true) && pin.enemy_ai_frozen.is_none()) {
             reasons.push("enemy_ai_unknown")
         } else if before.enemy_ai_frozen != after.enemy_ai_frozen ||
                   (pin.enemy_ai_frozen.is_some() && pin.enemy_ai_frozen != before.enemy_ai_frozen) {
             reasons.push("enemy_ai_mismatch")
         } else {
-            frozen = before.enemy_ai_frozen == .Some(true)
-            if !frozen && spec.combat_free != .Some(true) { reasons.push("enemy_ai_unfrozen") }
+            // A plain boolean from an older proxy carries no continuity proof.
+            if before.enemy_ai_frozen == .Some(true) { reasons.push("enemy_hold_unverified") }
+            if spec.combat_free != .Some(true) { reasons.push("enemy_ai_unfrozen") }
         }
     }
-    // A known ambush always disqualifies the view, even with a future
-    // positive AI-freeze reply.
+    // The behavior gate does not suppress scripted ambushes.
     if spec.combat_free.is_none() && !frozen { reasons.push("combat_unknown") }
     SceneQuality {
         comparable: reasons.is_empty(), reasons, combat_free: spec.combat_free,

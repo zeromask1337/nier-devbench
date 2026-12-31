@@ -146,6 +146,7 @@ priv struct Mutation {
     name: [u8; 32] = [0u8; 32]
     transporter: u32 = 0
     pin_player: u32 = 0
+    freeze_enemies: u32 = 0
     has_position: u32 = 0
     has_yaw: u32 = 0
     position: Vec3 = Vec3{}
@@ -255,6 +256,7 @@ priv fn arrival_ready(mut d: Destination, s: StateSnapshot) -> bool {
 
 @repr(C) @derive(Copy)
 priv struct Simulation {
+    hold: EnemyHold = EnemyHold{}
     player: PlayerPin = PlayerPin{}
     arrival: Destination = Destination{}
 }
@@ -325,6 +327,14 @@ priv fn tick(image: u64, scene: u64, start: i64, end: i64) needs { Engine, Win, 
     sample_scene(image, mut s)
     let sim = load<Simulation>(slot(SIMULATION))
     let failure = sim.step(image, scene, mut s, claimed, shared.command)
+    if load<u8>(slot(HOLD_INSTALLED)) != 0 {
+        let normal = load<u32>(image + RVA_SIMULATION_VETO) == 0 &&
+            enemy_stop_mask(load<u32>(image + RVA_SIMULATION_FLAGS), load<u32>(image + RVA_CAMERA_FLAGS)) == 0
+        advance_hold(mut sim.hold, s.stabilized != 0 && failure == 0, claimed, shared.command.freeze_enemies != 0,
+            s.ticks, load<u64>(slot(HOLD_COUNTER)), normal)
+        store(slot(HOLD_ENABLED), bit(sim.hold.since > 0).to_u32())
+        s.hold = sim.hold
+    }
     store(slot(SIMULATION), sim)
     Win.lock(slot(STATE_LOCK))
     // Preserve requests received during the engine calls.

@@ -30,6 +30,7 @@ priv fn submit(c: Mutation, mut result: StateSnapshot) -> u64 needs { Win, std.U
 
 priv fn mutation(req: Request, text: [u8], mut c: Mutation) -> u64 {
     c = Mutation { action: req.command, position: req.position, yaw: req.yaw, pin_player: req.pin_player,
+                   freeze_enemies: req.freeze_enemies,
                    has_position: req.has_position, has_yaw: req.has_yaw, transporter: req.transporter }
     if req.command == TRAVEL {
         if transporter(req.transporter) is .None { return c"invalid transporter index".as_ptr() }
@@ -86,6 +87,7 @@ priv fn telemetry(mut res: Response) needs { Win, std.Unsafe } {
         res.state.gameplay = 0
         res.state.has_player = 0
         res.state.stabilized = 0
+        res.state.hold = EnemyHold{}
         res.state.title_state = -1
         res.state.title_step = -1
         res.state.position = Vec3{}

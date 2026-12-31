@@ -60,7 +60,26 @@ test "scene separates command support, actor flags, unknown combat and known amb
     assert scene_flagged(fixture_scene_quality(spec, a, b, "still", pin)?, "enemy_ai_mismatch")
     a.enemy_ai_frozen = .Some(true)
     b.enemy_ai_frozen = .Some(true)
+    assert scene_flagged(fixture_scene_quality(spec, a, b, "still", pin)?, "enemy_hold_unverified")
+    pin.enemy_ai_frozen = .Some(false)
+    pin.enemy_hold_since = .Some(5)
+    a.enemy_hold_since = .Some(5)
+    b.enemy_hold_since = .Some(5)
+    a.enemy_hold_blocked = .Some(42)
+    b.enemy_hold_blocked = .Some(1900)
+    a.enemy_hold_ticks = .Some(12)
+    b.enemy_hold_ticks = .Some(612)
     assert fixture_scene_quality(spec, a, b, "still", pin)?.comparable
+    for invalid in 0..6 {
+        let broken = b.clone()
+        if invalid == 0 { broken.enemy_hold_since = .Some(6) }
+        if invalid == 1 { broken.enemy_hold_ticks = .Some(611) }
+        if invalid == 2 { broken.enemy_hold_blocked = .Some(641) }
+        if invalid == 3 { broken.enemy_hold_blocked = .None }
+        if invalid == 4 { broken.enemy_ai_frozen = .Some(false) }
+        if invalid == 5 { broken.frame = .Some(17) }
+        assert scene_flagged(fixture_scene_quality(spec, a, broken, "still", pin)?, "enemy_hold_incomplete")
+    }
     provide { std.sys.Host } {
         spec.combat_free = get_location("forest_kingdom")?.combat_free
         let ambush = fixture_scene_quality(spec, a, b, "still", pin)?
@@ -144,6 +163,10 @@ test "scene dry run distinguishes catalog risk from unknown and enforces strict 
         let abba = "abba --a stock --b stock --locations bunker --dry-run --strict-scene"
         let preview = std.json.Value.parse(dispatch(parse_command(abba.split(" "))?)?)?
         assert preview.get("strict_scene")?.as_bool() == .Some(true)
+        let held = std.json.Value.parse(dispatch(parse_command("$abba --hold-enemies".split(" "))?)?)?
+        assert held.get("hold_enemies")?.as_bool() == .Some(true)
+        assert (try dispatch(parse_command("$args --hold-enemies --strict-scene".split(" "))?)).is_err()
+        assert (try dispatch(parse_command("$abba --hold-enemies --no-stabilize".split(" "))?)).is_err()
         assert (try dispatch(parse_command("$abba --no-stabilize".split(" "))?)).is_err()
         let screen = "sweep --build stock --locations bunker --profile-only --strict-scene --dry-run"
         let conflict = try dispatch(parse_command(screen.split(" "))?)

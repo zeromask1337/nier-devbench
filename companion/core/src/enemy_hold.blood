@@ -1,0 +1,67 @@
+namespace companion
+
+// Optional DevBench-only control. The worker has already classified the
+// effective object (including its parent) as 0x20000. Reproduce the first
+// native TEST unless a pinned benchmark owns this interval. A nonzero
+// result takes the existing stop branch, including the +69c write. Never
+// change either global flag word or the script's stop-object ownership.
+priv const HOLD_SITE: u64 = 0x4a0478
+priv const HOLD_ORIGINAL: [u8; 10] = [0xf7, 5, 0x8e, 0x96, 0xb8, 0, 0, 0, 0, 0x20]
+priv const HOLD_STUB: u64 = 2048
+priv const HOLD_ENABLED: u64 = 144
+priv const HOLD_COUNTER: u64 = 152
+priv const HOLD_INSTALLED: u64 = 160
+
+priv fn hold_signatures(image: u64, size: u64) -> bool needs { Win, std.Unsafe } {
+    matches_code(image, size, 0x4e476d, b"\x48\x8d\x15\x9c\xbb\xfb\xff\x48\x8b\xcb\x45\x8d\x41\x06\xe8\xd0\x5c\xfa\xff") &&
+    matches_code(image, size, 0x4a0310, b"\x40\x56\x48\x83\xec\x20\x48\x89\x5c\x24\x30\x48\x8b\xf2") &&
+    matches_code(image, size, 0x4a03bb, b"\x81\xe3\x00\x00\xff\xff\x81\xfb\x00\x00\x01\x00\x0f\x84\xc6\x00\x00\x00\x81\xfb\x00\x00\x02\x00\x0f\x84\x9f\x00\x00\x00") &&
+    matches_code(image, size, 0x4a040f, b"\x0f\x84\x9e\x00\x00\x00\xb8\x01\x00\x00\x00\x89\x87\x9c\x06\x00\x00\x85\xc0\x0f\x85\xfb\xfe\xff\xff") &&
+    matches_code(image, size, HOLD_SITE, HOLD_ORIGINAL) &&
+    matches_code(image, size, 0x4a0482, b"\x75\x91\xf7\x05\x2e\x97\xb8\x00\x00\x00\x00\x20\xe9\x7c\xff\xff\xff") &&
+    matches_code(image, size, 0x4a04b3, b"\x85\xd2\x79\x0d\xf6\x87\x68\x01\x00\x00\x40\x0f\x84\x51\xff\xff\xff\x33\xc0\xe9\x4f\xff\xff\xff")
+}
+
+// A five-byte NOP then CALL returns to the original JNZ. The caller has
+// 32 bytes of shadow space. This leaf touches only flags and RAX, which
+// is overwritten on every path before use. RET preserves the test flags.
+priv fn encode_hold(image: u64, addr: u64, control: u64, mut next: [u8; 10], mut code: [u8; 48]) -> bool {
+    if control == 0 || control % 8 != 0 { return false }
+    let ret = image + HOLD_SITE + 10
+    let dist = addr.to_i64() - ret.to_i64()
+    if dist < -2147483648 || dist > 2147483647 { return false }
+    next = [0x0fu8, 0x1f, 0x44, 0, 0, 0xe8, 0, 0, 0, 0]
+    for j in 0..4u64 { next[6 + j] = ((addr.wrapping_sub(ret) >> (8 * j)) & 255).to_u8() }
+    code[0] = 0x48
+    code[1] = 0xb8
+    for j in 0..8u64 { code[j + 2] = ((control >> (8 * j)) & 255).to_u8() }
+    let gate = [
+        0x83u8, 0x38, 0,       // cmp dword [rax], 0
+        0x74, 9,               // je native
+        0xf0, 0x48, 0xff, 0x40, 8, // lock inc qword [rax+8]
+        0x83, 0x38, 0, 0xc3,   // cmp dword [rax], 0 / ret
+        0x48, 0xb8,            // native: mov rax, &simulation_flags
+    ]
+    for j in 0..gate.len() { code[10 + j] = gate[j] }
+    for j in 0..8u64 { code[26 + j] = (((image + RVA_SIMULATION_FLAGS) >> (8 * j)) & 255).to_u8() }
+    let native = [0xf7u8, 0, 0, 0, 0, 0x20, 0xc3] // test dword [rax], 20000000h / ret
+    for j in 0..native.len() { code[34 + j] = native[j] }
+    true
+}
+
+@repr(C) @derive(Copy)
+priv struct EnemyHold {
+    since: i64 = 0
+    blocked: u64 = 0
+    consecutive: u64 = 0
+}
+
+// Called after the engine has joined the behavior workers. Do not equate
+// an acknowledgement with a completed tick. A single gap restarts proof.
+priv fn advance_hold(mut h: EnemyHold, pinned: bool, requested: bool, arm: bool, tick: i64, counter: u64, normal: bool) {
+    if !pinned || (requested && !arm) { h = EnemyHold{}; return }
+    if requested { h = EnemyHold { since: tick, blocked: counter }; return }
+    if h.since == 0 { return }
+    if normal && counter > h.blocked { h.consecutive += 1 } else { h.consecutive = 0 }
+    h.blocked = counter
+}

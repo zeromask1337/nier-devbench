@@ -302,6 +302,7 @@ pub fn gamescope_command(fd: i32, paths: RunnerPaths) -> RunnerCommand
 pub struct GameOptions {
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
+    pub hold_enemies: bool = false
     pub cpu_segment_rows: Option<u64> = .None
     pub cpu_log: bool = false
     pub profiler: bool = true
@@ -442,6 +443,7 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
         env.insert("DEVBENCH_IPC_PORT", "${session.ipc_port}")
         env.insert("DEVBENCH_CTRL_LOG", "Z:$logs/companion.log")
         cpu_environment(mut env, session, opts)
+        if opts.hold_enemies { env.insert("DEVBENCH_HOLD_ENEMIES", "1") }
         if !stock {
             // Keep the unpatched Steam PE image unless an active FSR preset or explicit NIER_FSR_MENU requests the menu patch.
             if !opts.options.contains_str("NIER_FSR_MENU") {
@@ -1011,6 +1013,7 @@ pub struct StartOptions {
     pub proton_amd_contrib: bool = false
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
+    pub hold_enemies: bool = false
     pub cpu_segment_rows: Option<u64> = .None
     pub cpu_log: bool = false
     pub profile: bool = true
@@ -1168,7 +1171,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     ready?
     save_session(session, paths)?
     let game_opts = GameOptions { profiler: session.profile, vvl: opts.vvl,
-        cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
+        hold_enemies: opts.hold_enemies, cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }
     let launch = SessionRuntime.command(session, game_opts, paths)?
@@ -1251,6 +1254,7 @@ pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31"
     }
     let source = resolve_build(build, manager.paths)?
     let proxy = resolve_companion(opts.companion, manager.paths)?
+    if opts.hold_enemies && (proxy.is_none() || manager.paths.backend != .Nvidia) { fail value_err("Enemy control requires the NVIDIA companion") }
     if proxy.is_none() && (opts.cpu_log || opts.cpu_profile || opts.cpu_slices) { fail value_err("CPU recording requires the companion DLL") }
     if manager.paths.backend == .Fx {
         if proxy.is_none() || proxy_name(proxy.clone() ?? "")? != "xinput1_4.dll" {

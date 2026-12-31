@@ -153,7 +153,7 @@ priv fn fx_service(session: SessionInfo, launch: RunnerCommand) -> Vec<str> fail
         "--", "/usr/bin/env", "-u", "WAYLAND_DISPLAY", "-u", "WAYLAND_SOCKET", "-u", "DEVBENCH_PROF_ANY_PROCESS"]
     // The user service manager has its own environment. Strip its defaults
     // before applying only the recording options selected for this launch.
-    for key in ["DEVBENCH_CPU_LOG", "DEVBENCH_CPU_PROFILE", "DEVBENCH_CPU_SLICES", "DEVBENCH_CPU_SEGMENT_ROWS"] {
+    for key in ["DEVBENCH_HOLD_ENEMIES", "DEVBENCH_CPU_LOG", "DEVBENCH_CPU_PROFILE", "DEVBENCH_CPU_SLICES", "DEVBENCH_CPU_SEGMENT_ROWS"] {
         argv.push("-u")
         argv.push(key.clone())
     }

@@ -135,6 +135,7 @@ priv struct BenchmarkArgs {
 priv struct TimingArgs {
     @cli.Command(default: "still", help: "Comma-separated motions from still, orbit360, pan_lr, run_forward") motion: str
     @cli.Command(default: "10") seconds: f64
+    @cli.Command(help: "Hold enemy behavior while pinned and check every simulation tick (Linux NVIDIA)") hold_enemies: bool
     @cli.Command(help: "Require comparable scenes and reject known combat risks before launch") strict_scene: bool
     @cli.Command(help: "Take one still after the first motion per location visit, instead of one per motion") capture_once: bool
 }
@@ -663,6 +664,15 @@ priv fn measure_window(client: CompanionClient, ctl: ProfilerControl, mode: str,
     phases.record("sample", start.to_u64(), end.to_u64())
     phases.begin("scene_after")
     let post = observe_scene(try client.state())
+    // The first read may come from the last publication inside the sample.
+    // Wait for a later tick to bound the complete interval on both sides.
+    if pin.enemy_hold_since.is_some() && post.frame is .Some(last) {
+        let until = ipc_deadline(2.0)?
+        while post.frame == .Some(last) {
+            ipc_pause(until, "the end of the held scene", 4000000)?
+            post = observe_scene(try client.state())
+        }
+    }
     let scene = scene_quality(spec, mode, seconds, pin, motion, move pre, move post)
     phases.end()
     phases.begin("presentation_readback")
@@ -728,6 +738,7 @@ priv struct BenchmarkPlan {
     keep_steam: bool = false
     stabilize: bool = true
     strict_scene: bool = false
+    hold_enemies: bool = false
     catalog_combat_free: Map<str, Option<bool>> = Map.new()
     out: str
 }
@@ -767,6 +778,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     w.begin_object()
     w.field_str("command", plan.command)
     w.field_bool("strict_scene", plan.strict_scene)
+    if plan.hold_enemies { w.field_bool("hold_enemies", true) }
     w.field("catalog_combat_free", plan.catalog_combat_free)
     if plan.command == "abba" {
         w.field_u64("abba_blocks", plan.repeats)
@@ -885,7 +897,7 @@ priv fn pin_failure(move e: DevError, spec: LocationSpec, state: std.json.Value)
     runtime_err(message)
 }
 
-priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: bool) -> Stabilization
+priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: bool, hold: bool = false) -> Stabilization
     needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let pos = spec.player_pos ?? fail value_err("Missing player position")
     let state = client.state()?
@@ -904,7 +916,9 @@ priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: b
         let reply = stabilize_if_supported(client, true, true, true, spec.player_pos, spec.player_rot_y) catch {
             e => fail pin_failure(move e, spec, state),
         }
-        return stabilization_reply(reply)
+        let pin = stabilization_reply(reply)
+        if hold { wait_for_enemy_hold(client, pin)? }
+        return pin
     }
     Stabilization {}
 }
@@ -927,7 +941,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
     let measurement: Option<(Measurement, Option<CpuWindowStats>, SceneQuality)> = .None
     if !plan.profile_only {
         let window = gate.run_window(mut summary.phase_timing, "sample_attempt", tag, plan.out) { mut phases =>
-            let pin = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
+            let pin = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)? }?
             measure_window(ctx.client, ctx.ctl, mode, plan.seconds, ctx.game_pid, spec, pin, mut phases)?
         }?
         if !window.ok { fail gate_failure(window, ctx.ctl.prof_dir, tag) }
@@ -938,7 +952,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
     let profile: Option<ProfileAnalysis> = .None
     if plan.profile {
         let burst = gate.run_window(mut summary.phase_timing, "profile_attempt", tag, plan.out) { mut phases =>
-            let _ = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
+            let _ = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)? }?
             let _ = ctx.client.camera_motion(mode, plan.seconds)?
             phases.during("profile") { => ctx.ctl.trigger_profile(tag, BURST_FRAMES, 30.0, plan.profile_draws)? }?
         }?
@@ -952,7 +966,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
     let capture: Option<str> = .None
     if ctx.capture {
         summary.phase_timing.checkpoint(plan.out, "capture $tag")?
-        let _ = summary.phase_timing.during("settle", tag) { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
+        let _ = summary.phase_timing.during("settle", tag) { => prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)? }?
         let _ = ctx.client.camera_motion("still")?
         let name = "$tag.png"
         summary.phase_timing.during("capture", tag) { => capture_png(ctx.ctl, std.path.join(plan.out, name))? }?
@@ -1002,7 +1016,7 @@ priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: B
         summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec, summary.identity.backend)? }?
         if needs_warmup {
             summary.phase_timing.checkpoint(plan.out, "warmup $id")?
-            let _ = summary.phase_timing.during("settle", id) { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
+            let _ = summary.phase_timing.during("settle", id) { => prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)? }?
             let _ = ctx.client.camera_motion("still", plan.warmup)?
             if summary.identity.backend == "fx-steamos" {
                 let warm = summary.phase_timing.during("warmup", id) { => warmup_guest(plan.warmup)? }?
@@ -1246,7 +1260,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let options = if idx < plan.arm_options.len() { plan.arm_options[idx].clone() } else { Map.new() }
                 let arm: Option<str> = if idx < plan.arm_tags.len() { .Some(plan.arm_tags[idx].clone()) } else { .None }
                 let opts = StartOptions { profile: true, proton_amd_contrib: plan.proton_amd_contrib,
-                    cpu_slices: plan.cpu_slices, cpu_segment_rows: plan.cpu_segment_rows, capture: plan.capture, vvl: plan.command == "vvl",
+                    hold_enemies: plan.hold_enemies, cpu_slices: plan.cpu_slices, cpu_segment_rows: plan.cpu_segment_rows, capture: plan.capture, vvl: plan.command == "vvl",
                     keep_steam: true, options }
                 let earliest = if reserved.is_some() { std.sys.Clock.now().to_i64() } else { 0i64 }
                 let first = summary.results.len()
@@ -1365,6 +1379,16 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.motions = timing.motion.split(",")
             plan.seconds = timing.seconds
             plan.strict_scene = timing.strict_scene
+            plan.hold_enemies = timing.hold_enemies
+            if plan.hold_enemies {
+                if paths.backend != .Nvidia { fail value_err("--hold-enemies requires the Linux NVIDIA backend") }
+                if !plan.stabilize { fail value_err("--hold-enemies requires stabilization") }
+                for id in plan.locations {
+                    if catalog.get_view(id) is .Some(spec) && !spec.stabilize {
+                        fail value_err("--hold-enemies requires stabilization at $id")
+                    }
+                }
+            }
             plan.profile = profile || profile_draws || plan.profile_only
             if plan.profile_only && plan.strict_scene {
                 fail value_err("--strict-scene needs FPS windows and cannot be used with --profile-only")

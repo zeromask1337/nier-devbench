@@ -33,6 +33,7 @@ pub struct StateSnapshot {
     aa: u32 = 0
     active_aa: u32 = 0
     smaa: u32 = 0
+    hold: EnemyHold = EnemyHold{}
 }
 
 @repr(C) @derive(Copy)
@@ -237,6 +238,16 @@ priv fn Message.motion(mut w: Message, key: [u8], script: Script) {
 
 priv fn degrees(fov: f32) -> f64 { (fov * 180.0f32).to_f64() / std.f64.PI }
 
+priv fn Message.enemy_state(mut w: Message, h: EnemyHold) {
+    w.flag(b"enemy_ai_frozen", h.since > 0 && h.consecutive != 0)
+    if h.since <= 0 { return }
+    w.integer(b"enemy_hold_since", h.since)
+    w.key(b"enemy_hold_blocked")
+    w.unsigned(h.blocked)
+    w.key(b"enemy_hold_ticks")
+    w.unsigned(h.consecutive)
+}
+
 priv fn Message.telemetry(mut w: Message, r: Response) {
     w.integer(b"pid", r.pid.to_i64())
     w.flag(b"hooks_installed", true)
@@ -263,7 +274,7 @@ priv fn Message.telemetry(mut w: Message, r: Response) {
     w.single(b"player_rot_y", r.state.yaw)
     w.point(b"player_vel", r.state.velocity)
     w.flag(b"stabilized", r.state.stabilized != 0)
-    w.flag(b"enemy_ai_frozen", false)
+    w.enemy_state(r.state.hold)
     w.point(b"camera_eye", r.cam.pose.eye)
     w.point(b"camera_target", r.cam.pose.target)
     w.point(b"camera_up", r.cam.pose.up)
@@ -312,7 +323,7 @@ pub fn reply(r: Response, err: [u8], mut w: Message) -> u64 {
         } else if r.command == STABILIZE || r.command == TELEPORT {
             if r.command == STABILIZE {
                 w.flag(b"stabilized", r.state.stabilized != 0)
-                w.flag(b"enemy_ai_frozen", false)
+                w.enemy_state(r.state.hold)
             }
             w.point(b"player_pos", r.state.position)
             w.single(b"player_rot_y", r.state.yaw)

@@ -80,7 +80,9 @@ priv fn run_server(listener: u64, port: u32, size: u64) needs { Win, Socket, Crt
     store(slot(CPU_PROFILE), bit(profile))
     store(slot(CPU_QUEUE), CpuQueue{})
     store(slot(CPU_STATS), CpuStats { profile: bit(profile) })
-    if !install_hooks(size, profile) {
+    let hold = Win.env(c"DEVBENCH_HOLD_ENEMIES", mut flag, 2) == 1 && flag[0] == '1'
+    store(slot(HOLD_INSTALLED), bit(hold))
+    if !install_hooks(size, profile, hold) {
         let _ = Win.tls_free(index)
         log_line(b"failed to install call hooks")
         return
