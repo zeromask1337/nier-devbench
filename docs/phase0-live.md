@@ -8,6 +8,11 @@ The timed runs here use distinct FPS windows. Enemy AI remained active,
 so the comparisons are [exploratory](scene-quality.md). Forest Kingdom
 is a stress case.
 
+The [revised host met the aggregate ±0.3% target](#performance) with
+zero Vulkan validation errors and zero active patches. Per-view changes
+ranged from −3.230% to +2.503%. Flooded City slowed in both views
+across both host revisions. Individual regressions remain unresolved.
+
 ## Evidence and reproduction
 
 The [live receipt ledger](phase0-live-evidence.tsv) lists command arguments,
@@ -271,10 +276,60 @@ camera-only setup with the player unpinned and enemy AI active. They
 are unsuitable for timing comparisons and cannot resolve the separate
 [Desert diagnostic failures](phase0-baseline.md#sampling-and-limits).
 
+The six independent `analyze profile` checks required the 8,8,8 sample
+layout at 2560×1440. All matched, with 4,821 to 19,297 draws per zone.
+See the six `final-vvl-<zone>` rows in the live ledger.
+
 ### Performance
 
-The ±0.3% performance gate remains open pending verification of the
-matched two-block A/B/B/A comparison.
+**Both aggregate FPS changes were within ±0.3%.** Geometric-mean FPS
+moved from 145.326 to 145.531 (+0.141%).
+Pooled FPS moved from 147.194 to 147.373 (+0.121%).
+The mean change in P99 frame time was −0.038 ms.
+
+DevBench marked the comparison **exploratory**. Enemy AI was active
+in all 96 windows. Forest contributed 16 windows with a known combat
+risk, and the other 80 lacked a confirmed quiet scene. Ten of 12 views
+fell outside the band in either direction. A uniform zero-regression
+claim would require better scene control.
+
+A is NVR v3.3 `33d487a`. B adds the no-op host from `f40cc69`.
+Deltas are B relative to A. Lower P99 is better.
+
+| Zone | Motion | A FPS | B FPS | FPS change | P99 change, ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Amusement Park | Still | 186.02 | 187.70 | +0.904% | −0.117 |
+| Amusement Park | Orbit | 173.78 | 173.36 | −0.241% | +0.060 |
+| City Ruins Center | Still | 151.60 | 153.63 | +1.343% | −0.055 |
+| City Ruins Center | Orbit | 168.87 | 163.42 | −3.230% | +0.056 |
+| Flooded City | Still | 112.91 | 109.99 | −2.582% | +0.179 |
+| Flooded City | Orbit | 140.10 | 136.64 | −2.471% | +0.084 |
+| Forest Kingdom | Still | 113.52 | 115.28 | +1.547% | −0.069 |
+| Forest Kingdom | Orbit | 150.26 | 152.47 | +1.473% | −0.324 |
+| Desert Center | Still | 156.80 | 157.62 | +0.524% | +0.040 |
+| Desert Center | Orbit | 155.49 | 155.88 | +0.246% | −0.020 |
+| Abandoned Factory | Still | 114.25 | 117.11 | +2.503% | −0.113 |
+| Abandoned Factory | Orbit | 142.65 | 145.33 | +1.878% | −0.174 |
+
+The largest drop was City Ruins Center in orbit. One B window there ran
+at 151.27 FPS and the other three at 164.54–169.79 FPS. All four count.
+Flooded City was slower with both host revisions in both views. The
+revised host's separate GPU bursts showed 0.152 ms more R32 effects
+time in the still view and 0.134 ms more in orbit. Recheck that workload
+with repeatable actor and effects states before attributing a cause.
+
+Two A/B/B/A blocks covered six locations, each with a still camera and
+a 360° orbit. Each session warmed up for 15 seconds. Each view supplied
+four six-second windows per build. All eight warmups stabilized and
+all 192 GPU guards succeeded on their first attempt at 1455/3601 MHz.
+Each window had a separate valid 24-frame GPU burst. The run omitted
+CPU probes, image capture and strict scene rejection.
+
+DevBench verified protected paths in all eight sessions. Only B had
+host records. Each of its four sessions passed the executable and
+instruction checks with zero requested, enabled or active patches.
+Both builds verified against the `final-abba` receipt. The independent
+`final-compare` output matched the comparison in that summary.
 
 ## First host revision
 
