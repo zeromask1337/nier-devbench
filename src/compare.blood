@@ -427,11 +427,14 @@ priv fn comparison_recording(doc: std.json.Value) -> str fails { DevError } {
     let .Some(value) = doc.get_view("frame_replay") else { return "" }
     let id = value.as_str() ?? ""
     if !is_hex64(id) { fail value_err("Invalid frame recording ID") }
+    check_no_cpu_recording(doc)?
     if doc.get_view("scene_quality").is_some() { fail value_err("Frame replay cannot report live scene quality") }
     if doc.get_view("results") is .Some(rows) {
         for i in 0..rows.len() {
             let .Some(row) = rows.at_view(i) else { continue }
-            if row.get_view("scene").is_some() { fail value_err("Frame replay cannot carry live scene observations") }
+            if row.get_view("scene").is_some() || row.get_view("cpu").is_some() {
+                fail value_err("Frame replay cannot carry live observations")
+            }
             if doc.get_view("engine_host") is .Some(hosts) &&
                 hosts.get_view(report_get(row, "session", "")) is .Some(status) { check_frame_host(status)? }
         }

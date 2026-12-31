@@ -581,6 +581,7 @@ priv fn ReportGallery.add(mut g: ReportGallery, folder: str, comp: std.json.Valu
 }
 
 priv struct ReportRun {
+    recording: Option<str> = .None
     identity: Option<Platform> = .None
     rows: Vec<ReportRow>
     shaders: Vec<std.json.Value>
@@ -608,6 +609,11 @@ priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) ne
     let fallback = if stem == "summary" || stem == "result" { report_name(folder) } else { stem.clone() }
     let root = folder == run.gallery.root && name == "summary.json"
     if doc.get_view("results").is_some() {
+        let recording = comparison_recording(doc)?
+        if run.recording is .Some(prior) && prior != recording {
+            fail value_err("Cannot report live and replay windows or different frame recordings together")
+        }
+        run.recording = .Some(move recording)
         let identity = summary_platform(doc)?
         if run.identity is .Some(prior) { check_platform(identity, prior)? }
         if identity.backend == "fx-steamos" && !run.issues.contains(FX_CAVEAT) { run.issues.push(FX_CAVEAT.clone()) }
@@ -752,7 +758,9 @@ priv fn report_cards(run: ReportRun, builds: Vec<str>) -> str {
     let uncovered = report_card_count(run.summary, "uncovered_shader_count", if run.discovery { .Some(unique.len()) } else { .None })
     let against = if builds.len() >= 2 { " vs ${report_escape(builds[0])}" } else { "" }
     let out = ""
-    let title = if run.issues.is_empty() { "Cross-game speedup" } else { "Exploratory FPS change" }
+    let title = if !run.issues.is_empty() { "Exploratory FPS change" }
+        else if !(run.recording ?? "").is_empty() { "Fixed-frame throughput change" }
+        else { "Cross-game speedup" }
     report_card(mut out, title, report_signed(pooled, 2, "%"), "$matched matched scenarios · pooled FPS$against")
     report_card(mut out, "Amusement Park", report_signed(park.value(), 2, "%"), "FPS change$against")
     report_card(mut out, "Location median", report_signed(median, 2, "%"), note)
@@ -843,7 +851,7 @@ priv fn report_write_page(file: std.sys.AtomicFile, mut run: ReportRun) needs { 
     head.push("<title>NieR DevBench · $name</title><style>$REPORT_STYLE</style></head>\n")
     head.push("<body><main><header><div><small>NIER / DEVBENCH</small><h1>Renderer benchmark</h1></div>\n")
     head.push("<span>$name · ${zones.len()} locations</span></header>\n")
-    if report_field(run.summary, "frame_replay").as_str() is .Some(id) {
+    if run.recording is .Some(id) && !id.is_empty() {
         head.push("<aside><strong>Fixed D3D11 renderer throughput</strong> · Recording ${report_escape(id)}. Each view repeats one frame. Gameplay and camera motion are excluded.</aside>")
     }
     if !run.issues.is_empty() {

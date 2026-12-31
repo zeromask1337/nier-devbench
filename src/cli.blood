@@ -522,7 +522,7 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str, backend: Backend = 
                 let entries = std.sys.Fs.list(dir) catch { e => fail io_to_dev(e) }
                 let names = Vec.new<str>()
                 for entry in entries {
-                    if entry.name.ends_with(".done") && !entry.name.ends_with(".ppm.done") {
+                    if entry.name != "frame.done" && entry.name.ends_with(".done") && !entry.name.ends_with(".ppm.done") {
                         names.push(entry.name.clone())
                     }
                 }
@@ -976,14 +976,19 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
         }?)
     }
     if plan.record_frames {
-        let _ = prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)?
-        let _ = ctx.client.camera_motion(mode, plan.seconds)?
-        if mode == "orbit360" { std.sys.Clock.sleep(std.time.nanos((plan.seconds * 0.375e9).to_u64())) }
         let key = frame_key(spec.id, mode)?
-        request_frame(ctx.ctl.prof_dir, key)?
-        let ppm = "${plan.out}/$key.ndb.ppm"
-        let _ = ppm_to_png(ppm, "${plan.out}/$key.reference.png")?
-        profiler_unlink(ppm)?
+        summary.phase_timing.checkpoint(plan.out, "record $tag")?
+        summary.phase_timing.during("record_frame", tag) { =>
+            let _ = prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)?
+            let _ = ctx.client.camera_motion(mode, plan.seconds)?
+            if mode == "orbit360" { std.sys.Clock.sleep(std.time.nanos((plan.seconds * 0.375e9).to_u64())) }
+            request_frame(ctx.ctl.prof_dir, key, ctx.session, ctx.game_pid)?
+            let ppm = "${plan.out}/$key.ndb.ppm"
+            defer profiler_unlink(ppm)?
+            let (width, height) = ppm_dimensions(ppm)?
+            if width != FRAME_WIDTH || height != FRAME_HEIGHT { fail value_err("Unexpected reference dimensions") }
+            let _ = ppm_to_png(ppm, "${plan.out}/$key.reference.png")?
+        }?
         summary.recorded_frames.push(key)
     }
     let capture: Option<str> = .None
@@ -1423,9 +1428,6 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.seconds = timing.seconds
             plan.record_frames = timing.record_frames
             plan.replay_frames = timing.replay_frames.clone()
-            if plan.record_frames || plan.replay_frames.is_some() {
-                validate_frame_plan(plan, timing, paths.backend)?
-            }
             plan.strict_scene = timing.strict_scene
             plan.hold_enemies = timing.hold_enemies
             if plan.hold_enemies {
@@ -1445,6 +1447,17 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.capture = capture || timing.capture_once
             plan.capture_once = timing.capture_once
             plan.warmup = warmup
+            if plan.record_frames || plan.replay_frames.is_some() {
+                for build in mut plan.builds {
+                    let path = expand_home(build, paths.home)
+                    let name = validate_stage_name(std.path.file_name(path) ?? "")?
+                    if path != name && path != "${paths.state_root}/builds/$name" {
+                        fail value_err("Use a DevBench build name or its staged path")
+                    }
+                    build = move name
+                }
+                validate_frame_plan(plan, timing, paths.backend)?
+            }
         },
         .Vvl { profile_draws, .. } => {
             plan.seconds = 4.0
@@ -1537,6 +1550,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             let plan = benchmark_plan(cmd, catalog, paths)?
             if benchmark_preview(cmd) {
                 for id in plan.locations { validate_benchmark_location(id, catalog, plan.strict_scene, plan.stabilize)? }
+                if plan.record_frames || plan.replay_frames.is_some() { let _ = frame_directory(plan, paths)? }
                 return benchmark_workload(plan)?
             }
             run_live_benchmark(plan, catalog, paths)?

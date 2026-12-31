@@ -133,3 +133,69 @@ test "fixed frame qualification rejects a missing, mismatched or active engine h
         }
     }
 }
+
+test "fixed-frame reports retain the recording and reject different live or replay results" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let id = "a".repeat(64)
+        let text = COMPARE_TOGGLE.replace("\"results\":", "\"frame_replay\":\"$id\",\"results\":")
+        std.sys.write_text(dir.join("summary.json")?, text)?
+        let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
+        assert page.contains("Fixed D3D11 renderer throughput") && page.contains(id)
+        assert page.contains("Fixed-frame throughput change") && !page.contains("Cross-game speedup")
+        for extra in [COMPARE_TOGGLE, text.replace(id, "b".repeat(64))] {
+            std.sys.write_text(dir.join("other.json")?, extra)?
+            assert (try generate_html_report(dir.path(), .None)).is_err()
+        }
+        for extra in [text.replace("\"fps\":", "\"cpu\":{},\"fps\":"), text.replace("\"results\":", "\"cpu_recording\":{},\"results\":")] {
+            assert (try comparison_recording(std.json.Value.parse(extra)?)).is_err()
+        }
+    }
+}
+
+test "recording and replay cannot overwrite an existing output or escape the state root" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = host_realpath(dir.path())?
+        let paths = RunnerPaths { project: root.clone(), state_root: "$root/state" }
+        let catalog = Map.new<str, LocationSpec>()
+        let args = "sweep --build $root/state/builds/demo --locations park --record-frames --profile-only"
+        let cmd = parse_command(args.split(" "))?
+        let plan = benchmark_plan(cmd, catalog, paths)?
+        assert plan.builds == ["demo"]
+        plan.out = "$root/state/fresh"
+        assert frame_directory(plan, paths)? == plan.out
+        fixture_file("${plan.out}/keep", "preserved")?
+        for path in [plan.out.clone(), "$root/state/../escape", "$root/out"] {
+            plan.out = path.clone()
+            assert (try frame_directory(plan, paths)).is_err()
+        }
+        let long = parse_command("$args --warmup 150".split(" "))?
+        assert (try benchmark_plan(long, catalog, paths)).is_err()
+    }
+}
+
+test "frame tool archive binds exact binaries and a missing diagnostic summary fails verification" {
+    provide { std.sys.Host, HostBridge } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = host_realpath(dir.path())?
+        let paths = RunnerPaths { project: root.clone(), state_root: "$root/state" }
+        for name in ["dxgi.dll", "d3d11.dll"] { fixture_file("$root/replay/build/$name", name)? }
+        let args = "sweep --build demo --locations park --profile-only --record-frames".split(" ")
+        let r = CommandRecord { identity: backend_platform(.Nvidia), argv: args, cwd: root.clone(), started_ns: 1,
+            exit_code: 0, output_sha256: text_digest("output") }
+        archive_frame_tools(mut r, paths, true)?
+        assert r.artifacts.len() == 2
+        let id = save_record(r, "output", paths)?
+        verify_artifacts(r)?
+        assert (try load_record(id, "sweep", paths)).is_err()
+        std.sys.write_text("$root/replay/build/d3d11.dll", "upgrade")?
+        verify_artifacts(r)?
+        let hash = text_digest("d3d11.dll")
+        std.sys.write_text("$root/state/frame-tools/$hash.dll", "modified")?
+        assert (try verify_artifacts(r)).is_err()
+    }
+}

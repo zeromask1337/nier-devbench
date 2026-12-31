@@ -34,6 +34,7 @@ priv struct CommandRecord {
     @std.Json(omit_empty) controller: Option<FxController> = .None
     @std.Json(omit_empty) host_telemetry: Option<str> = .None
     @std.Json(omit_empty) frame_tools: Map<str, str> = Map.new()
+    @std.Json(omit_empty) frame_tools_archived: Option<bool> = .None
     artifacts: Map<str, str> = Map.new()
     output_sha256: str = ""
 }
@@ -177,8 +178,10 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         let cpu = sweep is .Some(.Sweep { cpu_slices: true, .. })
         let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
         let ao = sweep is .Some(.Sweep { fx_ao: .Some(_), .. })
+        let frame = frame_arguments(record) || !record.frame_tools.is_empty() || record.frame_tools_archived.is_some()
         let verified_summary = false
         for file in record.artifacts.keys_view() {
+            if file.ends_with(".ndb") || file.ends_with(".reference.png") { frame = true }
             if !cpu && (file.ends_with("/cpu.csv") || file.ends_with("/rt.json")) { fail value_err("Unexpected CPU artifact") }
             if file.ends_with("/rt.json") {
                 let dir = std.path.parent(file) ?? fail value_err("Expected an RT sweep directory")
@@ -201,7 +204,7 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
                 verified_summary = true
             }
         }
-        if (cpu || supplemental || ao) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
+        if (cpu || supplemental || ao || frame) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
     }
     if command == "build-nvr" {
         let path = record.stage_path
@@ -298,7 +301,7 @@ priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> Com
     }
     match cmd {
         .Sweep { timing, .. } | .Abba { timing, .. } if timing.record_frames || timing.replay_frames.is_some() => {
-            record.frame_tools = frame_tools(paths.project, timing.record_frames)?
+            archive_frame_tools(mut record, paths, timing.record_frames)?
             if timing.replay_frames is .Some(id) {
                 let capture = frame_recording(id, paths)?
                 for file in capture.artifacts.keys_view() {
