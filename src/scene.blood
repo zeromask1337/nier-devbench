@@ -232,6 +232,22 @@ priv fn wait_for_enemy_hold(client: CompanionClient, pin: Stabilization)
     }
 }
 
+// Only a publication strictly later than the first post-window observation
+// covers the complete interval. Read errors remain explicit scene exclusions.
+priv fn final_scene_observation(client: CompanionClient, hold: bool, timeout_s: f64 = 2.0) -> SceneSnapshot
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let post = observe_scene(try client.state())
+    if hold && post.frame is .Some(last) {
+        let until = ipc_deadline(timeout_s)?
+        while post.frame is .Some(frame) && frame <= last {
+            if frame < last { fail runtime_err("Frame counter went backwards after held scene") }
+            ipc_pause(until, "the end of the held scene", 4000000)?
+            post = observe_scene(try client.state())
+        }
+    }
+    post
+}
+
 priv fn held_interval(pin: Stabilization, a: SceneSnapshot, b: SceneSnapshot) -> bool {
     let .Some(since) = pin.enemy_hold_since else { return false }
     let .Some(start) = a.frame else { return false }
@@ -249,7 +265,7 @@ priv fn held_interval(pin: Stabilization, a: SceneSnapshot, b: SceneSnapshot) ->
 }
 
 priv fn scene_quality(spec: LocationSpec, mode: str, seconds: f64, pin: Stabilization, motion: std.json.Value,
-    move before: SceneSnapshot, move after: SceneSnapshot) -> SceneQuality {
+    move before: SceneSnapshot, move after: SceneSnapshot, hold: bool = false) -> SceneQuality {
     let requested = pin.command_supported.is_some()
     let pose = ScenePose {
         phase_group: spec.phase_group, subphase: spec.subphase.clone(), player_pos: spec.player_pos,
@@ -270,6 +286,9 @@ priv fn scene_quality(spec: LocationSpec, mode: str, seconds: f64, pin: Stabiliz
     check_snapshot(mut reasons, "before", before, spec, "still")
     check_snapshot(mut reasons, "after", after, spec, mode)
     let frozen = false
+    if !hold && (pin.enemy_hold_since.is_some() || before.enemy_hold_since.is_some() || after.enemy_hold_since.is_some()) {
+        reasons.push("enemy_hold_unexpected")
+    }
     if before.read_error.is_none() && after.read_error.is_none() {
         if before.frame.is_none() || after.frame.is_none() || before.camera_commits.is_none() || after.camera_commits.is_none() {
             reasons.push("progress_unknown")
@@ -278,7 +297,7 @@ priv fn scene_quality(spec: LocationSpec, mode: str, seconds: f64, pin: Stabiliz
         if before.camera_commits is .Some(start) && after.camera_commits is .Some(end) && end <= start {
             reasons.push("camera_stale")
         }
-        if pin.enemy_hold_since.is_some() {
+        if hold {
             frozen = held_interval(pin, before, after)
             if !frozen { reasons.push("enemy_hold_incomplete") }
         } else if before.enemy_ai_frozen.is_none() || after.enemy_ai_frozen.is_none() ||
@@ -297,7 +316,7 @@ priv fn scene_quality(spec: LocationSpec, mode: str, seconds: f64, pin: Stabiliz
     if spec.combat_free.is_none() && !frozen { reasons.push("combat_unknown") }
     SceneQuality {
         comparable: reasons.is_empty(), reasons, combat_free: spec.combat_free,
-        requested: SceneRequest { pose, pin_player: requested, freeze_enemies: requested, duration_s: seconds },
+        requested: SceneRequest { pose, pin_player: requested, freeze_enemies: requested && hold, duration_s: seconds },
         stabilize: pin, motion_locked, motion_mode, before, after,
     }
 }

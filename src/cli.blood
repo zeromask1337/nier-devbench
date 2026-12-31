@@ -645,7 +645,7 @@ priv fn measurement(rows: Vec<FrameRow>, start: i64, end: i64) -> Measurement fa
 }
 
 priv fn measure_window(client: CompanionClient, ctl: ProfilerControl, mode: str, seconds: f64, game_pid: Option<u64>,
-    spec: LocationSpec, pin: Stabilization, mut phases: PhaseTiming)
+    spec: LocationSpec, pin: Stabilization, mut phases: PhaseTiming, hold: bool = false)
      -> (Measurement, Option<CpuWindowStats>, SceneQuality)
     needs { std.sys.Clock, std.sys.Fs, std.os.Libc } fails { DevError } {
     // Sample the settled still baseline, then start the script. Neither state
@@ -663,17 +663,8 @@ priv fn measure_window(client: CompanionClient, ctl: ProfilerControl, mode: str,
     if game_pid is .Some(pid) { after = .Some(snapshot_process_cpu(pid, end)) }
     phases.record("sample", start.to_u64(), end.to_u64())
     phases.begin("scene_after")
-    let post = observe_scene(try client.state())
-    // The first read may come from the last publication inside the sample.
-    // Wait for a later tick to bound the complete interval on both sides.
-    if pin.enemy_hold_since.is_some() && post.frame is .Some(last) {
-        let until = ipc_deadline(2.0)?
-        while post.frame == .Some(last) {
-            ipc_pause(until, "the end of the held scene", 4000000)?
-            post = observe_scene(try client.state())
-        }
-    }
-    let scene = scene_quality(spec, mode, seconds, pin, motion, move pre, move post)
+    let post = final_scene_observation(client, hold)?
+    let scene = scene_quality(spec, mode, seconds, pin, motion, move pre, move post, hold)
     phases.end()
     phases.begin("presentation_readback")
     let outcome = "failed"
@@ -913,7 +904,7 @@ priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: b
     }
     prepare_camera(client, spec, 12)?
     if stabilize && spec.stabilize {
-        let reply = stabilize_if_supported(client, true, true, true, spec.player_pos, spec.player_rot_y) catch {
+        let reply = stabilize_if_supported(client, true, true, hold, spec.player_pos, spec.player_rot_y) catch {
             e => fail pin_failure(move e, spec, state),
         }
         let pin = stabilization_reply(reply)
@@ -942,7 +933,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
     if !plan.profile_only {
         let window = gate.run_window(mut summary.phase_timing, "sample_attempt", tag, plan.out) { mut phases =>
             let pin = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)? }?
-            measure_window(ctx.client, ctx.ctl, mode, plan.seconds, ctx.game_pid, spec, pin, mut phases)?
+            measure_window(ctx.client, ctx.ctl, mode, plan.seconds, ctx.game_pid, spec, pin, mut phases, plan.hold_enemies)?
         }?
         if !window.ok { fail gate_failure(window, ctx.ctl.prof_dir, tag) }
         measurement = .Some(window.result ?? fail runtime_err("Missing measurement for $tag"))

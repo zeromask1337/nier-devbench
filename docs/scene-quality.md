@@ -64,6 +64,12 @@ and an unused output path, run
 The [companion](re-offsets.md#enemy-behavior-control) only installs the
 extra site for an explicit request. The initial reply reports a pin and
 its `enemy_hold_since` tick. At that point `enemy_ai_frozen` is false.
+Only a held run sends `freeze_enemies: true`. The current request is
+recorded in `scene.requested.freeze_enemies`. Older summaries could
+request a freeze even when the companion had no hold capability. For
+this reason `compare` uses the nonzero pin epoch to distinguish held
+windows. A mix is exploratory and fails `compare --strict`.
+
 Preparation requires six consecutive gameplay ticks with a stop decision.
 Both boundary observations must show the same pin epoch, progressing
 `enemy_hold_blocked` counts and a run of `enemy_hold_ticks` that advanced

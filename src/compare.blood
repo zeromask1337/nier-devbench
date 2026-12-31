@@ -207,6 +207,8 @@ priv struct CompareInputs {
     b: CompareArm = CompareArm {}
     issues: Vec<str> = []
     sessions: u64 = 0
+    saw_held: bool = false
+    saw_unheld: bool = false
 }
 
 priv fn compare_range(mut low: Option<f64>, mut high: Option<f64>, value: Option<f64>) {
@@ -312,6 +314,15 @@ priv fn CompareInputs.collect(mut c: CompareInputs, doc: std.json.Value, split: 
     let bad_order = Set.new<(str, str)>()
     for i in 0..results.len() {
         let .Some(row) = results.at_view(i) else { continue }
+        // Older summaries requested a freeze even on unheld runs. Only
+        // the opt-in companion reports a hold epoch in the pin reply.
+        let scene = report_field(row, "scene")
+        let pin = report_field(scene, "stabilize")
+        if (report_field(pin, "enemy_hold_since").as_u64() ?? 0) > 0 {
+            c.saw_held = true
+        } else {
+            c.saw_unheld = true
+        }
         let location = report_get(row, "location", "")
         let motion = report_get(row, "motion", "still")
         let build = report_get(row, "build", "")
@@ -382,6 +393,7 @@ priv fn CompareArm.record(mut arm: CompareArm, key: (str, str), build: str,
 }
 
 priv fn CompareInputs.check_views(mut c: CompareInputs, split: bool) {
+    if c.saw_held && c.saw_unheld { c.issues.push("Mixed held and unheld enemy behavior across timing windows") }
     if c.a.builds.len() > 1 { c.issues.push("Multiple builds in arm A") }
     if c.b.builds.len() > 1 { c.issues.push("Multiple builds in arm B") }
     for i in 0..c.a.groups.len() {

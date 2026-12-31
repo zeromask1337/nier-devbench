@@ -113,6 +113,13 @@ static void replies() {
            R"("camera_eye":[0,0,0],"camera_target":[0,0,0],"camera_up":[0,1,0],"camera_fov_deg":0,)"
            R"("camera_locked":true,"camera_motion":"pan_lr","width":2560,"height":1440,"active_width":0,)"
            R"("active_height":0,"aa_setting":8,"aa_active":0,"smaa":0,"sim_tid":103,"cam_tid":105})" "\n");
+    r.state.holdSince = 4294967301;
+    r.state.holdBlocked = 8589934634;
+    r.state.holdTicks = 4294967320;
+    const auto held = R"("enemy_ai_frozen":true,"enemy_hold_since":4294967301,"enemy_hold_blocked":8589934634,"enemy_hold_ticks":4294967320)";
+    assert(format(r).find(held) != string::npos);
+    r.command = Command::Stabilize;
+    assert(format(r).find(held) != string::npos);
     Message msg{};
     const string longError(lineCapacity, 'a');
     assert(!ndb_reply(&r, reinterpret_cast<const uint8_t*>(longError.data()), longError.size(), &msg));

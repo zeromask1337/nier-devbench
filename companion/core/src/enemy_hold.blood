@@ -39,7 +39,7 @@ priv fn encode_hold(image: u64, addr: u64, control: u64, mut next: [u8; 10], mut
         0x83u8, 0x38, 0,       // cmp dword [rax], 0
         0x74, 9,               // je native
         0xf0, 0x48, 0xff, 0x40, 8, // lock inc qword [rax+8]
-        0x83, 0x38, 0, 0xc3,   // cmp dword [rax], 0 / ret
+        0x48, 0x85, 0xc0, 0xc3, // test rax, rax / ret (non-null control forces JNZ)
         0x48, 0xb8,            // native: mov rax, &simulation_flags
     ]
     for j in 0..gate.len() { code[10 + j] = gate[j] }
