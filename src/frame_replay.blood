@@ -132,6 +132,62 @@ priv fn measure_playback(ctl: ProfilerControl, seconds: f64, mut phases: PhaseTi
     }
 }
 
+// Fixed playback has no simulation timeline to advance between attempts.
+// If an unrelated GPU client appears briefly, discard the entire window.
+// Require three clean full probes before trying the same input again.
+// Compilers, clock failures, persistent load and missing probes fail closed.
+priv fn frame_interference(a: GateAttempt) -> bool {
+    if a.ok || a.retryable != .Some(false) { return false }
+    if !a.pre.ok { return a.pre.reasons == ["competitors"] }
+    let .Some(end) = a.post else { return false }
+    if !end.ok && end.reasons != ["competitors"] { return false }
+    let seen = !end.ok
+    for sample in a.samples {
+        if sample.ok { continue }
+        if sample.reasons != ["competitors"] { return false }
+        seen = true
+    }
+    seen
+}
+
+priv fn wait_clean_frame(mut a: GateAttempt) -> bool needs { std.sys.Clock, GpuProbe } fails { DevError } {
+    if !frame_interference(a) { return false }
+    for _ in 0..3 {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let probe = GpuProbe.sample(true)?
+        let ok = probe.ok
+        a.recovery.push(move probe)
+        if !ok { return false }
+    }
+    true
+}
+
+priv enum FrameStep { Timing(Measurement), Profile(str) }
+
+priv fn playback_window(gate: TimingReservation, mut phases: PhaseTiming, ctl: ProfilerControl,
+    tag: str, plan: BenchmarkPlan, profile: bool) -> GateWindow<FrameStep>
+    needs { std.sys.Clock, std.sys.Fs, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    let role = if profile { "profile_attempt" } else { "sample_attempt" }
+    let attempts = Vec.new<GateAttempt>()
+    let restarts = 0u64
+    loop {
+        let w = gate.run_window(mut phases, role, tag, plan.out) { mut trace =>
+            if profile {
+                let path = trace.during("profile") { => ctl.trigger_profile(tag, BURST_FRAMES, 30.0, plan.profile_draws)? }?
+                FrameStep.Profile(path)
+            } else { FrameStep.Timing(measure_playback(ctl, plan.seconds, mut trace)?) }
+        }?
+        attempts.append_move(move w.attempts)
+        if w.ok || restarts >= 2 {
+            return GateWindow { ok: w.ok, result: move w.result, attempts }
+        }
+        let last = attempts.len() - 1
+        let quiet = phases.during("frame_idle_check", tag) { => wait_clean_frame(mut attempts[last])? }?
+        if !quiet { return GateWindow { ok: false, result: .None, attempts } }
+        restarts += 1
+    }
+}
+
 priv fn play_frames(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan, gate: TimingReservation, mut summary: RunSummary)
     needs { std.sys.Fs, std.sys.Clock, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
     let ctl = ProfilerControl.new(session.prof_dir)?
@@ -149,20 +205,16 @@ priv fn play_frames(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan,
                 summary.warmup.push(move info)
                 warmup = false
             }
-            let window = gate.run_window(mut summary.phase_timing, "sample_attempt", tag, plan.out) { mut phases =>
-                measure_playback(ctl, plan.seconds, mut phases)?
-            }?
+            let window = playback_window(gate, mut summary.phase_timing, ctl, tag, plan, false)?
             if !window.ok { fail gate_failure(window, ctl.prof_dir, tag) }
-            let stats = window.result ?? fail runtime_err("Missing renderer window $tag")
+            let .Some(.Timing(stats)) = move window.result else { fail runtime_err("Missing renderer window $tag") }
             summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: move window.attempts })
             let row = BenchmarkRow { backend: summary.identity.backend.clone(), stats, location: location.clone(),
                 motion: mode.clone(), tag: tag.clone(), build: session.build.clone(), session: session.id.clone(), arm: arm.clone() }
             if plan.profile {
-                let burst = gate.run_window(mut summary.phase_timing, "profile_attempt", tag, plan.out) { mut phases =>
-                    phases.during("profile") { => ctl.trigger_profile(tag, BURST_FRAMES, 30.0, plan.profile_draws)? }?
-                }?
+                let burst = playback_window(gate, mut summary.phase_timing, ctl, tag, plan, true)?
                 if !burst.ok { fail gate_failure(burst, ctl.prof_dir, tag, true) }
-                let path = burst.result ?? fail runtime_err("Missing frame profile")
+                let .Some(.Profile(path)) = move burst.result else { fail runtime_err("Missing frame profile") }
                 row.profile = .Some(read_live_profile(path, tag, plan)?)
                 summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
             }

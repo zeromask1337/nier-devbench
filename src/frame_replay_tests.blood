@@ -98,3 +98,17 @@ test "replay evidence requires a successful recording, its exact byte streams an
         assert frame_tools(root, true)?.len() == 2 && frame_tools(root, false)?.len() == 1
     }
 }
+
+test "replay requires three clean probes before starting a fresh window" {
+    provide { std.sys.Host, ScriptedGpu(["competitor", "clean", "clean", "clean", "competitor"]) } {
+        let phases = PhaseTiming {}
+        let pre = GpuGate.new(0)?.pre_window(mut phases)?
+        let rejected = GateAttempt { ok: false, pre, retryable: .Some(false) }
+        assert wait_clean_frame(mut rejected)?
+        assert !rejected.ok && rejected.recovery.len() == 3
+        assert !wait_clean_frame(mut rejected)?
+        assert !rejected.ok && !rejected.recovery[3].ok
+        rejected.pre.reasons = ["compilers"]
+        assert !frame_interference(rejected)
+    }
+}
