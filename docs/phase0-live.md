@@ -255,8 +255,26 @@ included the host, NVIDIA particle and sprite checks, six temporal GPU
 configurations and patched DXVK source tests. The stage SHA-256 was
 `6a766b28dc6266fa3206bc8a88011adb3e9ffd1f9e6f960fa4ad432903d9371a`.
 
-The ±0.3% performance gate remains open until the matched A/B/B/A
-comparison and six-zone validation have their own verified receipts.
+### Vulkan validation
+
+The `final-vvl` receipt and summary confirm that Core Checks and
+Synchronization were active in the six-zone validation run. DevBench
+reported zero validation errors and verified protected paths. The
+initializer verified the pinned executable SHA-256, the `0x2554F0` entry
+and the `0x255F4D` caller. `NVR_OPT_STATE_FLUSH` was neither requested
+nor enabled. The DLL reported zero active patches.
+
+Each 24-frame burst had valid per-draw timings, zero missing or skipped
+queries, observed 8× color and depth draws and no sample-shading
+violations or unknown raster samples. These validation visits used
+camera-only setup with the player unpinned and enemy AI active. They
+are unsuitable for timing comparisons and cannot resolve the separate
+[Desert diagnostic failures](phase0-baseline.md#sampling-and-limits).
+
+### Performance
+
+The ±0.3% performance gate remains open pending verification of the
+matched two-block A/B/B/A comparison.
 
 ## First host revision
 
