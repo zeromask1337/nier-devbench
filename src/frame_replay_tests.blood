@@ -64,3 +64,37 @@ test "only frame diagnostics insert a private proxy into NVR staging" {
         assert play.env.get("DEVBENCH_FRAME_DIR")? == "Z:/test/private"
     }
 }
+
+test "replay evidence requires a successful recording, its exact byte streams and the original game references" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = RunnerPaths { project: root.clone(), state_root: "$root/state" }
+        let dir = "$root/state/frames"
+        let stream = "$dir/city_still.ndb"
+        let image = "$dir/city_still.reference.png"
+        let summary = "$dir/summary.json"
+        let json = r#"{"phase_timing":{"plan":{"record_frames":true}},"profile_only":true,"fps_comparable":false,"recorded_frames":["city_still"],"results":[],"diagnostics":[{"location":"city","motion":"still"}]}"#
+        let doc = std.json.Value.parse(json)?
+        let args = "sweep --build demo --locations city --profile-only --record-frames".split(" ")
+        let original = CommandRecord { identity: backend_platform(.Nvidia), argv: args, cwd: root.clone(), started_ns: 1, exit_code: 0 }
+        original.artifacts.insert(summary.clone(), text_digest(json))
+        original.artifacts.insert(stream.clone(), text_digest("bytes"))
+        assert (try check_frame_summary(doc, original, summary, paths)).is_err()
+        original.artifacts.insert(image.clone(), text_digest("image"))
+        check_frame_summary(doc, original, summary, paths)?
+        original.output_sha256 = text_digest(summary)
+        let id = save_record(original, summary, paths)?
+        let body = r#"{"phase_timing":{"plan":{"replay_frames":"ID"}},"frame_replay":"ID","results":[{"location":"city","motion":"still"}]}"#.replace("ID", id)
+        let playback = std.json.Value.parse(body)?
+        let args2 = "abba --a demo --b next --locations city --replay-frames $id".split(" ")
+        let played = CommandRecord { identity: backend_platform(.Nvidia), argv: args2, cwd: root.clone(), started_ns: 2, exit_code: 0 }
+        played.artifacts.insert(stream.clone(), text_digest("bytes"))
+        check_frame_summary(playback, played, "$root/state/replay/summary.json", paths)?
+        played.artifacts.insert(stream.clone(), text_digest("other"))
+        assert (try check_frame_summary(playback, played, summary, paths)).is_err()
+        for name in ["dxgi.dll", "d3d11.dll"] { fixture_file("$root/replay/build/$name", name)? }
+        assert frame_tools(root, true)?.len() == 2 && frame_tools(root, false)?.len() == 1
+    }
+}
