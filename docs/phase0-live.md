@@ -14,18 +14,22 @@ The [live receipt ledger](phase0-live-evidence.tsv) lists command arguments,
 full DevBench evidence IDs, result paths and check exits. Run each command
 with `DB="$HOME/Projects/nier-devbench/bin/devbench"` and prefix the
 arguments with `"$DB"`. Use fresh tags and output paths on reruns.
-Both arms of each A/B/B/A receipt were verified against their respective
-source and staged build. Failed attempts remain in the ledger. A zero
-command exit verifies collection, independently of the ±0.3% performance
-requirement.
+On Oasis a private mount supplied each clean DevBench tree at that path.
+On Mac a temporary link supplied the tested worktree at the same path.
+Both arms of each A/B/B/A receipt were checked against their respective
+source and staged build. Failed attempts remain in the ledger. A verified
+receipt establishes which run completed. The ±0.3% performance test is
+a separate decision.
 
 | Build | Clean renderer revision | Role |
 | --- | --- | --- |
 | `p0-33d487a-20261231-142007` | `33d487a1ff802cc3817ca42c07b11e7b59956ed7` | NVR v3.3 control |
 | `host-bb177f4-20261231-143023` | `bb177f4abe694202bb0972caf6ec3c4ee6a3b831` | First no-op host |
+| `host-f40cc69-20261231-181956` | `f40cc699e50ed3d7b985f7a1237c29f050a7454c` | [NVR PR #5](https://github.com/zeromask1337/nier-vulkan-renderer/pull/5) |
 
 The control used DevBench `cdd35fa` for its GPU and DXVK tests and build.
-The first host used `972f643`. Both ran `test-nvr --gpu --require-nvidia --dxvk`
+The first host used `972f643` and the revised host used `9635f25`.
+All three ran `test-nvr --gpu --require-nvidia --dxvk`
 and `build-nvr --dxvk` with the Blood workflows cache. The test runs did
 not request private shader replay. The live checks used isolated launch
 directories and no visual comparisons.
@@ -99,6 +103,46 @@ The full descriptor snapshot is `rt.json` beside the `pr15-native` summary.
 Both the summary and receipt bind its SHA-256
 `760297a56917a307b92e273e1be0cc73ff5f502708ce78e75c4d3ddfa38ae7c4`.
 The analysis and trace use the `pr15-cpu` ledger entry.
+
+## Mac FX pass classification
+
+The M4 ran a fresh three-zone `fx sweep --build stock` using the
+PR #15 guest bundle. Each row represents a 24-frame still diagnostic
+in milliseconds per frame. The FX backend is exploratory. Its frame
+times cannot be used for a performance comparison with Oasis.
+
+| View | GPU | R27 | R32 effects | Bloom | Skin | AO |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flooded City | 186.238 | 1.002 | 54.280 | 7.898 | 6.799 | No match |
+| Amusement Park | 173.231 | 0.704 | 9.906 | 7.849 | 6.625 | No match |
+| Desert Center | 124.117 | 0.956 | 9.518 | 8.423 | 6.998 | No match |
+
+- Flooded City's 7,252 draws of `18183b5e…` accounted for 42.967 ms
+  per frame in R32 effects. The separate `1cc62d19…` quad remained in
+  R27 with 24 draws. The sprite has no established source name.
+- Each Bloom group included 192 downsamples, 144 blur draws, 72 copies
+  and 24 Bloom filter draws. The two dedicated Bloom shaders stayed
+  out of Other in all three hotlists.
+- The FX profiles contained no known AO shader or recognized AO sequence.
+  Their zero means unobserved. The positive AO cases are covered by
+  offline fixtures and verified stock Oasis captures at 0.620–0.718 ms.
+  A live FX capture with active AO remains unverified.
+- Each FX profile supplied eight [shader identities](gpu-pass-identity.md).
+  Reanalyzing the corresponding saved stock Oasis profiles with PR #15
+  gave ten identities per zone. Seven DXBC digests and stages matched
+  between backends in every zone. For example, FX `693036b9…` and
+  Oasis `2ffe48ef…` both map to `SelectCubeTex.cso`, DXBC SHA-256
+  `4db61d568a98bea7ffbc61690cb8be504687bcc22d78d475ceb6d6e3f98ef998`.
+
+The FX recording had 1,669 ticks in 14 segments without gaps or drops,
+5,082 MainDraw and replay calls each, 398,037 join calls, 29 full GCs,
+148 target textures and 5,939 DDS creations. It contained no depth copies.
+HAP averaged 0.579 ms over 1,511 paired observations with a p99 of
+2.430 ms. The controller verified protected paths, the guest receipt,
+the unchanged source disk and disposal of the clone. The `fx-live` and
+`fx-cpu` entries identify the export and trace. The three
+`pr15-stock-*` entries cover the Oasis reanalysis. All five original
+profile inputs per zone matched the earlier capture's recorded hashes.
 
 ## Timed native control
 
@@ -178,6 +222,42 @@ The GPU guard stopped the first timed attempt during Forest orbit after
 detecting a competing process. That command exited 1, verification rejected
 its receipt and it contributed no samples.
 
+### Timed views
+
+The fresh run kept all 12 views under the same settings. Its 15-second
+warmup stabilized. All 24 GPU guards accepted their final windows.
+`analyze profile` confirmed 1712×960 single-sample color and depth
+in every burst. CPU columns refer to the still view.
+
+| View | Still FPS | Orbit FPS | Still P99 ms | Main | Render | DXVK command stream |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Amusement Park | 203.17 | 210.33 | 6.32 | 1.40 / 28.5% | 0.75 / 15.2% | 3.18 / 64.6% |
+| City Ruins Center | 203.24 | 193.88 | 5.97 | 1.50 / 30.5% | 0.72 / 14.7% | 2.92 / 59.4% |
+| Flooded City | 190.92 | 202.72 | 6.28 | 1.21 / 23.2% | 0.81 / 15.5% | 2.55 / 48.7% |
+| Forest Kingdom | 155.08 | 174.21 | 7.70 | 2.06 / 32.0% | 0.86 / 13.3% | 4.11 / 63.7% |
+| Desert Center | 248.33 | 251.11 | 5.19 | 0.94 / 23.3% | 0.80 / 19.8% | 1.87 / 46.4% |
+| Abandoned Factory | 203.86 | 229.84 | 5.69 | 1.01 / 20.7% | 0.92 / 18.9% | 2.27 / 46.2% |
+
+The fast backend reached 200 FPS in several views. Forest remained below
+that mark for both motions and had the busiest command stream in the
+still views. The 4.11 ms of scheduled DXVK work there and the 3.03 ms
+diagnostic scene tick cover different periods. Measure submission and
+GPU overlap in the same interval before estimating the possible gain.
+
+## Revised no-op host
+
+The independent Gemini 4 Neon architecture, Win64 ABI and loader-safety
+review approved `f40cc69`. This revision uses one heap buffer at startup
+and a single exported initializer. It registers no active engine patches.
+
+Both `final-test` and `final-build` verified on clean source. The tests
+included the host, NVIDIA particle and sprite checks, six temporal GPU
+configurations and patched DXVK source tests. The stage SHA-256 was
+`6a766b28dc6266fa3206bc8a88011adb3e9ffd1f9e6f960fa4ad432903d9371a`.
+
+The ±0.3% performance gate remains open until the matched A/B/B/A
+comparison and six-zone validation have their own verified receipts.
+
 ## First host revision
 
 The initial clean `bb177f4` host missed the requested ±0.3% band.
@@ -243,3 +323,6 @@ cross-build and FX bundle used companion SHA-256
 `b28328dc3ec4c3726f7aa1e5a68faacf117bb8a8adf6952d331a5d9a78034e30`.
 The Oasis build of the same source produced
 `0a46f75ce89644ab5225fc1b6834129080bcee29a7a0f043582ca7c445ada152`.
+A second independent Neon review checked the exact Oasis PE disassembly
+and approved its call boundaries, Win64 calling conventions, thread
+guards and balanced COM probes.
