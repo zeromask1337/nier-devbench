@@ -301,6 +301,8 @@ pub fn gamescope_command(fd: i32, paths: RunnerPaths) -> RunnerCommand
 }
 
 pub struct GameOptions {
+    pub frame_dir: str = ""
+    pub frame_record: bool = false
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
     pub hold_enemies: bool = false
@@ -456,6 +458,27 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
             argv.push("devbench")
             argv.push("$work/$name")
         }
+    }
+    if !opts.frame_dir.is_empty() {
+        if stock || paths.backend != .Nvidia { fail value_err("Frame diagnostics require a staged NVR build") }
+        env.insert("DEVBENCH_FRAME_DIR", "Z:${opts.frame_dir}")
+        env.insert("DEVBENCH_FRAME_MODE", if opts.frame_record { "record" } else { "playback" })
+        // NVR has already staged private copies. Preserve its DXGI loader during playback.
+        argv.push("bash")
+        argv.push("-ec")
+        argv.push(r#"set -eu
+test -f ./d3d11.dll && test -f ./dxgi.dll && test ! -e ./ndb_d3d11.dll
+mv ./d3d11.dll ./ndb_d3d11.dll
+cp -- "$1/d3d11.dll" ./
+if [[ $DEVBENCH_FRAME_MODE == record ]]; then
+    test ! -e ./ndb_dxgi.dll
+    mv ./dxgi.dll ./ndb_dxgi.dll
+    cp -- "$1/dxgi.dll" ./
+fi
+shift
+exec "$@""#)
+        argv.push("devbench-frames")
+        argv.push("${paths.project}/replay/build")
     }
     if stock && opts.highfps {
         overrides.push("dinput8=n,b")
@@ -1011,6 +1034,8 @@ pub enum CompanionChoice {
 }
 
 pub struct StartOptions {
+    pub frame_dir: str = ""
+    pub frame_record: bool = false
     fx_ao: Option<bool> = .None
     pub proton_amd_contrib: bool = false
     pub cpu_profile: bool = false
@@ -1172,7 +1197,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     if session.gamescope_pid is .Some(pid) { manager.children.insert(scope_name(session.id, "gs")?, pid) }
     ready?
     save_session(session, paths)?
-    let game_opts = GameOptions { profiler: session.profile, vvl: opts.vvl,
+    let game_opts = GameOptions { frame_dir: opts.frame_dir.clone(), frame_record: opts.frame_record, profiler: session.profile, vvl: opts.vvl,
         hold_enemies: opts.hold_enemies, cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }

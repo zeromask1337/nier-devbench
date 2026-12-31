@@ -426,7 +426,15 @@ priv fn compare_inputs(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
     label_a: str = "", label_b: str = "") -> CompareInputs fails { DevError } {
     let c = CompareInputs {}
     let identity = summary_platform(doc_a)?
-    if doc_b is .Some(other) { check_platform(summary_platform(other)?, identity)? }
+    if doc_b is .Some(other) {
+        check_platform(summary_platform(other)?, identity)?
+        if report_get(doc_a, "frame_replay", "") != report_get(other, "frame_replay", "") {
+            fail value_err("Cannot compare live and replay windows or different frame recordings")
+        }
+    }
+    if !report_get(doc_a, "frame_replay", "").is_empty() {
+        if doc_a.get_view("scene_quality").is_some() { fail value_err("Frame replay cannot report live scene quality") }
+    }
     if identity.backend == "fx-steamos" { c.issues.push(FX_CAVEAT.clone()) }
     c.a.label = label_a.clone()
     c.b.label = label_b.clone()

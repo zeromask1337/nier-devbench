@@ -1,0 +1,158 @@
+namespace devbench
+
+// Live capture is a diagnostic. Replay measures the renderer on a fixed
+// stream of commands. It has no player, enemy or simulation observations.
+priv fn frame_key(location: str, motion: str) -> str fails { DevError } {
+    let key = "${location}_$motion"
+    if key.len() >= 128 || location.is_empty() || (motion != "still" && motion != "orbit360") {
+        fail value_err("Expected a still or orbit360 frame")
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(is_ascii_alnum(b) || b == '_' || b == '-') { fail value_err("Invalid frame key") }
+    }
+    key
+}
+
+priv fn validate_frame_plan(plan: BenchmarkPlan, timing: TimingArgs, backend: Backend) fails { DevError } {
+    if backend != .Nvidia || timing.capture_once || plan.cpu_slices || plan.proton_amd_contrib {
+        fail value_err("Use separate native Linux NVIDIA runs for frame diagnostics")
+    }
+    for build in plan.builds { let _ = validate_stage_name(build)? }
+    if plan.record_frames {
+        if plan.command != "sweep" || !plan.profile_only || plan.replay_frames.is_some() {
+            fail value_err("--record-frames requires a diagnostic sweep --profile-only")
+        }
+    } else {
+        if !is_hex64(plan.replay_frames ?? "") || plan.profile_only || timing.strict_scene || timing.hold_enemies {
+            fail value_err("Frame playback requires a recording receipt and separate renderer timing windows")
+        }
+        if plan.seconds > 120.0 { fail value_err("Frame replay windows may last at most 120 seconds") }
+    }
+    let keys = Set.new<str>()
+    for id in plan.locations {
+        for mode in plan.motions {
+            if !keys.insert(frame_key(id, mode)?) { fail value_err("Duplicate frame view") }
+        }
+    }
+}
+
+priv fn frame_recording(id: str, paths: RunnerPaths) -> CommandRecord
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let r = load_record(id, "sweep", paths)?
+    let cmd = parse_command(r.argv) catch { _ => fail value_err("Invalid recording command") }
+    if cmd is .Sweep { timing, profile_only, .. } && timing.record_frames && profile_only && timing.replay_frames.is_none() {
+        return r
+    }
+    fail value_err("Expected a recorded D3D11 sweep")
+}
+
+priv fn frame_directory(plan: BenchmarkPlan, paths: RunnerPaths) -> str
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let dir = plan.out.clone()
+    if plan.replay_frames is .Some(id) {
+        let recording = frame_recording(id, paths)?
+        let root: Option<str> = .None
+        for path in recording.artifacts.keys_view() {
+            if path.ends_with("/summary.json") {
+                if root.is_some() { fail value_err("Ambiguous frame directory") }
+                root = .Some(std.path.parent(path) ?? fail value_err("Missing recording directory"))
+            }
+        }
+        dir = root ?? fail value_err("Missing recorded sweep")
+        for location in plan.locations {
+            for mode in plan.motions {
+                let key = frame_key(location, mode)?
+                if !recording.artifacts.contains_str("$dir/$key.ndb") { fail value_err("No verified frame for $key") }
+            }
+        }
+    }
+    if !dir.starts_with("${paths.state_root}/") || !safe_absolute(dir)? {
+        fail value_err("Frame directory must be a private absolute path under the DevBench state directory")
+    }
+    if plan.record_frames && host_stat(dir)?.exists != 0 { fail value_err("Use a fresh output directory for frame recordings") }
+    dir
+}
+
+priv fn check_frame_error(prof: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let error = "$prof/frame.fail"
+    if host_stat(error)?.is_file != 0 { fail runtime_err("Frame diagnostic failed: ${profile_text(error)?}") }
+}
+
+priv fn request_frame(prof: str, key: str)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    check_frame_error(prof)?
+    let done = "$prof/frame.done"
+    if host_stat(done)?.exists != 0 { profiler_unlink(done)? }
+    std.sys.Fs.write_atomic("$prof/frame.request", key) catch { e => fail io_to_dev(e) }
+    let start = std.sys.Clock.now()
+    loop {
+        check_frame_error(prof)?
+        if host_stat(done)?.is_file != 0 {
+            if profile_text(done)? != key { fail runtime_err("Mismatched frame completion") }
+            return
+        }
+        if std.sys.Clock.now() - start > 120000000000 { fail timeout_err("No frame $key in $prof") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn measure_playback(ctl: ProfilerControl, seconds: f64, mut phases: PhaseTiming) -> Measurement
+    needs { std.sys.Fs, std.sys.Clock } fails { DevError } {
+    let start = std.sys.Clock.now().to_i64()
+    std.sys.Clock.sleep(std.time.nanos((seconds * 1.0e9).to_u64()))
+    let end = std.sys.Clock.now().to_i64()
+    phases.record("sample", start.to_u64(), end.to_u64())
+    loop {
+        let now = std.sys.Clock.now().to_i64()
+        let rows = tail_frames(ctl.prof_dir, start, now)?
+        if !rows.is_empty() && rows[rows.len() - 1].mono_ns > end { return measurement(rows, start, end)? }
+        if now - end >= 3000000000 { fail timeout_err("No complete presentation log for frame replay") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn play_frames(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan, gate: TimingReservation, mut summary: RunSummary)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    let ctl = ProfilerControl.new(session.prof_dir)?
+    let index = summary.integrity.len()
+    let prefix = if index < 10 { "0$index" } else { "$index" }
+    let warmup = plan.warmup > 0.0
+    for location in plan.locations {
+        for mode in plan.motions {
+            let key = frame_key(location, mode)?
+            let tag = "${prefix}_$key"
+            summary.phase_timing.checkpoint(plan.out, "load $tag")?
+            summary.phase_timing.during("load_frame", tag) { => request_frame(ctl.prof_dir, key)? }?
+            if warmup {
+                let info = summary.phase_timing.during("warmup", tag) { => warmup_gpu(plan.warmup)? }?
+                summary.warmup.push(move info)
+                warmup = false
+            }
+            let window = gate.run_window(mut summary.phase_timing, "sample_attempt", tag, plan.out) { mut phases =>
+                measure_playback(ctl, plan.seconds, mut phases)?
+            }?
+            if !window.ok { fail gate_failure(window, ctl.prof_dir, tag) }
+            let stats = window.result ?? fail runtime_err("Missing renderer window $tag")
+            summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: move window.attempts })
+            let row = BenchmarkRow { backend: summary.identity.backend.clone(), stats, location: location.clone(),
+                motion: mode.clone(), tag: tag.clone(), build: session.build.clone(), session: session.id.clone(), arm: arm.clone() }
+            if plan.profile {
+                let burst = gate.run_window(mut summary.phase_timing, "profile_attempt", tag, plan.out) { mut phases =>
+                    phases.during("profile") { => ctl.trigger_profile(tag, BURST_FRAMES, 30.0, plan.profile_draws)? }?
+                }?
+                if !burst.ok { fail gate_failure(burst, ctl.prof_dir, tag, true) }
+                let path = burst.result ?? fail runtime_err("Missing frame profile")
+                row.profile = .Some(read_live_profile(path, tag, plan)?)
+                summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
+            }
+            if plan.capture {
+                let name = "$tag.png"
+                capture_png(ctl, std.path.join(plan.out, name))?
+                row.capture = .Some(name)
+            }
+            check_frame_error(ctl.prof_dir)?
+            summary.results.push(move row)
+        }
+    }
+}

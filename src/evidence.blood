@@ -294,6 +294,19 @@ priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> Com
         },
         _ => (),
     }
+    match cmd {
+        .Sweep { timing, .. } | .Abba { timing, .. } if timing.record_frames || timing.replay_frames.is_some() => {
+            if timing.replay_frames is .Some(id) {
+                let capture = frame_recording(id, paths)?
+                for file in capture.artifacts.keys_view() {
+                    if file.ends_with(".ndb") {
+                        record.artifacts.insert(file.clone(), capture.artifacts.get(file) ?? fail value_err("Frame digest missing"))
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
     // Check both arms before a benchmark can start Steam or acquire a game session.
     match cmd {
         .TestNvr { spirv_replay: .Some(spec), .. } => {
@@ -342,6 +355,25 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
                 let dir = std.path.parent(output) ?? "."
                 record_artifact(mut record, "$dir/cpu.csv")?
                 record_rt_sweep(mut record, output, dir)?
+            }
+            if cmd is .Sweep { timing, .. } && timing.record_frames {
+                let doc = profile_text(output)?
+                let summary = std.json.decode<RunSummary>(doc) catch { e => fail json_to_dev(e) }
+                if summary.recorded_frames.len() != summary.diagnostics.len() || summary.recorded_frames.is_empty() {
+                    fail value_err("Incomplete frame recording")
+                }
+                let dir = std.path.parent(output) ?? "."
+                for i in 0..summary.diagnostics.len() {
+                    let row = summary.diagnostics[i]
+                    let key = frame_key(row.location, row.motion)?
+                    if summary.recorded_frames[i] != key { fail value_err("Wrong frame key") }
+                    record_artifact(mut record, "$dir/$key.ndb")?
+                    record_artifact(mut record, "$dir/$key.reference.png")?
+                }
+            }
+            match cmd {
+                .Sweep { timing, .. } | .Abba { timing, .. } if timing.replay_frames.is_some() => verify_artifacts(record)?,
+                _ => (),
             }
             let bind_images = match cmd {
                 .Sweep { capture, timing, .. } | .Abba { capture, timing, .. } =>

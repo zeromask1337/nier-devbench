@@ -331,6 +331,7 @@ priv fn qualify_controls(command: str, controls: Vec<str>, policy: Qualification
         let cmd = parse_command(record.argv) catch { _ => fail value_err("Invalid control arguments in $id") }
         if benchmark_preview(cmd) { fail value_err("Cannot qualify a preview") }
         let plan = benchmark_plan(cmd, catalog, paths)?
+        if plan.replay_frames.is_some() { fail value_err("Renderer replay cannot qualify a live scene") }
         let config = control_configuration(record, plan, catalog, paths)?
         if configuration is .Some(previous) && previous != config {
             fail value_err("Control $id differs in build, settings or scenario grid")

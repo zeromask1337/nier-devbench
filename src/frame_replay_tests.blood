@@ -1,0 +1,62 @@
+namespace devbench
+
+test "frame replay separates live, capture and playback settings" {
+    provide { std.sys.Host } {
+        let catalog = Map.new<str, LocationSpec>()
+        let paths = RunnerPaths {}
+        let id = "b".repeat(64)
+        let sweep = "sweep --build base --locations city"
+        let abba = "abba --a base --b host --locations city"
+        let capture = parse_command("$sweep --record-frames --profile-only --motion still,orbit360".split(" "))?
+        let record = benchmark_plan(capture, catalog, paths)?
+        assert record.record_frames && record.profile_only && record.replay_frames.is_none()
+        let replay = parse_command("$abba --replay-frames $id --profile --capture".split(" "))?
+        let play = benchmark_plan(replay, catalog, paths)?
+        assert play.replay_frames == .Some(id.clone()) && !play.record_frames && play.capture && !play.profile_only
+        assert benchmark_workload(play)?.contains(id)
+        for args in ["$sweep --record-frames", "$abba --record-frames", "$sweep --profile-only --replay-frames $id",
+            "$sweep --profile-only --record-frames --replay-frames $id", "$abba --replay-frames invalid",
+            "$abba --replay-frames $id --strict-scene", "$abba --replay-frames $id --hold-enemies",
+            "$abba --replay-frames $id --motion still,still", "$abba --replay-frames $id --capture-once"] {
+            let cmd = parse_command(args.split(" "))?
+            assert (try benchmark_plan(cmd, catalog, paths)).is_err()
+        }
+        let fx = RunnerPaths { backend: .Fx }
+        assert (try benchmark_plan(capture, catalog, fx)).is_err()
+        assert (try benchmark_plan(replay, catalog, fx)).is_err()
+        assert (try frame_key("../bad", "still")).is_err()
+        assert (try frame_key("park", "other")).is_err()
+        assert frame_key("park", "orbit360")? == "park_orbit360"
+    }
+}
+
+test "replay identity never accepts live or unrelated frame streams" {
+    let a = std.json.Value.parse(r#"{"frame_replay":"a","results":[{"location":"park","fps":60}]}"#)?
+    let b = std.json.Value.parse(r#"{"frame_replay":"b","results":[{"location":"park","fps":62}]}"#)?
+    let live = std.json.Value.parse(r#"{"results":[{"location":"park","fps":61}]}"#)?
+    assert (try compare_summary_values(a, .Some(live))).is_err()
+    assert (try compare_summary_values(a, .Some(b))).is_err()
+    assert (try compare_summary_values(a, .Some(a.clone()))).is_ok()
+}
+
+test "only frame diagnostics insert a private proxy into NVR staging" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.Env.Test.set("HOME", "/test/home")
+        std.sys.Env.Test.set("DEVBENCH_FRAME_DIR", "ignored")
+        let session = runner_fixture("/test")
+        let paths = RunnerPaths { project: "/devbench", state_root: "/test" }
+        let opts = GameOptions { frame_dir: "/test/private", frame_record: true }
+        assert (try game_command(session, opts, paths)).is_err()
+        session.build = "fixture"
+        let usual = game_command(session, GameOptions {}, paths)?
+        assert !usual.env.contains("DEVBENCH_FRAME_DIR") && !usual.argv.contains("/devbench/replay/build")
+        let record = game_command(session, opts, paths)?
+        assert record.argv.contains("/devbench/replay/build")
+        assert record.env.get("DEVBENCH_FRAME_MODE")? == "record"
+        opts.frame_record = false
+        let play = game_command(session, opts, paths)?
+        assert play.env.get("DEVBENCH_FRAME_MODE")? == "playback"
+        assert play.env.get("DEVBENCH_FRAME_DIR")? == "Z:/test/private"
+    }
+}
