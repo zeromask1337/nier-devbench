@@ -58,6 +58,7 @@ pub struct CompareScenario {
 
 @derive(std.Json)
 pub struct CompareReport {
+    @std.Json(omit_empty) pub frame_replay: Option<str> = .None
     pub label_a: str
     pub label_b: str
     pub exploratory: bool = false
@@ -422,18 +423,31 @@ priv fn CompareInputs.check_views(mut c: CompareInputs, split: bool) {
     }
 }
 
+priv fn comparison_recording(doc: std.json.Value) -> str fails { DevError } {
+    let .Some(value) = doc.get_view("frame_replay") else { return "" }
+    let id = value.as_str() ?? ""
+    if !is_hex64(id) { fail value_err("Invalid frame recording ID") }
+    if doc.get_view("scene_quality").is_some() { fail value_err("Frame replay cannot report live scene quality") }
+    if doc.get_view("results") is .Some(rows) {
+        for i in 0..rows.len() {
+            if rows.at_view(i) is .Some(row) && row.get_view("scene").is_some() {
+                fail value_err("Frame replay cannot carry live scene observations")
+            }
+        }
+    }
+    id
+}
+
 priv fn compare_inputs(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
     label_a: str = "", label_b: str = "") -> CompareInputs fails { DevError } {
     let c = CompareInputs {}
     let identity = summary_platform(doc_a)?
+    let recording = comparison_recording(doc_a)?
     if doc_b is .Some(other) {
         check_platform(summary_platform(other)?, identity)?
-        if report_get(doc_a, "frame_replay", "") != report_get(other, "frame_replay", "") {
+        if recording != comparison_recording(other)? {
             fail value_err("Cannot compare live and replay windows or different frame recordings")
         }
-    }
-    if !report_get(doc_a, "frame_replay", "").is_empty() {
-        if doc_a.get_view("scene_quality").is_some() { fail value_err("Frame replay cannot report live scene quality") }
     }
     if identity.backend == "fx-steamos" { c.issues.push(FX_CAVEAT.clone()) }
     c.a.label = label_a.clone()
@@ -543,6 +557,7 @@ priv fn compare_summary(c: CompareInputs, doc_a: std.json.Value, doc_b: Option<s
     let gpu_a = compare_gpu(doc_a, a, b, doc_b.is_none())
     let gpu_b = if doc_b is .Some(other) { compare_gpu(other, b, a, false) } else { compare_gpu(doc_a, b, a, true) }
     .Some(CompareReport {
+        frame_replay: report_field(doc_a, "frame_replay").as_str(),
         label_a: a.label.clone(), label_b: b.label.clone(), exploratory: !c.issues.is_empty(), issues: c.issues.clone(),
         matched_count: count, geomean_a_fps: ga, geomean_b_fps: gb, geomean_delta_pct: compare_pct(ga, gb),
         pooled_a_fps: pa, pooled_b_fps: pb, pooled_delta_pct: compare_pct(pa, pb),
@@ -637,6 +652,9 @@ priv fn compare_shader_text(mut out: str, arm: str, tag: str, lists: Map<str, Ve
 
 pub fn format_compare_report(report: CompareReport) -> str {
     let out = "A  ${report.label_a}    B  ${report.label_b}    ${report.matched_count} matched scenarios"
+    if report.frame_replay is .Some(id) {
+        out.push("\nFixed D3D11 renderer throughput from recording $id. Gameplay and camera movement are excluded.")
+    }
     if report.exploratory {
         out.push("\nExploratory only")
         for issue in report.issues { out.push("\n  $issue") }

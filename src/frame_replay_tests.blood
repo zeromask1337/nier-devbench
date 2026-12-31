@@ -31,12 +31,16 @@ test "frame replay separates live, capture and playback settings" {
 }
 
 test "replay identity never accepts live or unrelated frame streams" {
-    let a = std.json.Value.parse(r#"{"frame_replay":"a","results":[{"location":"park","fps":60}]}"#)?
-    let b = std.json.Value.parse(r#"{"frame_replay":"b","results":[{"location":"park","fps":62}]}"#)?
+    let a = std.json.Value.parse(r#"{"frame_replay":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","results":[{"location":"park","fps":60}]}"#)?
+    let b = std.json.Value.parse(r#"{"frame_replay":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","results":[{"location":"park","fps":62}]}"#)?
     let live = std.json.Value.parse(r#"{"results":[{"location":"park","fps":61}]}"#)?
     assert (try compare_summary_values(a, .Some(live))).is_err()
     assert (try compare_summary_values(a, .Some(b))).is_err()
-    assert (try compare_summary_values(a, .Some(a.clone()))).is_ok()
+    let bad = std.json.Value.parse(r#"{"frame_replay":false,"results":[]}"#)?
+    assert (try comparison_recording(bad)).is_err()
+    let report = compare_summary_values(a, .Some(a.clone()))?
+    assert report.frame_replay == .Some("a".repeat(64))
+    assert format_compare_report(report).contains("Fixed D3D11")
 }
 
 test "only frame diagnostics insert a private proxy into NVR staging" {

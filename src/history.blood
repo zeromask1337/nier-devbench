@@ -234,6 +234,14 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
         entry.arms.push(move arm)
     }
     if record.exit_code != 0 { return }
+    if plan.record_frames || plan.replay_frames.is_some() {
+        for i in 0..count {
+            if plan.replay_frames is .Some(id) { entry.arms[i].configuration.push("replay_frames=$id") }
+            else { entry.arms[i].configuration.push("record_frames=true") }
+        }
+        entry.baseline_note = "Fixed frame diagnostic excluded from gameplay history"
+        return
+    }
     let (summary, kind) = history_summary(record)?
     if kind == "diagnostic" {
         if summary.command != "sweep" || plan.command != "sweep" || !summary.results.is_empty() {

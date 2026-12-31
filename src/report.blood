@@ -843,6 +843,9 @@ priv fn report_write_page(file: std.sys.AtomicFile, mut run: ReportRun) needs { 
     head.push("<title>NieR DevBench · $name</title><style>$REPORT_STYLE</style></head>\n")
     head.push("<body><main><header><div><small>NIER / DEVBENCH</small><h1>Renderer benchmark</h1></div>\n")
     head.push("<span>$name · ${zones.len()} locations</span></header>\n")
+    if report_field(run.summary, "frame_replay").as_str() is .Some(id) {
+        head.push("<aside><strong>Fixed D3D11 renderer throughput</strong> · Recording ${report_escape(id)}. Each view repeats one frame. Gameplay and camera motion are excluded.</aside>")
+    }
     if !run.issues.is_empty() {
         head.push("<aside><strong>Exploratory only</strong><ul>")
         for issue in run.issues { head.push("<li>${report_escape(issue)}</li>") }
