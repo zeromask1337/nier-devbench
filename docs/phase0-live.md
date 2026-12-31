@@ -86,6 +86,12 @@ factory failures, overflow or dropped detail.
 | Render targets, including resolves | 204 target IDs | 221 textures | 3,206.882 |
 | DDS | 131 distinct descriptors | 7,092 textures | 2,357.992 |
 
+The [allocation table](phase0-resources.tsv) contains all 221 target
+textures and 131 DDS descriptors from this snapshot. Each primary and its
+resolve share a target ID. For per-texture totals, multiply `logical_bytes`
+by `count` and sum. The primary's `target_logical_bytes` already includes
+its resolve. Blank target names correspond to null names in the snapshot.
+
 Of 221 individual target textures, 90 had names. For example, ID 61
 was `g_BloomTexture[0]` at 800×450 in DXGI format 26, 1× and 1.3733 MiB.
 All 93 rows at 2560×1440 had null names. Use their target IDs and
