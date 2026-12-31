@@ -435,8 +435,9 @@ eligible set edge and no eligible clear edge. The analysis receipt is
 `bd0f222abb5dbedb08429f1b5731fe23ba87d452c11e103f9d79ac1bc5ae938e`.
 Treat the flag as an observation of engine state. Even active gameplay
 callbacks with a positive count cannot establish combat safety or grant
-the companion ownership of the flag. DevBench keeps `enemy_ai_frozen`
-false and never writes bit 29.
+the companion ownership of the flag. DevBench never writes bit 29.
+The optional [enemy behavior control](scene-quality.md#controlling-enemy-behavior)
+records its own stop decisions separately from those two native inputs.
 
 A second stock session used 128 rows per segment. After the set edge,
 `warp city_ruins_crater` returned to a scene with the bit clear. The

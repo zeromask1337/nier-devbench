@@ -423,8 +423,10 @@ has no benchmark pose and is excluded from `--locations all`.
 
 Each timing row records [scene quality](docs/scene-quality.md), including
 observed player pinning, enemy AI state and camera drift. Keep Forest Kingdom
-as a separate stress run. Use `--strict-scene` on `sweep` or `abba` to reject
-unverified scenes. The shipped catalog has no confirmed quiet locations yet.
+as a separate stress run. For controlled comparisons on Linux NVIDIA use
+`--hold-enemies --strict-scene` on `sweep` or `abba`. This requires observed
+enemy stops throughout the timed interval. The catalog has no scenes
+certified to be combat-free without controls.
 
 ## Agent workflow and evidence
 

@@ -388,3 +388,11 @@ test "queue refuses damaged journals, swapped valid receipts and missing evidenc
         assert fake_queue(paths, true, mut trace)? == journal && trace.dirs.len() == 4
     } }
 }
+
+test "queued held comparisons retain both independent scene controls" {
+    let (_, args) = queue_command(QueueJob { a: "one", b: "two", locations: "desert_center",
+        hold_enemies: true, strict_scene: true }, "out")?
+    assert args.contains("--hold-enemies") && args.contains("--strict-scene")
+    let (_, plain) = queue_command(QueueJob { a: "one", b: "two", locations: "desert_center" }, "out")?
+    assert !plain.contains("--hold-enemies") && !plain.contains("--strict-scene")
+}

@@ -227,6 +227,7 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
             "profile=${plan.profile}", "profile_draws=${plan.profile_draws}", "capture=${plan.capture}",
             "capture_once=${plan.capture_once}", "stabilize=${plan.stabilize}", "keep_steam=${plan.keep_steam}"])
         if plan.proton_amd_contrib { arm.configuration.push("proton_amd_contrib=true") }
+        if plan.hold_enemies { arm.configuration.push("hold_enemies=true") }
         if plan.cpu_slices { arm.configuration.push("cpu_slices=true") }
         if plan.cpu_segment_rows is .Some(size) { arm.configuration.push("cpu_segment_rows=$size") }
         entry.arms.push(move arm)

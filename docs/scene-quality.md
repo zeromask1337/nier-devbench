@@ -1,7 +1,8 @@
 # Scene quality for timed benchmarks
 
-A pinned player can still be surrounded by moving enemies. The companion
-accepts a request to freeze enemies and reports `enemy_ai_frozen=false`.
+A pinned player can still be surrounded by moving enemies. Normal runs
+leave their behavior alone. Use `--hold-enemies` on Linux NVIDIA to
+suppress their behavior updates while the player is pinned.
 Forest Kingdom's restart can trigger a scripted ambush. Keep it in a
 separate **stress run** with its own output directory and report its results
 separately from quiet views. Keep slow visits as well as fast ones.
@@ -44,13 +45,38 @@ fail, DevBench finishes the planned sessions and cleanup, writes the rows
 and reasons to `summary.json`, withholds the automatic comparison and exits
 with an error. It never retries a scene based on its FPS.
 
-**The shipped catalog has no confirmed quiet locations yet.** Forest Kingdom
-declares `combat_free: false`. The other locations leave this field unknown.
-With the current companion, these views all fail the strict check. Use the
-default for exploration. Set `combat_free: true` only after independently
-verifying a quiet checkpoint under repeat visits. A stable pose alone
-cannot establish that. A future confirmed AI freeze at an unclassified
-location would also satisfy the actor check. A known ambush always fails.
+**The catalog makes no unconditional claim of quiet gameplay.** Forest
+Kingdom declares `combat_free: false`. The other benchmark locations leave
+this field unknown. A known ambush always fails strict preflight, including
+with the hold enabled. Keep such scenes as separate stress cases.
+
+## Controlling enemy behavior
+
+Use identical settings on both arms. For example, with staged builds A and B
+and an unused output path, run
+
+```bash
+"$DB" abba --a "$A" --b "$B" --hold-enemies --strict-scene \
+  --locations amusement_park,city_ruins_center,flooded_city,desert_center,abandoned_factory \
+  --motion still,orbit360 --blocks 2 --seconds 6 --warmup 15 --profile --out "$OUT"
+```
+
+The [companion](re-offsets.md#enemy-behavior-control) only installs the
+extra site for an explicit request. The initial reply reports a pin and
+its `enemy_hold_since` tick. At that point `enemy_ai_frozen` is false.
+Preparation requires six consecutive gameplay ticks with a stop decision.
+Both boundary observations must show the same pin epoch, progressing
+`enemy_hold_blocked` counts and a run of `enemy_hold_ticks` that advanced
+by exactly the frame delta. A missed tick, native pause or simulation veto
+breaks continuity. The final state is refreshed past the first publication
+seen at the end of timing. A boolean alone cannot prove coverage.
+
+This exercises the engine's enemy stop branch. It changes the workload.
+Keep active gameplay, held gameplay and combat stress results separate.
+The gate neither stops scripted spawns nor fixes time of day, particles,
+cloth, HUD animations or worker scheduling. Test matching poses and compare
+per-view changes as well as aggregate FPS. An empty view without any
+observed enemy callbacks cannot certify the control.
 
 ## Inspecting a row
 

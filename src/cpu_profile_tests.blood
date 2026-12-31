@@ -35,6 +35,7 @@ test "CPU CLI and session flags are opt in on both backends" {
             assert parsed.is_none()
         }
         std.sys.Env.Test.set("HOME", "/test/home")
+        std.sys.Env.Test.set("DEVBENCH_HOLD_ENEMIES", "1")
         std.sys.Env.Test.set("DEVBENCH_CPU_PROFILE", "1")
         std.sys.Env.Test.set("DEVBENCH_CPU_SLICES", "1")
         std.sys.Env.Test.set("DEVBENCH_CPU_LOG", "untrusted")
@@ -47,10 +48,12 @@ test "CPU CLI and session flags are opt in on both backends" {
             opts.cpu_log = mode == 1
             opts.cpu_segment_rows = if mode == 3 { .Some(128) } else { .None }
             opts.cpu_profile = mode == 2
+            opts.hold_enemies = mode == 1
             let linux = game_command(session, opts, paths)?
+            assert linux.env.contains("DEVBENCH_HOLD_ENEMIES") == opts.hold_enemies
             let fx = fx_command(session, opts, paths)?
             let args = std.text.join(fx_service(session, fx)?, " ")
-            for key in ["DEVBENCH_CPU_LOG", "DEVBENCH_CPU_PROFILE", "DEVBENCH_CPU_SLICES", "DEVBENCH_CPU_SEGMENT_ROWS"] {
+            for key in ["DEVBENCH_HOLD_ENEMIES", "DEVBENCH_CPU_LOG", "DEVBENCH_CPU_PROFILE", "DEVBENCH_CPU_SLICES", "DEVBENCH_CPU_SEGMENT_ROWS"] {
                 let unset = args.find("-u $key ")?
                 assert unset < args.find(" DISPLAY=:1 ")?
                 if fx.env.get_view(key) is .Some(value) { assert unset < args.find(" $key=$value ")? }

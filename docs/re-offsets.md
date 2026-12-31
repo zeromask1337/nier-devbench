@@ -434,10 +434,24 @@ The stock EXE does not establish a safe global enemy or partner freeze.
 * `760CB7` can skip the entire ordinary simulation call at `760EDF`.
   `763A0B..763A17` tests bit 9 of `1029BBC` and can skip camera processing.
 
-Consequently `freeze_enemies` is accepted but `enemy_ai_frozen` stays false.
+### Enemy behavior control
+
+Only `--hold-enemies` enables the extra DevBench site on Linux NVIDIA.
 `stabilized` reports the controlled player pin only. The Forest Kingdom
 restart remains susceptible to the scripted ambush. Neither the castle
 restart nor a terminal's occupied position is verified replacement ground.
+
+The worker selected by `4E476D` processes the effective object category.
+The equality branch at `4A03D3` reaches `4A0478` only for `20000`. The
+companion checks the bytes of that path and substitutes a single 10-byte
+TEST with a five-byte NOP and near CALL to a leaf. With no active request,
+the leaf tests the original simulation word. With a held pin it counts the
+decision and returns ZF clear. The original JNZ at `4A0482` then selects
+`4A0415` and the engine writes 1 to the current behavior's `+69C` and
+continues the worker loop. Both paths overwrite RAX before its next use.
+The companion never sets or clears either native flag or retains any actor
+pointer. It releases its own request on unpin, failed pin, travel, phase
+change or loss of the controlled player. See the [interval checks](scene-quality.md#controlling-enemy-behavior).
 
 ## Camera and the pre-matrix call
 

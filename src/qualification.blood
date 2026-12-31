@@ -50,6 +50,7 @@ priv struct ControlConfiguration {
     seconds: f64
     warmup: f64
     stabilize: bool
+    hold_enemies: bool
     profile: bool
     profile_draws: bool
     capture: bool
@@ -88,7 +89,7 @@ priv fn control_configuration(record: CommandRecord, plan: BenchmarkPlan, catalo
     ControlConfiguration {
         build: stage.name.clone(), build_evidence: stage.evidence.clone(), options: plan.arm_options[0].clone(),
         locations: plan.locations.clone(), motions: plan.motions.clone(), seconds: plan.seconds, warmup: plan.warmup,
-        stabilize: plan.stabilize, profile: plan.profile, profile_draws: plan.profile_draws,
+        stabilize: plan.stabilize, hold_enemies: plan.hold_enemies, profile: plan.profile, profile_draws: plan.profile_draws,
         capture: plan.capture, capture_once: plan.capture_once, keep_steam: plan.keep_steam,
     }
 }
