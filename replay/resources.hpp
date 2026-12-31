@@ -28,6 +28,12 @@ public:
     void read(FILE*);
     uint32_t omittedAttachments() const noexcept;
 
+    // Decoder reports resource uses, including aliases through views.
+    enum class Access { Read, Modify, Discard };
+    void use(uint32_t id, Access);
+    void prepareReplay();
+    void restart();
+
     // Borrowed until destruction. Keep every queried interface alive, including
     // when a resource is used through both its concrete type and a base type.
     template<class T> T* get(uint32_t id) const {

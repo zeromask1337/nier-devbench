@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <functional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -165,7 +166,14 @@ struct Shape {
 
 bool snapshot(ID3D11DeviceContext* ctx, ID3D11Resource* source, ID3D11Resource* staging,
               const Shape& shape, uint8_t* dst) {
+    // A false in-game predicate would suppress our copy. Leave the game's
+    // predicate, sense and reference count exactly as we found them.
+    ComPtr<ID3D11Predicate> predicate;
+    BOOL sense = FALSE;
+    ctx->GetPredication(&predicate, &sense);
+    if (predicate) ctx->SetPredication(nullptr, FALSE);
     ctx->CopyResource(staging, source);
+    if (predicate) ctx->SetPredication(predicate.Get(), sense);
     UINT index = 0;
     for (auto sub : shape.subs) {
         D3D11_MAPPED_SUBRESOURCE map{};
@@ -242,6 +250,66 @@ struct Resources::Impl {
     };
     std::unordered_map<IUnknown*, uint32_t> ids;
     std::vector<Record> records;
+
+    // At decode time only. Views and their resources share a single entry.
+    // Every restart submits the same restoration work, including warm-up.
+    struct Use {
+        uint32_t parent = 0;
+        bool touched = false, modified = false, replaces = false, missing = false;
+        std::function<void()> backup, restore;
+    };
+    std::vector<Use> uses;
+    std::vector<std::function<void()>> resets;
+    bool prepared = false;
+
+    template<class T, class D, auto create>
+    void track(T* obj, D desc, bool missing) {
+        if (desc.Usage == D3D11_USAGE_IMMUTABLE) return;
+        auto& use = uses.back();
+        use.missing = missing;
+        if (missing) return;
+        // Only touched write destinations need a saved copy. Textures that
+        // are merely sampled can constitute most of the capture.
+        use.backup = [this, obj, desc, index = uses.size()-1]() mutable {
+            Shape shape(desc);
+            account(shape);
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            desc.BindFlags = 0;
+            if constexpr (std::is_same_v<T, ID3D11Buffer>) desc.StructureByteStride = 0;
+            ComPtr<T> saved;
+            check((device.Get()->*create)(&desc, nullptr, saved.GetAddressOf()), "create frame restore source");
+            require(saved.Get() && saved.Get() != obj, "invalid frame restore source");
+            context->CopyResource(saved.Get(), obj);
+            uses[index].restore = [this, obj, saved] { context->CopyResource(obj, saved.Get()); };
+        };
+    }
+
+    // D3D11 cannot stage multisampled attachments. Seed an omitted target
+    // with an explicit, deterministic clear. A full reference-image check
+    // remains mandatory to detect dependence on earlier contents.
+    template<class T, class D>
+    void trackView(uint32_t parent, T* view, const D& desc) {
+        uses.back().parent = parent;
+        auto& use = uses.at(parent - 1);
+        if (!use.missing || use.restore) return;
+        if constexpr (std::is_same_v<T, ID3D11DepthStencilView>) {
+            if (desc.Flags || (desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2DMS &&
+                               desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D)) return;
+            UINT flags = D3D11_CLEAR_DEPTH;
+            if (desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                flags |= D3D11_CLEAR_STENCIL;
+            use.restore = [this, view, flags] { context->ClearDepthStencilView(view, flags, 1.0f, 0); };
+        } else if constexpr (std::is_same_v<T, ID3D11RenderTargetView>) {
+            if (desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2DMS &&
+                desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D) return;
+            use.restore = [this, view] {
+                const FLOAT black[4]{};
+                context->ClearRenderTargetView(view, black);
+            };
+        }
+    }
 
     void account(const Shape& shape) {
         footprint += shape.bytes * shape.samples;
@@ -405,12 +473,21 @@ struct Resources::Impl {
         } else {
             D desc = in.take<D>();
             if constexpr (std::is_base_of_v<ID3D11Resource, T>) {
+                auto before = omitted;
                 obj = loadData<T, D, create>(in, desc);
+                if (omitted != before) {
+                    if constexpr (std::is_same_v<T, ID3D11Texture2D>) {
+                        require(desc.ArraySize == 1 && desc.MipLevels == 1, "cannot seed omitted attachment array or mips");
+                    } else throw std::runtime_error("cannot seed omitted non-2D attachment");
+                }
+                track<T, D, create>(obj.Get(), desc, omitted != before);
             } else if constexpr (std::is_base_of_v<ID3D11View, T>) {
-                auto target = resources.get<ID3D11Resource>(in.take<uint32_t>());
+                auto parent = in.take<uint32_t>();
+                auto target = resources.get<ID3D11Resource>(parent);
                 require(target, "null D3D11 view target");
                 in.expect(0);
                 check((device.Get()->*create)(target, &desc, obj.GetAddressOf()), "recreate view");
+                trackView(parent, obj.Get(), desc);
             } else {
                 in.expect(0);
                 check((device.Get()->*create)(&desc, obj.GetAddressOf()), "recreate state/query");
@@ -525,6 +602,7 @@ void Resources::read(FILE* file) {
             std::unique_ptr<uint8_t[]> bytes(new uint8_t[size]);
             consume(file, bytes.get(), size);
             require(r.device.Get(), "missing D3D11 playback device");
+            r.uses.emplace_back();
             auto ref = (r.*Impl::codecs[kind].load)({bytes.get(), size});
             objects_.push_back({std::move(ref)});
         }
@@ -535,4 +613,36 @@ void Resources::read(FILE* file) {
         objects_.clear();
         throw;
     }
+}
+
+void Resources::use(uint32_t id, Access access) {
+    if (!id) return;
+    auto& r = *impl_;
+    require(!r.prepared && id <= r.uses.size(), "invalid resource use");
+    const auto parent = r.uses[id - 1].parent;
+    auto& use = r.uses[(parent ? parent : id) - 1];
+    if (!use.touched) use.replaces = access == Access::Discard;
+    use.touched = true;
+    use.modified |= access != Access::Read;
+}
+
+void Resources::prepareReplay() {
+    auto& r = *impl_;
+    require(r.reading && !r.prepared && r.context, "invalid replay reset state");
+    r.prepared = true;
+    r.context->ClearState();
+    for (auto& use : r.uses) {
+        if (!use.touched || use.replaces || (!use.modified && !use.missing)) continue;
+        if (use.backup) use.backup();
+        require(bool(use.restore), "cannot restore a modified or omitted resource");
+        r.resets.push_back(std::move(use.restore));
+    }
+    r.uses.clear();
+}
+
+void Resources::restart() {
+    auto& r = *impl_;
+    require(r.prepared, "missing replay reset state");
+    r.context->ClearState();
+    for (const auto& reset : r.resets) reset();
 }

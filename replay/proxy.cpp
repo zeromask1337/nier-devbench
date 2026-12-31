@@ -273,10 +273,13 @@ public:
             throw std::runtime_error("trailing resource data");
         readCommands(*resources, file.get());
         if (_ftelli64(file.get()) != h.resources) throw std::runtime_error("command length");
+        if (h.omitted != resources->omittedAttachments()) throw std::runtime_error("attachment count mismatch");
+        resources->prepareReplay();
         for (int i = 0; i < 32; ++i) play();
         signal("done", key);
     }
     void play() {
+        resources->restart();
         playCommands(immediate);
         check(chain->Present(0, 0), "replay present");
     }

@@ -597,11 +597,32 @@ struct Reader {
         return p;
     }
 
+    Op operation{};
+    UINT resourceSlot = 0;
+
+    // This is a conservative write set, computed at decode time. A view
+    // bound as an output is treated as writable even if no draw follows.
+    template<class T> void note(uint32_t id) {
+        using Access = Resources::Access;
+        if constexpr (std::is_same_v<T, SRV*>) {
+            resources.use(id, operation == Op::GenerateMips ? Access::Modify : Access::Read);
+        } else if constexpr (std::is_same_v<T, RTV*> || std::is_same_v<T, DSV*> || std::is_same_v<T, UAV*>) {
+            resources.use(id, Access::Modify);
+        } else if constexpr (std::is_same_v<T, Buffer*>) {
+            const bool output = operation == Op::SOSetTargets || operation == Op::CopyStructureCount;
+            resources.use(id, output ? Access::Modify : Access::Read);
+        } else if constexpr (std::is_same_v<T, Resource*>) {
+            // Copy and resolve destinations precede their sources.
+            resources.use(id, resourceSlot++ == 0 ? Access::Modify : Access::Read);
+        }
+    }
+
     template<class T> T get(bool nullable = false) {
         if constexpr (std::is_pointer_v<T>) {
             auto id = get<uint32_t>();
             auto obj = resources.get<std::remove_pointer_t<T>>(id);
             require(obj || (!id && nullable), "missing D3D11 command object");
+            note<T>(id);
             return obj;
         } else {
             static_assert(wireType<T>);
@@ -656,7 +677,9 @@ struct Reader {
     }
 
     Action map() {
-        auto r = get<Resource*>();
+        auto id = get<uint32_t>();
+        auto r = resources.get<Resource>(id);
+        require(r, "missing Map resource");
         UINT sub = get<UINT>();
         auto type = get<D3D11_MAP>();
         UINT flags = get<UINT>();
@@ -664,6 +687,11 @@ struct Reader {
                 !(flags & ~D3D11_MAP_FLAG_DO_NOT_WAIT), "invalid Map");
         for (auto m : active) require(m->resource != r || m->sub != sub, "duplicate Map");
         auto shape = layout(r, sub, nullptr);
+        D3D11_RESOURCE_DIMENSION kind{};
+        r->GetType(&kind);
+        const bool full = type == D3D11_MAP_WRITE_DISCARD && kind == D3D11_RESOURCE_DIMENSION_BUFFER;
+        resources.use(id, full ? Resources::Access::Discard :
+                          type == D3D11_MAP_READ ? Resources::Access::Read : Resources::Access::Modify);
         frame.maps.emplace_back(std::make_unique<Mapping>(Mapping{r, sub, type, shape, {}, {}}));
         auto m = frame.maps.back().get();
         active.push_back(m);
@@ -722,6 +750,8 @@ struct Reader {
 
     Action next() {
         auto code = get<Op>();
+        operation = code;
+        resourceSlot = 0;
         switch (code) {
 #define SIMPLE(name, params, args, nullable) case Op::name: return simple(&Context::name, nullable);
             SIMPLE_CALLS(SIMPLE)

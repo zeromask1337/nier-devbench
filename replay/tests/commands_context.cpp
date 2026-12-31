@@ -2,6 +2,7 @@
 #define CINTERFACE
 #include <d3d11.h>
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -155,9 +156,13 @@ void prepareBoundary(bool play) {
     std::memset(bytes, 0, sizeof bytes);
 }
 
-int main() {
+int main(int argc, char** argv) {
     setup();
     runCommands(&device, &context, &live);
     assert(!refs && !mapped && draws == 3 && copies == 1 && clears == 3 && unsupported == 1);
     assert(maps == 9 && bytes[0] == 0x56 && bytes[6] == 0x7b && bytes[15] == 0x56);
+    if (argc == 2) {
+        auto done = std::fopen(argv[1], "wb");
+        if (!done || std::fputs("ok", done) < 0 || std::fclose(done)) return 1;
+    }
 }

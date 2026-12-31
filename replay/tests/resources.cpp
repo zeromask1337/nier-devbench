@@ -5,6 +5,7 @@
 #include <cstring>
 
 void changeTexture();
+void changeFrame();
 
 template<class Fn> void rejects(Fn fn) {
     try { fn(); }
@@ -89,6 +90,18 @@ void runDataTests(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
     replay.read(file);
     assert(replay.get<ID3D11Buffer>(1) && replay.get<ID3D11Texture3D>(2));
     assert(replay.get<ID3D11Texture2D>(3) == replayBack && !replay.omittedAttachments());
+    rejects([&] { replay.restart(); });
+    replay.use(1, Resources::Access::Discard);
+    replay.use(1, Resources::Access::Modify);
+    replay.use(2, Resources::Access::Read);
+    replay.use(3, Resources::Access::Read);
+    replay.use(3, Resources::Access::Modify);
+    replay.prepareReplay();
+    rejects([&] { replay.prepareReplay(); });
+    for (int i = 0; i < 2; ++i) {
+        changeFrame();
+        replay.restart();
+    }
     std::fclose(file);
 }
 

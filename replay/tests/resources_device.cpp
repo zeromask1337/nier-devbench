@@ -44,7 +44,12 @@ template<class T, class V> void privateData(V& v) {
 
 ID3D11Texture2DVtbl textureTable{};
 ID3D11Texture2D cube{&textureTable}, staging{&textureTable}, restored{&textureTable}, msaa{&textureTable};
-ID3D11Texture2D back{&textureTable}, replayBack{&textureTable};
+ID3D11Texture2D back{&textureTable}, replayBack{&textureTable}, pristine{&textureTable};
+ID3D11PredicateVtbl predicateTable{};
+ID3D11Predicate predicate{&predicateTable};
+ID3D11Predicate* current = &predicate;
+UINT cleared, saved, restoredFrames;
+BYTE livePixel = 17, initialPixel = 0;
 ID3D11Texture3DVtbl volumeTable{};
 ID3D11Texture3D volume{&volumeTable}, stagedVolume{&volumeTable};
 ID3D11BufferVtbl bufferTable{};
@@ -63,6 +68,7 @@ UINT copies, maps, unmaps, updates;
 bool changed;
 
 void setup() {
+    init<ID3D11Predicate>(predicateTable, IID_ID3D11Predicate);
     init<ID3D11Device>(deviceTable, IID_ID3D11Device);
     init<ID3D11DeviceContext>(contextTable, IID_ID3D11DeviceContext);
     init<ID3D11Texture2D>(textureTable, IID_ID3D11Texture2D, true);
@@ -99,7 +105,29 @@ void setup() {
         d->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
         d->TextureCube.MipLevels = 4;
     };
+    contextTable.GetPredication = [](ID3D11DeviceContext*, ID3D11Predicate** p, BOOL* sense) {
+        *p = current;
+        *sense = TRUE;
+    };
+    contextTable.SetPredication = [](ID3D11DeviceContext*, ID3D11Predicate* p, BOOL sense) {
+        assert((p == &predicate && sense == TRUE) || (!p && !sense));
+        current = p;
+    };
+    contextTable.ClearState = [](ID3D11DeviceContext*) { current = nullptr; ++cleared; };
     contextTable.CopyResource = [](ID3D11DeviceContext*, ID3D11Resource* dst, ID3D11Resource* src) {
+        assert(!current);
+        if (src == reinterpret_cast<ID3D11Resource*>(&replayBack)) {
+            assert(dst == reinterpret_cast<ID3D11Resource*>(&pristine));
+            initialPixel = livePixel;
+            ++saved;
+            return;
+        }
+        if (src == reinterpret_cast<ID3D11Resource*>(&pristine)) {
+            assert(dst == reinterpret_cast<ID3D11Resource*>(&replayBack));
+            livePixel = initialPixel;
+            ++restoredFrames;
+            return;
+        }
         if (src == reinterpret_cast<ID3D11Resource*>(&volume))
             assert(dst == reinterpret_cast<ID3D11Resource*>(&stagedVolume));
         else if (src == reinterpret_cast<ID3D11Resource*>(&buffer))
@@ -160,6 +188,9 @@ void setup() {
         if (d->Usage == D3D11_USAGE_STAGING) {
             assert(!src && !d->MiscFlags && !d->BindFlags && d->CPUAccessFlags == D3D11_CPU_ACCESS_READ);
             *out = &staging;
+        } else if (d->Usage == D3D11_USAGE_DEFAULT && d->BindFlags == 0) {
+            assert(!src && d->Width == 3 && d->Height == 2);
+            *out = &pristine;
         } else if (d->SampleDesc.Count == 4) {
             assert(!src && d->BindFlags == D3D11_BIND_DEPTH_STENCIL);
             *out = &msaa;
@@ -199,22 +230,29 @@ void setup() {
 }
 } // namespace
 
-void changeTexture() { changed = true; }
+void changeTexture() { assert(current == &predicate); changed = true; }
+void changeFrame() { assert(livePixel == 17); livePixel = 92; }
 void runTests(ID3D11Device*, ID3D11DeviceContext*, ID3D11ShaderResourceView*, ID3D11Texture2D*,
               ID3D11Texture2D*, ID3D11InputLayout*, ID3D11VertexShader*);
 void runDataTests(ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11Texture2D*,
                   ID3D11Buffer*, ID3D11Texture3D*);
 void runReadFailureTests(ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11Buffer*);
 
-int main() {
+int main(int argc, char** argv) {
     setup();
     runTests(&device, &context, &view, &cube, &msaa, &layout, &shader);
     assert(copies == 1 && maps == 24 && unmaps == maps);
     runDataTests(&device, &context, &back, &replayBack, &buffer, &volume);
     assert(copies == 4 && maps == 27 && unmaps == maps && updates == 1);
+    assert(cleared == 3 && saved == 1 && restoredFrames == 2 && livePixel == 17);
+    current = &predicate;
     contextTable.Map = [](ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP,
                           UINT, D3D11_MAPPED_SUBRESOURCE*) -> HRESULT { return E_FAIL; };
     runReadFailureTests(&device, &context, &back, &buffer);
-    assert(copies == 6 && unmaps == 27);
+    assert(copies == 6 && unmaps == 27 && current == &predicate);
     std::puts("D3D11 resource capture, replay, identity and malformed stream checks passed");
+    if (argc == 2) {
+        auto done = std::fopen(argv[1], "wb");
+        if (!done || std::fputs("ok", done) < 0 || std::fclose(done)) return 1;
+    }
 }

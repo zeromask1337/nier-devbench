@@ -32,7 +32,9 @@ if [[ ${1-} == --check ]]; then
         if [[ $name == commands ]]; then sources+=(commands.cpp); fi
         "$cxx" "${args[@]}" -DNOMINMAX -I. "${sources[@]}" tests/"$name"*.cpp \
             -ldxguid -luuid -o "$work/$name.exe"
-        "$wine" "$work/$name.exe"
+        # A wrapper that returns before running the fixture cannot pass.
+        "$wine" "$work/$name.exe" "Z:$work/$name.passed"
+        [[ -s "$work/$name.passed" ]] || { echo "Missing Win64 $name completion marker" >&2; exit 1; }
         echo "PASS: $name"
     done
 fi
