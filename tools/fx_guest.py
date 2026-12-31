@@ -96,7 +96,11 @@ if run.returncode or len(ids) != 1:
             group, phase_hash = map(int, observed[0])
             if phase_hash <= 0xffffffff:
                 reason = f"phase mismatch group {group} hash {phase_hash}"
-    if "devbench: cpu_stop:" in run.stderr:
+    if "devbench: Companion did not start the requested CPU recording" in run.stderr:
+        reason = "CPU recording failed to start"
+    elif "devbench: cpu_status:" in run.stderr:
+        reason = "CPU status failed"
+    elif "devbench: cpu_stop:" in run.stderr:
         reason = "CPU stop failed"
     if not reason:
         reason = f"signal {abs(run.returncode)}" if run.returncode < 0 else "unclassified failure"
