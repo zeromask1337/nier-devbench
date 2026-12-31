@@ -7,6 +7,7 @@ at native resolution. Revisit C2 only if a new capture shows a regression.
 
 See the [live measurements](phase0-live.md) for separate timed windows,
 Quality with the fast upscaler, engine counters and the host comparison.
+The Quality columns below use FidelityFX FSR 3.1.4.
 
 ## What changed
 
@@ -40,11 +41,13 @@ Scope time can include other work. The native repeat kept Factory R26 at
 4.23 ms and Forest effects at 2.62 ms. Park's scene tick dropped to 2.48 ms
 on the repeat, so prioritize measuring its variance before optimizing it.
 
-- **Phase 1** — Use the draw, replay and lane timers to separate submission
-  cost from game work and synchronization. Scene share alone cannot
-  establish a CPU bottleneck.
+- **Phase 1** — Start with serial replay in Forest Kingdom. The separate
+  [engine captures](phase0-live.md#engine-timings-by-zone) measured
+  4.07 ms per replay at native and 4.06 ms with fast Quality. Test the
+  state cache in Park, which had over 90,000 flushes per 24-tick sample.
 - **Phase 2** — Native occupancy peaked at 5,132 of 6,144 MiB. Check the
-  actual render-target descriptors and lifetimes before reducing buffers.
+  [render-target descriptors](phase0-resources.tsv) and lifetimes before
+  reducing buffers.
   Cumulative resource creation and concurrent device occupancy differ.
 - **Phase 3** — Target R26 in Factory and effects in Flooded City and
   Forest. Keep the Quality compute scope separate until attributed.

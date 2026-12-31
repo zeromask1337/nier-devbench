@@ -13,6 +13,13 @@ zero Vulkan validation errors and zero active patches. Per-view changes
 ranged from −3.230% to +2.503%. Flooded City slowed in both views
 across both host revisions. Individual regressions remain unresolved.
 
+[Engine timings by zone](#engine-timings-by-zone) ·
+[Allocation table](phase0-resources.tsv) ·
+[Mac FX](#mac-fx-pass-classification) ·
+[Native FPS](#timed-native-control) ·
+[Fast Quality FPS](#timed-views) ·
+[Host validation](#revised-no-op-host)
+
 ## Evidence and reproduction
 
 The [live receipt ledger](phase0-live-evidence.tsv) lists command arguments,
@@ -38,6 +45,69 @@ All three ran `test-nvr --gpu --require-nvidia --dxvk`
 and `build-nvr --dxvk` with the Blood workflows cache. The test runs did
 not request private shader replay. The live checks used isolated launch
 directories and no visual comparisons.
+
+## Engine timings by zone
+
+**Test serial replay in Forest Kingdom first.** MainDraw averaged about
+4.30 ms per job there. Replay averaged about 4.06 ms per call. Both were
+the longest of the six views in both modes. In Amusement Park, the
+companion counted over 90,000 flush calls in each 24-tick sample. Use
+Park to test how often a state cache would avoid work. These are elapsed
+timings under instrumentation. They do not predict the savings from a patch.
+
+Each cell gives **native 8× / fast Quality** for clean NVR v3.3 on Oasis.
+MainDraw, serial replay and semaphore join are mean durations per completed
+call. HAP is the native counter averaged over ticks with a measured parent.
+
+| View | MainDraw ms | Replay ms | Join µs | HAP ms |
+| --- | ---: | ---: | ---: | ---: |
+| Amusement Park | 3.420 / 3.556 | 3.264 / 3.393 | 6.39 / 7.07 | 0.704 / 0.722 |
+| City Ruins Center | 3.222 / 3.057 | 3.024 / 2.843 | 5.43 / 4.22 | 0.829 / 0.821 |
+| Flooded City | 2.423 / 2.273 | 2.271 / 2.111 | 2.67 / 3.44 | 1.023 / 0.998 |
+| Forest Kingdom | 4.298 / 4.290 | 4.070 / 4.061 | 4.39 / 4.01 | 1.151 / 1.243 |
+| Desert Center | 2.818 / 2.661 | 2.581 / 2.423 | 5.68 / 4.33 | 0.627 / 0.650 |
+| Abandoned Factory | 2.728 / 2.969 | 2.562 / 2.804 | 4.90 / 5.65 | 0.643 / 0.605 |
+
+The two PR #15 diagnostic sweeps produced 5,970 native and 8,713 fast
+ticks. Both recordings had zero gaps, drops or pending rows. The table
+uses only the 24 consecutive present intervals in each still burst.
+Every window contained 24 scene and gameplay starts and zero vetoes.
+The mruby full-GC probe recorded no calls in these windows. The complete
+recordings also cover startup, travel and streaming.
+
+The timers accumulate **completed work between scene publications** across
+threads. A call can cross a window boundary. Native City Ruins Center
+had 23 MainDraw and replay calls each. Native Desert Center had 25 each.
+All other windows had 24 each. These counts are preserved.
+
+On the measured path MainDraw passes the `0x75E7B0` callback to
+`0x24C350`. That callback can enter serial replay through `0x75E7ED`
+→ `0x24E8A0`. Replay time is inclusive within that MainDraw path.
+Worker lanes can run concurrently. Avoid adding the totals or treating
+them as per-present CPU budgets.
+
+The [engine table](phase0-engine.tsv) includes call counts, total and mean
+durations, lane 0 and worker execution, sampled flush timings, HAP percentiles,
+frame and tick bounds and receipt labels. DevBench analyzed each full CPU
+file, each unmodified CPU subset and each matching frame timeline. All
+29 receipts, including the existing control build, verified with exit 0.
+Use `original-a` and the `interval-` rows in the [live ledger](phase0-live-evidence.tsv).
+
+For each burst the frame subset includes the preceding present plus the
+24 profiled presents. Clock offsets were interpolated from adjacent
+monotonic and raw monotonic readings taken during that session. Each
+subset contains the original CPU rows whose corrected start times fell
+between the preceding present, inclusive, and the final present, exclusive.
+All 12 selections matched the full files byte for byte. Clock alignment
+remains approximate. The engine table records the SHA-256 digests of
+those subsets and of `native.clocks` and `fast.clocks` in the parent
+directory of the sweep outputs.
+
+All 12 bursts supplied valid GPU timestamps. Native Desert again had
+24 sample-shading violations and two unknown raster counts. Fast Desert
+had two unknown counts. The new sweeps performed no additional layout
+audit or FPS comparison. The [matched host comparison](#performance)
+ran with CPU probes disabled.
 
 ## Live engine instrumentation on Oasis
 
