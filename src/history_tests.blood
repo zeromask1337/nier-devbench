@@ -61,7 +61,6 @@ priv fn history_fixture_run(paths: RunnerPaths, line: str, time: i64, fps: u64, 
         summary.results[0].capture = .Some(image.clone())
         let file = "${paths.state_root}/run-$time/$image"
         fixture_file(file, "capture")?
-        record_artifact(mut record, file)?
     }
     let json = std.json.encode(summary)
     if fault == "scene-drift" {
@@ -133,7 +132,7 @@ test "history compares the last compatible verified sweep before filtering on bu
     }
 }
 
-test "history reads queue captures with a bound summary and rechecks every artifact" {
+test "history reads ABBA captures bound by record_result and rejects a changed image" {
     provide { std.sys.Host, HostBridge } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?

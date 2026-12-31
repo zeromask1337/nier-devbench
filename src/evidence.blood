@@ -314,6 +314,16 @@ priv fn record_artifact(mut record: CommandRecord, path: str) needs { std.sys.Fs
     record.artifacts.insert(file.clone(), digest_file(file)?)
 }
 
+priv fn record_benchmark_capture(mut record: CommandRecord, dir: str, tag: str, image: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if image != "$tag.png" || image.contains("/") || image.contains("\0") {
+        fail value_err("Unexpected benchmark capture for $tag")
+    }
+    let file = std.path.join(host_realpath(dir)?, image)
+    if host_realpath(file)? != file { fail value_err("Unexpected benchmark capture path") }
+    record_artifact(mut record, file)?
+}
+
 priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, home: str = "")
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     if record.source is .Some(snapshot) && source_record(snapshot.root)? != snapshot {
@@ -331,16 +341,21 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
                 record_artifact(mut record, "$dir/cpu.csv")?
                 record_rt_sweep(mut record, output, dir)?
             }
-            if record.identity.backend == "fx-steamos" && (cmd is .Sweep { .. } || cmd is .Abba { .. }) {
+            let bind_images = match cmd {
+                .Sweep { capture, timing, .. } | .Abba { capture, timing, .. } =>
+                    capture || timing.capture_once || record.identity.backend == "fx-steamos",
+                _ => false,
+            }
+            if bind_images {
                 let json = profile_text(output)?
                 let summary = std.json.decode<RunSummary>(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary.identity, record.identity)?
                 let dir = std.path.parent(output) ?? "."
                 for row in summary.results {
-                    if row.capture is .Some(image) { record_artifact(mut record, "$dir/$image")? }
+                    if row.capture is .Some(image) { record_benchmark_capture(mut record, dir, row.tag, image)? }
                 }
                 for row in summary.diagnostics {
-                    if row.capture is .Some(image) { record_artifact(mut record, "$dir/$image")? }
+                    if row.capture is .Some(image) { record_benchmark_capture(mut record, dir, row.tag, image)? }
                 }
             }
         },
