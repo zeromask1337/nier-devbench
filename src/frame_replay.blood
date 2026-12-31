@@ -18,7 +18,10 @@ priv fn validate_frame_plan(plan: BenchmarkPlan, timing: TimingArgs, backend: Ba
     if backend != .Nvidia || timing.capture_once || plan.cpu_slices || plan.proton_amd_contrib {
         fail value_err("Use separate native Linux NVIDIA runs for frame diagnostics")
     }
-    for build in plan.builds { let _ = validate_stage_name(build)? }
+    for build in plan.builds {
+        if build == "stock" || build == "live-v31" { fail value_err("Use a named DevBench build for frame diagnostics") }
+        let _ = validate_stage_name(build)?
+    }
     if plan.record_frames {
         if plan.command != "sweep" || !plan.profile_only || plan.replay_frames.is_some() {
             fail value_err("--record-frames requires a diagnostic sweep --profile-only")
@@ -77,6 +80,23 @@ priv fn frame_directory(plan: BenchmarkPlan, paths: RunnerPaths) -> str
 priv fn check_frame_error(prof: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
     let error = "$prof/frame.fail"
     if host_stat(error)?.is_file != 0 { fail runtime_err("Frame diagnostic failed: ${profile_text(error)?}") }
+}
+
+// A playback launch has no companion handshake. Do not snapshot the
+// session cgroup until the game has created its D3D11 device.
+priv fn await_frame_proxy(session: SessionInfo, mode: str)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let path = "${session.prof_dir}/frame.ready"
+    let start = std.sys.Clock.now()
+    loop {
+        check_frame_error(session.prof_dir)?
+        if host_stat(path)?.is_file != 0 {
+            if profile_text(path)? != mode { fail runtime_err("Wrong frame diagnostic mode") }
+            return
+        }
+        if std.sys.Clock.now() - start > 90000000000 { fail timeout_err("No frame proxy handshake at $path") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
 }
 
 priv fn request_frame(prof: str, key: str)

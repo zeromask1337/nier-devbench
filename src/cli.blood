@@ -1064,10 +1064,12 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
     fails { DevError } {
     if plan.replay_frames.is_some() {
         let .Some(gate) = timing else { fail runtime_err("Missing frame reservation") }
+        await_frame_proxy(session, "playback")?
         let device = session_device(session)?
         provide { LiveGpuProbe(move device) } { play_frames(session, arm, plan, gate, mut summary)? }
         return
     }
+    if plan.record_frames { await_frame_proxy(session, "record")? }
     let index = summary.integrity.len()
     let first = summary.results.len()
     let ctx = WindowContext {
