@@ -9,7 +9,7 @@ Package {
             "FlushInstructionCache", "FreeLibrary", "GetCurrentProcess", "GetCurrentProcessId",
             "GetCurrentThreadId", "GetEnvironmentVariableA", "GetLastError", "GetModuleHandleA",
             "GetModuleHandleExA", "GetProcAddress", "GetProcessHeap", "GetProcessIdOfThread",
-            "GetStdHandle", "GetSystemDirectoryA", "GetTickCount64", "HeapAlloc",
+            "GetStdHandle", "GetSystemDirectoryA", "GetThreadContext", "GetTickCount64", "HeapAlloc",
             "HeapFree", "HeapReAlloc", "InitOnceExecuteOnce", "LoadLibraryA",
             "OpenThread", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReleaseSRWLockExclusive",
             "ResumeThread", "Sleep", "SleepConditionVariableSRW", "SuspendThread",
@@ -21,7 +21,7 @@ Package {
             "XInputSetState", "accept", "bind", "closesocket",
             "cos", "hypot", "listen", "memcmp",
             "recv", "remainderf", "send", "setsockopt",
-            "sin", "socket", "strlen",
+            "sin", "socket", "strlen", "_InterlockedExchangeAdd64",
         ]
         linux: Link { libs: ["m"] }
     }

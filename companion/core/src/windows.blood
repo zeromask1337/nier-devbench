@@ -10,6 +10,11 @@ priv extern service Win {
     @c_symbol("ndb_scene_tick") fn tick() -> std.ffi.CFn<fn(u64) -> i32>
     @c_symbol("ndb_camera_commit") fn commit() -> std.ffi.CFn<fn(u64, u32, u32)>
     @c_symbol("ndb_subsystem") fn subsystem() -> std.ffi.CFn<fn(u64, f32, u32, u8)>
+    @c_symbol("ndb_cpu_job") fn job() -> std.ffi.CFn<fn(u64, u64, u8)>
+    @c_symbol("ndb_cpu_join") fn join() -> std.ffi.CFn<fn(u64, u32) -> u32>
+    @c_symbol("ndb_cpu_replay") fn replay() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("ndb_cpu_gc") fn gc() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("ndb_cpu_flush") fn flush_state() -> std.ffi.CFn<fn(u64, u64) -> u32>
     @c_symbol("ndb_cpu_writer") fn writer() -> std.ffi.CFn<fn(u64) -> u32>
     @c_symbol("ndb_load_proxy") fn proxy() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
     fn once(addr: u64, cb: u64, arg: u64, ctx: u64) -> i32 = "InitOnceExecuteOnce"
@@ -50,6 +55,9 @@ priv extern service Win {
     fn next(h: u64, mut e: ThreadEntry) -> i32 = "Thread32Next"
     fn open_thread(access: u32, inherit: i32, tid: u32) -> u64 = "OpenThread"
     fn owner(h: u64) -> u32 = "GetProcessIdOfThread"
+    // MinGW supplies the x64 lock xadd leaf in its static kernel32 library.
+    fn fetch_add(addr: u64, value: u64) -> u64 = "_InterlockedExchangeAdd64"
+    fn context(h: u64, mut ctx: ThreadContext) -> i32 = "GetThreadContext"
     fn suspend(h: u64) -> u32 = "SuspendThread"
     fn resume(h: u64) -> u32 = "ResumeThread"
     fn last_error() -> u32 = "GetLastError"
@@ -57,6 +65,7 @@ priv extern service Win {
     fn alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
     fn resize(heap: u64, flags: u32, ptr: u64, bytes: u64) -> u64 = "HeapReAlloc"
     fn free(heap: u64, flags: u32, ptr: u64) -> i32 = "HeapFree"
+    @indirect fn wait_single(fp: u64, handle: u64, timeout: u32) -> u32
     @indirect fn input(fp: u64, index: u32, data: u64) -> u32
     @indirect fn options(fp: u64, index: u32, flags: u32, data: u64) -> u32
     @indirect fn battery(fp: u64, index: u32, kind: u8, data: u64) -> u32
@@ -76,6 +85,17 @@ priv struct ThreadEntry {
     pri: i32 = 0, delta: i32 = 0, flags: u32 = 0
 }
 
+// Win64 CONTEXT with CONTEXT_CONTROL set. Only ContextFlags (offset 48)
+// and Rip (offset 248) are used. GetThreadContext needs the whole buffer.
+@align(16) @repr(C) @derive(Copy)
+priv struct ThreadContext {
+    home: [u64; 6] = [0u64; 6]
+    flags: u32 = 0x100001
+    unused: [u32; 49] = [0u32; 49]
+    rip: u64 = 0
+    rest: [u64; 122] = [0u64; 122]
+}
+
 // Shared storage layout. Each lock, condition variable, and INIT_ONCE is
 // one pointer-sized word, initially zero. Data blocks have disjoint owners.
 priv const SELF: u64 = 0
@@ -87,7 +107,8 @@ priv const STATE_LOCK: u64 = 40
 priv const COMPLETED: u64 = 48
 priv const INPUT_ONCE: u64 = 56
 priv const INPUT_FUNCTIONS: u64 = 64 // seven pointers
-priv const HOOKS: u64 = 128
+priv const CPU_PROFILE: u64 = 128
+priv const WAIT_SINGLE: u64 = 136
 priv const CAMERA_STATE: u64 = 256
 priv const SCRIPT_STATE: u64 = 336
 priv const SHARED: u64 = 448
@@ -98,7 +119,11 @@ priv const CPU_DRAINED: u64 = 1296
 priv const CPU_BUSY: u64 = 1304
 priv const CPU_TIMINGS: u64 = 1312
 priv const CPU_STATS: u64 = 1856
-priv const CPU_QUEUE: u64 = 2688
+priv const CPU_QUEUE: u64 = 3008
+priv const PHASE_LOCK: u64 = 3136
+priv const PHASE_TIMINGS: u64 = 3144
+priv const FLUSH_TICKETS: u64 = 3456
+priv const HOOKS: u64 = 3520
 
 @inline
 priv fn slot(offset: u64) -> u64 needs { Win } {

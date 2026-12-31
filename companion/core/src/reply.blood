@@ -331,14 +331,15 @@ priv fn cpu_segment(log: CpuLog, index: u64, mut w: Message) {
     w.byte(0)
 }
 
-priv fn cpu_header(slices: bool, mut w: Message) {
+priv fn cpu_header(slices: bool, mut w: Message, phases: bool = false) {
     w.used = 0
     w.text(b"tick,qpc_us,tid,scene_us,gameplay_us,layout_us,pre_cb_us,hap_ms,combat_us,beh1_us,beh2_us,obj_col_us,world_col_us,beh3_us,beh4_us,camera_us,beh5_us,vfx_us,entities,enemies,npcs,sim_veto")
     if slices { w.text(b",enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offset_us,beh1_offset_us,beh2_offset_us,obj_col_offset_us,world_col_offset_us,beh3_offset_us,beh4_offset_us,camera_offset_us,beh5_offset_us,vfx_offset_us") }
+    if slices && phases { w.text(b",main_draw_us,main_draw_calls,ot_replay_us,ot_replay_calls,d3d11_flush_sample_us,d3d11_flush_samples,d3d11_flush_calls,mrb_full_gc_us,mrb_full_gc_calls,worker_join_us,worker_join_calls,lane0_work_us,lane0_work_calls,worker_work_us,worker_work_calls") }
     w.byte(10)
 }
 
-priv fn cpu_csv(row: CpuRow, mut w: Message, slices: bool = false) {
+priv fn cpu_csv(row: CpuRow, mut w: Message, slices: bool = false, phases: bool = false) {
     w.used = 0
     w.unsigned(row.tick)
     w.byte(',')
@@ -361,6 +362,15 @@ priv fn cpu_csv(row: CpuRow, mut w: Message, slices: bool = false) {
             w.byte(',')
             if offset != std.u64.MAX { w.unsigned(offset) }
         }
+        if phases {
+            for i in 0..row.phases.len() {
+                w.byte(',')
+                w.unsigned(row.phases[i].us)
+                w.byte(',')
+                w.unsigned(row.phases[i].calls)
+                if i == FLUSH_SAMPLE { w.byte(','); w.unsigned(row.flush_calls) }
+            }
+        }
     }
     w.byte(10)
 }
@@ -380,7 +390,14 @@ priv fn cpu_name(mut w: Message, i: u64) {
         10 => w.quoted(b"behavior_p4"),
         11 => w.quoted(b"camera"),
         12 => w.quoted(b"behavior_p5"),
-        _ => w.quoted(b"vfx_update"),
+        13 => w.quoted(b"vfx_update"),
+        14 => w.quoted(b"main_draw"),
+        15 => w.quoted(b"ot_replay"),
+        16 => w.quoted(b"d3d11_flush_sample"),
+        17 => w.quoted(b"mrb_full_gc"),
+        18 => w.quoted(b"worker_join"),
+        19 => w.quoted(b"lane0_work"),
+        _ => w.quoted(b"worker_work"),
     }
 }
 
@@ -412,8 +429,13 @@ priv fn cpu_reply(s: CpuStats, q: CpuQueue, mut w: Message) -> u64 {
     w.integer(b"camera_only", q.stop_sources[2].to_i64())
     w.integer(b"both", q.stop_sources[3].to_i64())
     w.byte('}')
+    if s.profile != 0 {
+        w.integer(b"d3d11_flush_calls", s.flush_calls.to_i64())
+        w.integer(b"d3d11_flush_stride", FLUSH_STRIDE.to_i64())
+    }
     w.text(b",\"subsystems\":{")
-    for i in 0..s.totals.timers.len() {
+    let count = if s.profile != 0 { s.totals.timers.len() } else { s.last.us.len() }
+    for i in 0..count {
         if i != 0 { w.byte(',') }
         cpu_name(mut w, i)
         let t = s.totals.timers[i]

@@ -77,6 +77,7 @@ priv fn run_server(listener: u64, port: u32, size: u64) needs { Win, Socket, Crt
     store(slot(SIMULATION), Simulation{})
     let flag = [0u8; 2]
     let profile = Win.env(c"DEVBENCH_CPU_PROFILE", mut flag, 2) == 1 && flag[0] == '1'
+    store(slot(CPU_PROFILE), bit(profile))
     store(slot(CPU_QUEUE), CpuQueue{})
     store(slot(CPU_STATS), CpuStats { profile: bit(profile) })
     if !install_hooks(size, profile) {
@@ -84,7 +85,7 @@ priv fn run_server(listener: u64, port: u32, size: u64) needs { Win, Socket, Crt
         log_line(b"failed to install call hooks")
         return
     }
-    init_cpu_log()
+    init_cpu_log(profile)
     log_listening(port)
     // Each field needs at least five bytes. Only this worker uses the
     // scratch records, which are reused across all connections.

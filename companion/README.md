@@ -17,8 +17,17 @@ The checks also use host `g++` and `llvm-readobj`.
 
 ```bash
 ./companion/build.sh
-(cd companion/core && blood check && blood lint && blood test --release)
+(cd companion/core && export BLOOD_TOOLCHAIN=0.0.24 && blood check && blood lint && blood test --release)
 BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test --release src/companion_build_tests.blood
+```
+
+To compare all CPU patch sites and target fingerprints with a local stock
+Steam executable, run this optional read-only check. It requires the exact
+SHA-256 recorded in [offsets.blood](core/src/offsets.blood).
+
+```bash
+(cd companion/core && BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 \
+  DEVBENCH_TEST_CPU_IMAGE=/path/to/NieRAutomata.exe blood test --release src/cpu_tests.blood)
 ```
 
 The build checks the package sources, build scripts, export map, settings,
@@ -82,8 +91,22 @@ The default path forwards XInput only. An explicit IPC port or
 validates the image against [offsets.blood](core/src/offsets.blood) and checks
 the signatures again before installing the selected calls. The default pair
 measures inclusive scene time and controls the camera. [CPU profiling](../docs/cpu-profiling.md)
-can add 13 gameplay calls at startup. The installer resumes paused threads
-before writing diagnostics.
+adds 13 gameplay calls and 12 other call sites only when
+`DEVBENCH_CPU_PROFILE=1`. The latter cover replay, full GC, seven state flush
+callers, two job dispatches and one completion wait. The installer checks
+suspended instruction pointers before changing multi-instruction sequences
+and resumes peers before writing diagnostics. The generated stubs tail-jump
+without changing the stack. The build's `--check` verifies Win64 unwind
+records for the compiled phase callbacks.
+
+[Phase counters](core/src/cpu_phases.blood) aggregate across threads between
+scene publications. A MainDraw job also contributes to worker time. The
+flush gate counts all seven callers with one shared atomic counter, timing
+the first and every 64th call thereafter. Unsampled calls count on entry.
+Sampled calls count on completion along with their measured duration.
+The sampled total has no extrapolation. These aggregates appear in live
+profile stats and in the extended CSV when `DEVBENCH_CPU_SLICES=1`.
+The original CSV and native `hap_ms` remain unchanged.
 
 The single socket worker accepts one newline-terminated request per loopback
 connection, up to 8192 bytes including the newline. It decodes escapes in

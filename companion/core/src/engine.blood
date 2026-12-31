@@ -6,6 +6,9 @@ priv extern service Engine {
     @indirect fn update(fp: u64)
     @indirect fn update_object(fp: u64, obj: u64)
     @indirect fn update_callbacks(fp: u64, obj: u64, dt: f32, flags: u32)
+    @indirect fn job(fp: u64, zero: u64, context: u64)
+    @indirect fn replay(fp: u64, manager: u64, context: u64)
+    @indirect fn flush_state(fp: u64, state: u64, context: u64) -> u32
     @indirect fn scene(fp: u64, scene: u64) -> i32
     @indirect fn player(fp: u64) -> u64
     @indirect fn reset(fp: u64, player: u64, mut pos: Vector, mut rot: Vector)

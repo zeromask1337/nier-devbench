@@ -1,6 +1,6 @@
 namespace companion
 
-priv fn call_destination(site: u64, bytes: [u8; 5]) -> u64 {
+priv fn call_destination(site: u64, bytes: [u8]) -> u64 {
     let displacement = 0i64
     for i in 0..4u64 { displacement += bytes[i + 1].to_i64() << (8 * i).to_i64() }
     if displacement >= 2147483648 { displacement -= 4294967296 }
@@ -18,11 +18,11 @@ test "stock CPU call edges and near stubs preserve the two default slots" {
         let sig = original_call(i)
         assert sig[0] == 0xe8 && call_destination(calls[i], sig) == targets[i]
         if i >= 2 { assert CPU_SITES[i - 2].target == targets[i] }
-        let call = [0u8; 5]
-        let code = [0u8; 16]
+        let call = [0u8; 7]
+        let code = [0u8; 48]
         let addr = 0x140000000 + calls[i]
         for page in [0x130000000u64, 0x150000000u64] {
-            let slot_addr = page + i * 16
+            let slot_addr = page + i * STUB_SIZE
             assert encode_call(addr, slot_addr, 0x8877665544332211, i, mut call, mut code)
             assert call[0] == 0xe8 && call_destination(addr, call) == slot_addr
             let start = if i < 2 { 0u64 } else { 3u64 }
@@ -40,7 +40,12 @@ test "CPU slots and manager range checks" {
     assert CPU_BUSY + 8 <= CPU_TIMINGS
     assert CPU_TIMINGS + std.mem.size_of<CpuTickCalls>() <= CPU_STATS
     assert CPU_STATS + std.mem.size_of<CpuStats>() <= CPU_QUEUE
-    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= 4096
+    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= PHASE_LOCK
+    assert PHASE_LOCK + 8 <= PHASE_TIMINGS
+    assert PHASE_TIMINGS + std.mem.size_of<PhaseCalls>() <= FLUSH_TICKETS
+    assert FLUSH_TICKETS % 8 == 0 && FLUSH_TICKETS + 8 <= HOOKS
+    assert HOOKS + std.mem.size_of<Hooks>() <= 4080
+    assert HOOK_COUNT * STUB_SIZE <= 4096 - 64
     assert RVA_HAP_TIMER_MS == 0x100d3c0 && RVA_ENTITY_LIVE_COUNT == RVA_ENTITY_CAPACITY + 4
     assert RVA_EMBASE_MANAGER == 0x1017b28 && RVA_EMBASE_VTABLE == 0xc9d8b8
     assert RVA_NPC_MANAGER == 0x101f4b0 && RVA_NPC_VTABLE == 0xca6558
@@ -199,4 +204,154 @@ test "CPU stop sources reflect written rows and keep the original binary CSV fla
     assert sources.field("neither")?.as_u64()? == 1 && sources.field("both")?.as_u64()? == 1
     assert sources.field("simulation_only")?.as_u64()? == 1 && sources.field("camera_only")?.as_u64()? == 2
     assert q.dropped == 1 && q.written == 5
+}
+
+// Optional read-only check against an explicitly supplied stock PE. The
+// digest fixes its section layout (.text RVA 1000h, file offset 400h).
+test "CPU hook bytes and target fingerprints match the stock Steam image when supplied" {
+    // Check the RIP-relative MainDraw registration even without the PE.
+    let registration = PHASE_CODE[1]
+    assert registration.rva == 0x75ef31 && registration.bytes[6..9] == [0x48u8, 0x8d, 0x15]
+    assert call_destination(registration.rva + 8, registration.bytes[8..13]) == CODE_MAIN_DRAW
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("DEVBENCH_TEST_CPU_IMAGE") else { return }
+        let file = std.sys.Fs.read(path)?
+        assert std.crypto.sha256(file) == [
+            0x09u8, 0x85, 0x4c, 0x2d, 0x45, 0xd9, 0xa7, 0x2e, 0x66, 0x35, 0x7e, 0x72, 0xf5, 0x0c, 0xee, 0x37,
+            0x9b, 0xb2, 0xea, 0xfe, 0x35, 0xb3, 0xd6, 0x4e, 0x5e, 0x88, 0xf4, 0xed, 0xdc, 0x86, 0x13, 0xfa,
+        ]
+        for i in 0..HOOK_COUNT {
+            let at = hook_site(i) - 0xc00
+            let sig = original_call(i)
+            assert file[at..at + hook_width(i)] == sig[..hook_width(i)]
+        }
+        for site in CPU_SITES {
+            let at = site.target - 0xc00
+            assert file[at..at + site.entry.len()] == site.entry
+        }
+        for code in PHASE_CODE {
+            let at = code.rva - 0xc00
+            assert file[at..at + code.bytes.len()] == code.bytes
+        }
+    }
+}
+
+test "CPU phase patches keep return addresses and reject peers between overwritten instructions" {
+    assert FIRST_PHASE == CPU_SITES.len() + 2 && HOOK_COUNT == FIRST_PHASE + PHASE_SITES.len()
+    assert Hooks{}.changed.len() == HOOK_COUNT
+    let image = 0x140000000u64
+    let tickets = 0x8877665544332210u64
+    let target = 0x1122334455667788u64
+    let patches = [0x75e7edu64, 0x34dc3d, 0x255f4d, 0x256d0b, 0x256deb, 0x256ee3, 0x256fe3,
+                   0x257102, 0x2571b2, 0x270d1a, 0x270d3d, 0x270da9]
+    for j in 0..patches.len() {
+        let i = FIRST_PHASE + j
+        let addr = image + patches[j]
+        let n = hook_width(i)
+        let sig = original_call(i)
+        let phase = PHASE_SITES[j].phase
+        assert hook_site(i) == patches[j] && addr % 4096 <= 4096 - n
+        assert !inside_phase_patch(image, addr) && !inside_phase_patch(image, addr + n)
+        for k in 1..n { assert inside_phase_patch(image, addr + k) }
+        if j < 9 {
+            let callee = if j == 0 { CODE_OT_REPLAY } else if j == 1 { CODE_MRB_FULL_GC } else { CODE_D3D11_FLUSH }
+            assert n == 5 && sig[0] == 0xe8 && call_destination(addr, sig) == image + callee
+        }
+        for page in [0x130000000u64, 0x150000000u64] {
+            let patch = [0u8; 7]
+            let stub = [0u8; 48]
+            assert encode_call(addr, page, target, i, mut patch, mut stub, tickets)
+            let skip = n - 5
+            for k in 0..skip { assert patch[k] == 0x90 }
+            assert patch[skip] == 0xe8 && call_destination(addr + skip, patch[skip..n]) == page
+            let at = 0u64
+            if phase == LANE0_WORK {
+                assert n == 7 && sig[4..] == [0xffu8, 0x50, 0x20]
+                assert stub[..11] == [0x48u8, 0x8b, 0x50, 0x28, 0x48, 0x8b, 0x48, 0x20, 0x41, 0xb0, 5]
+                at = 11
+            } else if phase == WORKER_WORK {
+                assert n == 5 && sig[..5] == [0x33u8, 0xc9, 0xff, 0x53, 0x20]
+                assert stub[..7] == [0x48u8, 0x8b, 0x4b, 0x20, 0x41, 0xb0, 6]
+                at = 7
+            } else if phase == WORKER_JOIN {
+                assert n == 6 && sig[..2] == [0xffu8, 0x15]
+                assert call_destination(addr + 1, sig[1..]) == image + RVA_WAIT_SINGLE_IAT
+            } else if phase == FLUSH_SAMPLE {
+                assert stub[..24] == [
+                    0x49u8, 0xba, 0x10, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0xb8, 1, 0, 0, 0,
+                    0xf0, 0x49, 0x0f, 0xc1, 2, 0xa8, 63, 0x0f, 0x85,
+                ]
+                assert call_destination(page + 23, stub[23..28]) == image + CODE_D3D11_FLUSH
+                at = 28
+            }
+            assert stub[at..at + 12] == [0x48u8, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xff, 0xe0]
+        }
+    }
+    let code = [0u8; 48]
+    assert !encode_flush_gate(image, image, 0, mut code)
+    assert !encode_flush_gate(image, image, tickets + 1, mut code)
+    assert !encode_flush_gate(image, image + 28 + 2147483648, tickets, mut code)
+    assert !encode_flush_gate(image, image + 28 - 2147483649, tickets, mut code)
+}
+
+test "CPU phase totals keep measured calls together across flush sampling boundaries" {
+    let s = CpuStats { profile: 1 }
+    let times = CpuTimings{}
+    let batch = PhaseCalls{}
+    // The first flush is selected but has not returned. The next 63 have
+    // entered. A publication may observe all 63 before that sample lands.
+    assert untimed_flushes(0) == 0 && untimed_flushes(1) == 0
+    assert untimed_flushes(64) == 63 && untimed_flushes(65) == 63
+    cpu_observe(mut s, times, CpuRow{}, untimed_flushes(64))
+    assert s.last.flush_calls == 63 && s.last.phases[FLUSH_SAMPLE].calls == 0
+    cpu_call(mut batch.sites[FLUSH_SAMPLE], 1, 5)
+    cpu_call(mut batch.sites[FLUSH_SAMPLE], 5, 9)
+    cpu_call(mut batch.sites[WORKER_JOIN], 100, 100)
+    cpu_call(mut batch.sites[WORKER_WORK], 100, 1095)
+    phase_timers(batch, 10000000, mut times)
+    cpu_observe(mut s, times, CpuRow{}, untimed_flushes(65))
+    assert s.last.flush_calls == 2 && s.flush_calls == 65
+    assert s.last.phases[FLUSH_SAMPLE].us == 1 && s.last.phases[FLUSH_SAMPLE].calls == 2
+    assert s.last.phases[WORKER_JOIN].us == 1 && s.last.phases[WORKER_JOIN].calls == 1
+    assert s.last.phases[WORKER_WORK].us == 100 && s.last.phases[LANE0_WORK].us == 0
+    cpu_observe(mut s, CpuTimings{}, CpuRow{}, untimed_flushes(65))
+    assert s.last.flush_calls == 0 && s.last.phases[FLUSH_SAMPLE].us == 0
+    let w = Message{}
+    let n = cpu_reply(s, CpuQueue{}, mut w)
+    let doc = std.json.Cursor.new(w.data[..n])
+    assert doc.field("d3d11_flush_calls")?.as_u64()? == 65 && doc.field("d3d11_flush_stride")?.as_u64()? == 64
+    let subs = doc.field("subsystems")?
+    assert subs.field("d3d11_flush_sample")?.field("calls")?.as_u64()? == 2
+    assert subs.field("worker_work")?.field("last_us")?.as_u64()? == 100
+    assert subs.field("worker_join")?.field("calls")?.as_u64()? == 1
+    assert subs.field("lane0_work")?.field("calls")?.as_u64()? == 0
+    let size = cpu_reply(CpuStats{}, CpuQueue{}, mut w)
+    let legacy = std.json.Cursor.new(w.data[..size])
+    assert legacy.field("subsystems")?.field("vfx_update")?.field("calls")?.as_u64()? == 0
+    assert (try legacy.field("d3d11_flush_calls")).is_err()
+    assert (try legacy.field("subsystems")?.field("main_draw")).is_err()
+}
+
+test "CPU phase CSV appends to slices only and preserves native HAP milliseconds" {
+    let row = CpuRow { hap_ms: 0.125, flush_calls: 506 }
+    let durations = [3200u64, 2345, 75, 0, 40, 3291, 3601]
+    let counts = [1u64, 1, 8, 0, 5, 5, 10]
+    for i in 0..durations.len() { row.phases[i] = PhaseTotal { us: durations[i], calls: counts[i] } }
+    let old = Message{}
+    let w = Message{}
+    cpu_header(false, mut old)
+    cpu_header(false, mut w, true)
+    assert old.data[..old.used] == w.data[..w.used]
+    cpu_csv(row, mut old)
+    cpu_csv(row, mut w, false, true)
+    assert old.data[..old.used] == w.data[..w.used]
+    cpu_header(true, mut old)
+    cpu_header(true, mut w, true)
+    assert old.data[..old.used - 1] == w.data[..old.used - 1]
+    assert w.data[old.used - 1..w.used] == b",main_draw_us,main_draw_calls,ot_replay_us,ot_replay_calls,d3d11_flush_sample_us,d3d11_flush_samples,d3d11_flush_calls,mrb_full_gc_us,mrb_full_gc_calls,worker_join_us,worker_join_calls,lane0_work_us,lane0_work_calls,worker_work_us,worker_work_calls\n"
+    cpu_csv(row, mut old, true)
+    cpu_csv(row, mut w, true, true)
+    assert old.data[..old.used - 1] == w.data[..old.used - 1]
+    assert w.data[14..19] == b"0.125"
+    assert w.data[old.used - 1..w.used] == b",3200,1,2345,1,75,8,506,0,0,40,5,3291,5,3601,10\n"
 }

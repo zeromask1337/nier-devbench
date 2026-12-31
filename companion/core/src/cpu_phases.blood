@@ -1,0 +1,113 @@
+namespace companion
+
+// These calls can run on other threads and outside Engine.scene. Take one
+// process-wide delta at each publication. Never turn them into scene spans.
+priv const MAIN_DRAW: u64 = 0
+priv const OT_REPLAY: u64 = 1
+priv const FLUSH_SAMPLE: u64 = 2
+priv const FULL_GC: u64 = 3
+priv const WORKER_JOIN: u64 = 4
+priv const LANE0_WORK: u64 = 5
+priv const WORKER_WORK: u64 = 6
+priv const FLUSH_STRIDE: u64 = 64
+
+@repr(C) @derive(Copy)
+priv struct PhaseTotal { us: u64 = 0, calls: u64 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct PhaseCalls { sites: [CpuCalls; 7] = [CpuCalls{}; 7] }
+
+priv fn add_phase(site: u64, start: i64, end: i64) needs { Win, std.Unsafe } {
+    let addr = slot(PHASE_TIMINGS) + site * std.mem.size_of<CpuCalls>()
+    let calls = load<CpuCalls>(addr)
+    cpu_call(mut calls, start, end)
+    store(addr, calls)
+}
+
+// Only this short merge and the snapshot take PHASE_LOCK. In particular,
+// a join never holds it while waiting for the worker it is measuring.
+priv fn record_phase(site: u64, start: i64, end: i64, draw: bool = false) needs { Win, std.Unsafe } {
+    Win.lock(slot(PHASE_LOCK))
+    add_phase(site, start, end)
+    if draw { add_phase(MAIN_DRAW, start, end) }
+    Win.unlock(slot(PHASE_LOCK))
+}
+
+// One ticket per flush. A sampled call belongs to the interval in which
+// its timing is committed, even when it straddles the publication boundary.
+// Count the other tickets on entry, without a second atomic in the hot path.
+priv fn untimed_flushes(issued: u64) -> u64 {
+    issued - issued / FLUSH_STRIDE - bit(issued % FLUSH_STRIDE != 0).to_u64()
+}
+
+priv fn phase_timers(batch: PhaseCalls, frequency: i64, mut timings: CpuTimings) {
+    for i in 0..batch.sites.len() {
+        timings.timers[14 + i] = cpu_timer(batch.sites[i], frequency)
+    }
+}
+
+priv fn take_phases(mut timings: CpuTimings, frequency: i64) -> u64 needs { Win, std.Unsafe } {
+    Win.lock(slot(PHASE_LOCK))
+    let batch = load<PhaseCalls>(slot(PHASE_TIMINGS))
+    store(slot(PHASE_TIMINGS), PhaseCalls{})
+    let issued = Win.fetch_add(slot(FLUSH_TICKETS), 0)
+    Win.unlock(slot(PHASE_LOCK))
+    phase_timers(batch, frequency, mut timings)
+    untimed_flushes(issued)
+}
+
+// The two dispatch sites call fn(0, context). Their stubs pass the original
+// function pointer in RCX, the context in RDX and the site number in R8B.
+// The main loop registers MainDraw as a job, so identify it by that pointer
+// and reuse its inclusive work time without modifying the callback or entry.
+@c_fn("ndb_cpu_job")
+priv fn cpu_job(target: u64, context: u64, site: u8) {
+    provide { std.Unsafe } { provide { Win, Engine } {
+        let draw = target == base() + CODE_MAIN_DRAW
+        let start = now()
+        Engine.job(target, 0, context)
+        record_phase(site.to_u64(), start, now(), draw)
+    } }
+}
+
+@c_fn("ndb_cpu_join")
+priv fn cpu_join(handle: u64, timeout: u32) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let wait = load<u64>(slot(WAIT_SINGLE))
+        let start = now()
+        let result = Win.wait_single(wait, handle, timeout)
+        record_phase(WORKER_JOIN, start, now())
+        result
+    } }
+}
+
+@c_fn("ndb_cpu_replay")
+priv fn cpu_replay(manager: u64, context: u64) {
+    provide { std.Unsafe } { provide { Win, Engine } {
+        let target = base() + CODE_OT_REPLAY
+        let start = now()
+        Engine.replay(target, manager, context)
+        record_phase(OT_REPLAY, start, now())
+    } }
+}
+
+@c_fn("ndb_cpu_gc")
+priv fn cpu_gc(state: u64) {
+    provide { std.Unsafe } { provide { Win, Engine } {
+        let target = base() + CODE_MRB_FULL_GC
+        let start = now()
+        Engine.update_object(target, state)
+        record_phase(FULL_GC, start, now())
+    } }
+}
+
+@c_fn("ndb_cpu_flush")
+priv fn cpu_flush(state: u64, context: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win, Engine } {
+        let target = base() + CODE_D3D11_FLUSH
+        let start = now()
+        let result = Engine.flush_state(target, state, context)
+        record_phase(FLUSH_SAMPLE, start, now())
+        result
+    } }
+}

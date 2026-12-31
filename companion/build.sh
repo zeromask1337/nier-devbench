@@ -102,18 +102,28 @@ while read -r symbol; do
         AcquireSRWLockExclusive|CloseHandle|CreateFileA|CreateThread|CreateToolhelp32Snapshot|FlushInstructionCache|\
         FreeLibrary|GetCurrentProcess|GetCurrentProcessId|GetCurrentThreadId|GetEnvironmentVariableA|GetLastError|\
         GetModuleFileNameA|GetModuleHandleA|GetModuleHandleExA|GetProcAddress|GetProcessHeap|GetProcessIdOfThread|\
-        GetStdHandle|GetSystemDirectoryA|GetTickCount64|HeapAlloc|HeapFree|HeapReAlloc|InitOnceExecuteOnce|\
+        GetStdHandle|GetSystemDirectoryA|GetThreadContext|GetTickCount64|HeapAlloc|HeapFree|HeapReAlloc|InitOnceExecuteOnce|\
         LoadLibraryA|LoadLibraryExA|OpenThread|QueryPerformanceCounter|QueryPerformanceFrequency|ReleaseSRWLockExclusive|\
         ResumeThread|RtlCaptureStackBackTrace|RtlLookupFunctionEntry|SetLastError|Sleep|SleepConditionVariableSRW|\
         SuspendThread|Thread32First|Thread32Next|TlsAlloc|TlsFree|TlsGetValue|TlsSetValue|VirtualAlloc|VirtualFree|\
         VirtualProtect|VirtualQuery|WakeConditionVariable|WriteFile|WSACleanup|WSAStartup|accept|bind|closesocket|\
-        listen|recv|send|setsockopt|socket|___chkstk_ms|_aligned_free|_exit|_tls_index|cos|hypot|memcmp|memcpy|\
+        listen|recv|send|setsockopt|socket|___chkstk_ms|_InterlockedExchangeAdd64|_aligned_free|_exit|_tls_index|cos|hypot|memcmp|memcpy|\
         memset|remainderf|sin|snprintf|strlen|trunc) ;;
         *) echo "Unexpected dependency in Blood companion: $symbol" >&2; exit 1 ;;
     esac
 done < "$work/imports"
 
 if [[ ${1:-} == --check ]]; then
+    # The runtime stubs only tail-jump. Every compiled phase callback
+    # calls into the game and must have its own Windows unwind record.
+    llvm-readobj --unwind "$work/dll.obj" > "$work/unwind"
+    for callback in ndb_cpu_job ndb_cpu_join ndb_cpu_replay ndb_cpu_gc ndb_cpu_flush; do
+        if ! grep -Fq "StartAddress: $callback (" "$work/unwind"; then
+            echo "Missing Win64 unwind record for $callback" >&2
+            exit 1
+        fi
+    done
+
     # Compile the portable callbacks from the same shards for an independent
     # ABI consumer. No fixture or C++ code participates in the DLL link.
     api=ndb_camera,ndb_change_camera,ndb_pin,ndb_arrive,ndb_decode,ndb_reply
