@@ -163,7 +163,7 @@ test "report sweep schemas weighted duplicates and pass aliases" {
             {"location":{"id":"city"},"build":"stock","mean_fps":30,"seconds":1},
             {"location":"city","build":"stock","fps":50,"seconds":3},
             {"location":"city","build":"live-v31","fps":90,"gpu_passes":{"R08":10,"R12-R16_AO":20,
-             "R34-R49_Bloom":30,"R32_Motion":40,"R32_Effects":5,"mystery":6},"activation_rates":{"<extra>":76}}
+             "R17-R25_Skin":7,"R34-R49_Bloom":30,"R32_Motion":40,"R32_Effects":5,"mystery":6},"activation_rates":{"<extra>":76}}
         ]"#)?
         std.sys.write_text(dir.join("two.json")?, r#"{"seconds":3,"fps":50.0,"build":"stock","location":"city"}"#)?
         std.sys.write_text(dir.join("summary.json")?, r#"{"locations":{
@@ -172,7 +172,7 @@ test "report sweep schemas weighted duplicates and pass aliases" {
         }}"#)?
         let page = std.sys.Fs.read_text(generate_html_report(dir.path(), .None)?)?
         for token in ["45.00 FPS", "+100.00%", "R08/DR · 10.00 µs", "AO · 20.00 µs", "Bloom · 30.00 µs",
-                      "R32 · 45.00 µs", "Other · 6.00 µs", "&lt;extra&gt;", "76.0%", "+8.0 µs", "50.0%",
+                      "Skin · 7.00 µs", "R32 · 45.00 µs", "Other · 6.00 µs", "&lt;extra&gt;", "76.0%", "+8.0 µs", "50.0%",
                       "R07 · 12.00 µs", "R10 · 11.00 µs", "3 locations"] {
             assert page.contains(token)
         }

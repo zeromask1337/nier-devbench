@@ -286,6 +286,155 @@ priv fn render_fixture(fmt: u64) -> ProfileEvent {
     ProfileEvent { op: "render", format: fmt, w: 2560, h: 1440, draws: 1 }
 }
 
+priv fn filter_fixture() -> ProfileData fails { std.json.Bad } {
+    ProfileData { meta: std.json.decode<Map<str, std.json.Value>>(r#"{"frames":1,"missing":0}"#)?,
+        audit: Map.new(), events: [], shaders: [] }
+}
+
+priv fn add_filter(mut data: ProfileData, e: ProfileEvent, fs: str) {
+    let id = data.events.len() + 1
+    data.events.push(ProfileEvent { event: id, gpu_us: 1.0, ..e.clone() })
+    data.shaders.push(ShaderUse { event: .Some(id), pipeline: id, draws: e.draws, fs_sha: .Some(fs.clone()) })
+}
+
+test "profile maps both backends to the same DXBC without collapsing SPIR-V series" {
+    let oasis = "2ffe48ef18902d8b95c8ef63a4a79159d706fc71da0145e876e997fe86bfe5d9"
+    let fx = "693036b98be4109ea0551577517230e4299d751e1efb3d9d40c381f9907eff30"
+    let data = filter_fixture()?
+    // No dispatch dimensions to recover a missing signature.
+    for sha in [oasis.clone(), fx.clone(), fx.replace("eff30", "eff31"), fx[0..16].clone()] {
+        let id = data.events.len() + 1
+        data.events.push(ProfileEvent { event: id, op: "dispatch_indirect", gpu_us: 1.0 })
+        data.shaders.push(ShaderUse { event: .Some(id), pipeline: id, dispatches: 1, cs_sha: .Some(sha.clone()) })
+    }
+    add_filter(mut data, render_fixture(97), fx)
+    let profile = std.json.decode<ProfileAnalysis>(analyze_profile_json(data)?)?
+    assert profile.pass_hotlists.get("C2")?.len() == 2 && profile.dxbc_by_spirv.len() == 2
+    assert profile.per_frame[0].passes_us.get("C2")? == 2.0 && profile.per_frame[0].passes_us.get("Other")? == 3.0
+    for sha in [oasis.clone(), fx.clone()] {
+        let source = profile.dxbc_by_spirv.get(sha)?
+        assert source.stage == "cs" && source.archive == "shader.dat" && source.name == "SelectCubeTex.cso"
+        assert source.sha256 == "4db61d568a98bea7ffbc61690cb8be504687bcc22d78d475ceb6d6e3f98ef998"
+    }
+    assert game_shader("fs", fx) == .Unknown && game_shader("vs", oasis) == .Unknown
+    assert game_shader("cs", "8cce316361370ec60b499058cdfeb2a2d5076f1b8c7138c660eabcf2f9441ed1") == .PointLights
+    assert game_shader("cs", "dd5056e91c4218f5226096846b5a318fcfefa0c5483ea2ba048f08626177a93c") == .PointLights
+}
+
+test "profile separates active FX sprites from the R27 quad and preserves stronger scope evidence" {
+    let sha = "18183b5eec8960a8b8a1933d29927b24ae996198284fab365f36cdbf62545c3d"
+    let sprite = ShaderUse { fs_sha: .Some(sha.clone()), indexed: 300, indices: 1200, draws: 300 }
+    let row: view ShaderUse = sprite
+    let e = ProfileEvent { w: 1280, h: 720, samples: 1, draws: 300, depth_format: 129, ..render_fixture(122) }
+    let scene = (2560u64, 1440u64)
+    for prev in ["R26", "R27", "R29", MOTION, EFFECTS] { assert classify_pass(e, [row], scene, prev, 0) == EFFECTS }
+    let bound = ShaderUse { fs_sha: .Some(sha.clone()) }
+    let inactive: view ShaderUse = bound
+    assert classify_pass(e, [inactive], scene, "R26", 0) == "R27"
+    let sibling = ShaderUse { fs_sha: .Some("c107fcc719a323ff4f7ec9156004ff04ed48b58e220655768a25762b8335cc5f"), draws: 1 }
+    let other: view ShaderUse = sibling
+    assert classify_pass(e, [other], scene, "R27", 0) == EFFECTS
+    assert classify_pass(e, [row], scene, "", 0) != EFFECTS
+    assert classify_pass(ProfileEvent { samples: 8, ..e.clone() }, [row], scene, "R26", 0) != EFFECTS
+    let p = ShaderUse { fs_match: .Some("probe_reader"), draws: 1 }
+    let probe: view ShaderUse = p
+    assert classify_pass(e, [row, probe], scene, "R26", 0) == "R26"
+    let data = filter_fixture()?
+    add_filter(mut data, ProfileEvent { draws: 23, depth_format: 129, ..render_fixture(122) }, "lighting")
+    add_filter(mut data, ProfileEvent { samples: 1, ..render_fixture(122) }, "1cc62d19025b3075")
+    add_filter(mut data, e, sha)
+    let profile = analyze_profile(data)?
+    assert profile.pass_hotlists.get("R27")?[0].draws == 1
+    assert profile.pass_hotlists.get(EFFECTS)?[0].draws == 300 && profile.shaders[2].pass_tag == EFFECTS
+    assert profile.gpu_ms == 0.003 && profile.non_r32_gpu_ms == 0.002
+    assert !profile.dxbc_by_spirv.contains(sha)
+}
+
+test "profile keeps the 15 Bloom and three exposure graphics draws together without claiming motion or presentation" {
+    let down = "40cb92a17dd8cfefeef1b2f70589e884b5537a1386aa92dab0a606000c60b594"
+    let bloom = "b0da3766b08b2951441c297137e0e5b6d670b4925775e4ac649f6ba2be1f2ae8"
+    let blur = "4eb59fc8159f01e050fb630502e4d89dfcebe1c5623a66b82733b25aa0db4e7c"
+    let copy = "f3343ef332d15200fdc912d30c1190fdc57c76c59283876a8af45097b83d9302"
+    let data = filter_fixture()?
+    let small = ProfileEvent { samples: 1, w: 640, h: 360, ..render_fixture(122) }
+    add_filter(mut data, small, down)
+    add_filter(mut data, render_fixture(122), "7713bf84f7d4e1ad")
+    add_filter(mut data, ProfileEvent { draws: 30, depth_format: 129, ..render_fixture(122) }, "lighting")
+    data.shaders[2].fs_match = .Some("probe_reader")
+    add_filter(mut data, small, down)
+    data.events.push(ProfileEvent { event: 5, op: "barrier", gpu_us: 1.0 })
+    add_filter(mut data, small, bloom)
+    for _ in 0..4u64 { add_filter(mut data, small, down) }
+    for _ in 0..6u64 { add_filter(mut data, small, blur) }
+    for _ in 0..3u64 { add_filter(mut data, small, copy) }
+    for _ in 0..3u64 { add_filter(mut data, small, down) }
+    add_filter(mut data, render_fixture(122), "91e538ddbc11b9a8")
+    add_filter(mut data, ProfileEvent { samples: 1, ..render_fixture(37) }, copy)
+    let result = analyze_profile(data)?
+    let times = result.per_frame[0].passes_us
+    assert times.get(BLOOM)? == 18.0 && times.get("Other")? == 1.0
+    assert times.get("R26")? == 1.0 && times.get("R27")? == 0.0 && times.get(MOTION)? == 1.0
+    assert times.get("Barriers")? == 1.0 && times.get("R50")? == 1.0 && times.get("R53")? == 1.0
+    assert result.pass_hotlists.get(BLOOM)?[0].sha256 == down && result.pass_hotlists.get(BLOOM)?[0].draws == 8
+    assert result.dxbc_by_spirv.get(down)?.name == "filterdownsample.pso"
+    assert result.dxbc_by_spirv.get(bloom)?.name == "filterbloom.pso"
+    assert result.dxbc_by_spirv.get(blur)?.name == "filterbloomblur_ps.pso"
+    assert result.dxbc_by_spirv.get(copy)?.archive == "shader2.dat"
+}
+
+test "profile recognizes the half-depth AO lead and both skin filter pairs when AO is optional" {
+    let main = "ec66121ba2e038f26530e4d08b5092e183341cebb3cd4eacd422746101a65439"
+    let blur = "1a8b62f77edaf12a8d7b06967415d558245a4da247d71d9b5c593cf325872e1a"
+    let up = "31c2b4b694a5b7e0ca458d66c5289c3574fe57820fb7a54b9ef748bd53bbe4c6"
+    let mask = "bda8d3652b353e56cee8e89cf6282716aabb078158d35dd403385eb5bf3ae8de"
+    let copy = "f3343ef332d15200fdc912d30c1190fdc57c76c59283876a8af45097b83d9302"
+    for pair in [
+        ("b99f66eca72d9edccc2ccdad6232e54a604e56f1854c02bf2d1f0fddb1e6ca00",
+         "024ccbd526d5ba90b6f7349aca2d8f225eb8d4580de4aa860be7fe51d5667381", true),
+        ("5577271042cbb8bb02f3e452b58a4f51a6a49bafa7cb3223bb8735c3382afd1a",
+         "001c0cf78abce78e64ae02a69d41bee739c195e4cbde31f2f1cd67c95b63c545", false),
+    ] {
+        let data = filter_fixture()?
+        add_filter(mut data, render_fixture(37), "2952dda34e38a08c")
+        let half = ProfileEvent { w: 1280, h: 720, samples: 1, ..render_fixture(9) }
+        add_filter(mut data, ProfileEvent { format: 100, ..half.clone() }, "half-depth")
+        if pair.2 {
+            add_filter(mut data, half, main)
+            for _ in 0..2u64 { add_filter(mut data, half, blur) }
+            add_filter(mut data, render_fixture(9), up)
+        }
+        add_filter(mut data, ProfileEvent { draws: 5, depth_format: 129, samples: 1, ..render_fixture(122) }, mask)
+        for _ in 0..2u64 {
+            for fs in [pair.0.clone(), pair.1.clone(), copy.clone()] { add_filter(mut data, render_fixture(122), fs) }
+        }
+        add_filter(mut data, ProfileEvent { draws: 60, ..render_fixture(122) }, "lighting")
+        let profile = analyze_profile(data)?
+        let times = profile.per_frame[0].passes_us
+        assert times.get(AO)? == (if pair.2 { 5.0 } else { 0.0 })
+        assert times.get("Other")? == (if pair.2 { 0.0 } else { 1.0 })
+        assert times.get(SKIN)? == 7.0 && times.get("R26")? == 1.0
+        assert profile.dxbc_by_spirv.get(pair.0)?.name == "filtershadersssssblurh.pso"
+        assert profile.dxbc_by_spirv.get(pair.1)?.name == "filtershadersssssblurv.pso"
+        assert profile.dxbc_by_spirv.contains(main) == pair.2
+        assert !profile.dxbc_by_spirv.contains(mask)
+    }
+}
+
+test "profile requires a complete AO layout for an unknown half-depth shader pair" {
+    let data = filter_fixture()?
+    let half = ProfileEvent { w: 1280, h: 720, samples: 1, ..render_fixture(9) }
+    add_filter(mut data, ProfileEvent { format: 100, ..half.clone() }, "depth")
+    for _ in 0..3u64 { add_filter(mut data, half, "unmapped") }
+    add_filter(mut data, ProfileEvent { depth_format: 129, samples: 1, ..render_fixture(9) }, "upsample")
+    let result = analyze_profile(data)?
+    assert result.per_frame[0].passes_us.get(AO)? == 5.0 && result.dxbc_by_spirv.is_empty()
+    data.events[4].w = 1280
+    assert analyze_profile(data)?.shaders[0].pass_tag == "Other"
+    data.events[4].w = 2560
+    data.events[2].op = "copy"
+    assert analyze_profile(data)?.shaders[0].pass_tag == "Other"
+}
+
 test "profile classifies shapes and prioritizes signatures" {
     let uses = Vec.new<view ShaderUse>()
     let screen = (2560u64, 1440u64)

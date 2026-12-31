@@ -1,9 +1,9 @@
 namespace devbench
 
-priv const REPORT_PASSES: [str; 10] = ["R07", "R08/DR", "R09", "R10", "C2", "AO", "R26", "R32", "Bloom", "Other"]
-priv const REPORT_COLORS: [str; 10] = [
+priv const REPORT_PASSES: [str; 11] = ["R07", "R08/DR", "R09", "R10", "C2", "AO", "Skin", "R26", "R32", "Bloom", "Other"]
+priv const REPORT_COLORS: [str; 11] = [
     "#81aaff", "#b698ff", "#ff9eb7", "#ffbc78", "#f7e28e",
-    "#86d9a7", "#32c4bc", "#69cbfb", "#c5d782", "#66758f",
+    "#86d9a7", "#e99479", "#32c4bc", "#69cbfb", "#c5d782", "#66758f",
 ]
 priv const REPORT_EMPTY: str = "<p class=\"empty\">No measurements recorded</p>"
 
@@ -87,20 +87,19 @@ priv struct ReportRow {
     samples: Vec<std.json.Value> = []
     fps: ReportMean = ReportMean {}
     p99: ReportMean = ReportMean {}
-    passes: [f64; 10] = [0.0; 10]
+    passes: [f64; 11] = [0.0; 11]
     pass_count: u64 = 0
     rates: Map<str, ReportMean> = Map.new()
 }
 
 priv fn report_bucket(key: str) -> u64 {
-    if key == "R08" { return 1 }
-    if key == "R12-R16_AO" { return 5 }
-    if key == "R34-R49_Bloom" { return 8 }
-    if key.starts_with("R32") { return 7 }
-    for i in 0..10u64 {
-        if key == REPORT_PASSES[i] { return i }
+    let label = if key == "R08" { "R08/DR" } else if key == AO { "AO" }
+        else if key == SKIN { "Skin" } else if key == BLOOM { "Bloom" }
+        else if key.starts_with("R32") { "R32" } else { key.clone() }
+    for i in 0..REPORT_PASSES.len() {
+        if label == REPORT_PASSES[i] { return i }
     }
-    9
+    REPORT_PASSES.len() - 1
 }
 
 priv fn report_passes(sample: std.json.Value) -> Option<view std.json.Value> {
@@ -268,7 +267,7 @@ priv fn report_prepare(mut rows: Vec<ReportRow>) -> Vec<str> {
     for row in mut rows {
         row.samples.clear()
         if row.pass_count > 0 {
-            for i in 0..10u64 { row.passes[i] /= row.pass_count.to_f64() }
+            for i in 0..row.passes.len() { row.passes[i] /= row.pass_count.to_f64() }
         }
         if !builds.contains(row.build) { builds.push(row.build.clone()) }
         if row.build != "Stock" && row.build != "NVR 3.1" { standard = false }
@@ -320,7 +319,7 @@ priv fn report_chart(rows: Vec<ReportRow>, builds: Vec<str>, gpu: bool) -> str {
     let scale = if largest == 0.0 { 520.0 } else { 520.0 / largest }
     let unit = if gpu { "µs" } else { "FPS" }
     let out = "<div class=\"legend\">"
-    let n = if gpu { 10u64 } else { builds.len() }
+    let n = if gpu { REPORT_PASSES.len() } else { builds.len() }
     for i in 0..n {
         let label = if gpu { REPORT_PASSES[i].clone() } else { report_escape(builds[i]) }
         out.push("<span><i style=\"background:${report_color(i, gpu)}\"></i>$label</span>")
@@ -338,7 +337,7 @@ priv fn report_chart(rows: Vec<ReportRow>, builds: Vec<str>, gpu: bool) -> str {
         out.push("<rect x=\"420\" y=\"${y - 13}\" width=\"520\" height=\"16\" fill=\"#222e41\"/>")
         let x = 420.0f64
         let first = if gpu { 0u64 } else { builds.index_of(row.build) ?? 0 }
-        let last = if gpu { 10u64 } else { first + 1 }
+        let last = if gpu { REPORT_PASSES.len() } else { first + 1 }
         for i in first..last {
             let value = if gpu { row.passes[i] } else { total }
             if value <= 0.0 { continue }
