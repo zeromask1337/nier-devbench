@@ -430,9 +430,10 @@ priv fn comparison_recording(doc: std.json.Value) -> str fails { DevError } {
     if doc.get_view("scene_quality").is_some() { fail value_err("Frame replay cannot report live scene quality") }
     if doc.get_view("results") is .Some(rows) {
         for i in 0..rows.len() {
-            if rows.at_view(i) is .Some(row) && row.get_view("scene").is_some() {
-                fail value_err("Frame replay cannot carry live scene observations")
-            }
+            let .Some(row) = rows.at_view(i) else { continue }
+            if row.get_view("scene").is_some() { fail value_err("Frame replay cannot carry live scene observations") }
+            if doc.get_view("engine_host") is .Some(hosts) &&
+                hosts.get_view(report_get(row, "session", "")) is .Some(status) { check_frame_host(status)? }
         }
     }
     id

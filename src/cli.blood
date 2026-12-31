@@ -1323,6 +1323,9 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 saved?
                 summary.integrity.push(IntegrityCheck { session: session.id.clone() })
                 engine_host_log(session, mut summary)?
+                if plan.record_frames || plan.replay_frames.is_some() {
+                    check_frame_session(session.build, summary.engine_host.get_view(session.id), paths)?
+                }
                 if !plan.profile_only { session_logs(session, first, mut summary)? }
                 summary.phase_timing.checkpoint(plan.out)?
             }

@@ -61,6 +61,9 @@ test "only frame diagnostics insert a private proxy into NVR staging" {
         opts.frame_record = false
         let play = game_command(session, opts, paths)?
         assert play.env.get("DEVBENCH_FRAME_MODE")? == "playback"
+        assert play.env.get("NIER_FSR_MENU")? == "0" && record.env.get("NIER_FSR_MENU")? == "0"
+        opts.options.insert("NIER_FSR_MENU", "1")
+        assert (try game_command(session, opts, paths)).is_err()
         assert play.env.get("DEVBENCH_FRAME_DIR")? == "Z:/test/private"
     }
 }
@@ -75,7 +78,7 @@ test "replay evidence requires a successful recording, its exact byte streams an
         let stream = "$dir/city_still.ndb"
         let image = "$dir/city_still.reference.png"
         let summary = "$dir/summary.json"
-        let json = r#"{"phase_timing":{"plan":{"record_frames":true}},"profile_only":true,"fps_comparable":false,"recorded_frames":["city_still"],"results":[],"diagnostics":[{"location":"city","motion":"still"}]}"#
+        let json = r#"{"phase_timing":{"plan":{"record_frames":true}},"profile_only":true,"fps_comparable":false,"recorded_frames":["city_still"],"results":[],"diagnostics":[{"location":"city","motion":"still","build":"demo","session":"s1"}]}"#
         let doc = std.json.Value.parse(json)?
         let args = "sweep --build demo --locations city --profile-only --record-frames".split(" ")
         let original = CommandRecord { identity: backend_platform(.Nvidia), argv: args, cwd: root.clone(), started_ns: 1, exit_code: 0 }
@@ -86,7 +89,7 @@ test "replay evidence requires a successful recording, its exact byte streams an
         check_frame_summary(doc, original, summary, paths)?
         original.output_sha256 = text_digest(summary)
         let id = save_record(original, summary, paths)?
-        let body = r#"{"phase_timing":{"plan":{"replay_frames":"ID"}},"frame_replay":"ID","results":[{"location":"city","motion":"still"}]}"#.replace("ID", id)
+        let body = r#"{"phase_timing":{"plan":{"replay_frames":"ID"}},"frame_replay":"ID","results":[{"location":"city","motion":"still","build":"demo","session":"s1"}]}"#.replace("ID", id)
         let playback = std.json.Value.parse(body)?
         let args2 = "abba --a demo --b next --locations city --replay-frames $id".split(" ")
         let played = CommandRecord { identity: backend_platform(.Nvidia), argv: args2, cwd: root.clone(), started_ns: 2, exit_code: 0 }
@@ -110,5 +113,23 @@ test "replay requires three clean probes before starting a fresh window" {
         assert !rejected.ok && !rejected.recovery[3].ok
         rejected.pre.reasons = ["compilers"]
         assert !frame_interference(rejected)
+    }
+}
+
+test "fixed frame qualification rejects a missing, mismatched or active engine host" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let paths = RunnerPaths { state_root: t.path() }
+        let text = r#"{"status":"verified","sha256":"HASH","initialized":true,"options_valid":true,"active_patches":0,"sites":{"state_flush":{"status":"match"},"state_flush_call":{"status":"match"}},"features":{"NVR_OPT_STATE_FLUSH":{"requested":0,"enabled":0}}}"#.replace("HASH", EXE_SHA256)
+        let valid = std.json.Value.parse(text)?
+        check_frame_session("demo", .None, paths)?
+        fixture_file("${paths.state_root}/builds/demo/$ENGINE_HOST", "host")?
+        assert (try check_frame_session("demo", .None, paths)).is_err()
+        check_frame_session("demo", .Some(valid), paths)?
+        for bad in [text.replace("verified", "hash_mismatch"), text.replace(EXE_SHA256, "0".repeat(64)),
+                    text.replace("match", "unchecked"), text.replace(":0", ":1")] {
+            assert (try check_frame_host(std.json.Value.parse(bad)?)).is_err()
+        }
     }
 }

@@ -15,7 +15,10 @@ FPS, camera movement, temporal stability or simulation costs.
 ## Prepare a recording
 
 Use a private Linux NVIDIA DevBench checkout, two named native 2560×1440
-NVR builds and the usual isolated prefix. Run `./replay/build.sh` in
+NVR builds and the usual isolated prefix. This diagnostic uses native
+resolution, disables the optional FSR menu edit to the private game
+executable and requires any staged optimizer host to report a matching
+Steam hash, matching code sites and zero active patches. Run `./replay/build.sh` in
 DevBench with MinGW-w64. The optional `./replay/build.sh --check` also
 runs both Win64 COM fixtures in a temporary Wine prefix. Set
 `DEVBENCH_TEST_WINE` if Wine is outside PATH.
