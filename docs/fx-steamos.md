@@ -38,6 +38,33 @@ owns one clone. `--out` names a new host directory, defaulting to
 Use `stock` or the already installed guest `fx-msaa` distribution. The latter
 binds its guest layer digest and has no renderer source qualification.
 
+## Ambient occlusion controls
+
+Only a managed stock FX draw diagnostic accepts `--fx-ao on` or
+`--fx-ao off`. Run each mode in its own clone and verify each controller
+ID with `"$DB" verify "$ID" --command fx --build stock`.
+
+```bash
+DB="$HOME/Projects/nier-devbench/bin/devbench"
+for mode in on off; do
+  "$DB" fx sweep --build stock --locations flooded_city,amusement_park,desert_center \
+    --profile-only --profile-draws --fx-ao "$mode" --warmup 1
+done
+```
+
+By default FX moves aside a [known problematic menu file](fx-steamos-smoke.md#c--private-stock-game-and-companion)
+in the copied prefix. This bypasses the successful menu-load path to
+`0x9C75AF` that applies the saved graphics settings. The tested image had
+AO selected and AA set to 8×, above FX's 4× limit. The override keeps
+the copied menu and sets 2560×1440, AA off and the requested AO value
+in the private copy of `SystemData.dat`. The original crash cause remains
+unresolved.
+
+The summary's `fx_ao` records the staged settings read back before launch.
+To check actual rendering, inspect each profile's `per_frame[].ao_draws`,
+`passes.R12-R16_AO` and `pass_hotlists.R12-R16_AO`. See the
+[verified controls](phase0-live.md#fx-ambient-occlusion) for the observed sequence.
+
 ## Lifecycle and evidence
 
 1. Blood checks the guest CLI, profiler, DLL, layer manifest and location

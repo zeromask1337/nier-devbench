@@ -204,10 +204,9 @@ times cannot be used for a performance comparison with Oasis.
 - Each Bloom group included 192 downsamples, 144 blur draws, 72 copies
   and 24 Bloom filter draws. The two dedicated Bloom shaders stayed
   out of Other in all three hotlists.
-- The FX profiles contained no known AO shader or recognized AO sequence.
-  Their zero means unobserved. The positive AO cases are covered by
-  offline fixtures and verified stock Oasis captures at 0.620–0.718 ms.
-  A live FX capture with active AO remains unverified.
+- The original FX profiles contained no known AO shader or recognized AO
+  sequence. Their zero means unobserved. The [controlled FX runs](#fx-ambient-occlusion)
+  below used explicit graphics settings.
 - Each FX profile supplied eight [shader identities](gpu-pass-identity.md).
   Reanalyzing the corresponding saved stock Oasis profiles with PR #15
   gave ten identities per zone. Seven DXBC digests and stages matched
@@ -224,6 +223,42 @@ the unchanged source disk and disposal of the clone. The `fx-live` and
 `fx-cpu` entries identify the export and trace. The three
 `pr15-stock-*` entries cover the Oasis reanalysis. All five original
 profile inputs per zone matched the earlier capture's recorded hashes.
+
+### FX ambient occlusion
+
+Stock FX rendered **72 complete five-draw AO sequences** with AO on.
+With AO off, none of the four fragment modules appeared in the 72
+control frames. Each run used a fresh clone, the same three still views,
+2560×1440, AA off and 24 valid frames per view. The table gives draw counts
+per view and the mean of the recorded `R12-R16_AO` pass in milliseconds
+per frame. No AO timing is assigned to the off control.
+
+| View | On draws | On ms/frame | Off draws |
+| --- | ---: | ---: | ---: |
+| Flooded City | 120 | 3.434 | 0 |
+| Amusement Park | 120 | 3.387 | 0 |
+| Desert Center | 120 | 3.599 | 0 |
+
+In Amusement Park, frame 4075 contained no AO draws and frame 4077
+contained two full sequences. The other 70 samples each contained one.
+The means include all 24 samples per view, with no reassignment of time.
+
+Each sequence had a 1280×720 R32F depth copy, three 1280×720 R8
+draws (main and two blurs), then the 2560×1440 R8 upsample, all at 1×.
+The four full fragment hashes and 24/24/48/24 draws per view match the
+verified stock Oasis `pr15-stock-*` hotlists. The Oasis profiles recorded
+0.620–0.718 ms per frame and named the last three shaders. The
+[binding evidence](gpu-pass-identity.md#ambient-occlusion) also identifies
+the depth copy. FX timestamps are exploratory under deferred tiling.
+The controls collected no FPS windows.
+
+The [ledger](phase0-live-evidence.tsv) entries `fx-ao-on` and `fx-ao-off`
+use clean DevBench `80b1285`. The `-initial` pair on clean `6b53f22`
+showed one sequence per frame with AO on and none with AO off.
+All four controller receipts verified with `--command fx --build stock`,
+including guest artifacts, protected paths and clone teardown. The stock
+game used no renderer candidate. See the [FX instructions](fx-steamos.md#ambient-occlusion-controls)
+to repeat the controls.
 
 ## Timed native control
 
