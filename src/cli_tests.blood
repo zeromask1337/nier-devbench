@@ -627,6 +627,16 @@ test "VVL retains explicit activation details and reads the private validation l
         std.sys.write_text("/validation.log", "Khronos Validation Layer Active:\n  Current Enables: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT\n")?
         session_logs(session, 0, mut summary)?
         assert summary.vvl_activation.len() == 2 && summary.vvl_errors == .Some(0)
+        std.sys.write_text("/validation.log", "Validation Information: [ CURRENT-VALIDATION-ENABLED ] | MessageID = 0xfd7b2292\nvkCreateInstance(): Current Validation Enabled:\n  - Core Checks\n  - Object lifetime\n  - Synchronization\n\nObjects: 1\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.len() == 4 && summary.vvl_errors == .Some(0)
+        assert summary.vvl_activation[2] == "- Core Checks" && summary.vvl_activation[3] == "- Synchronization"
+        std.sys.write_text("/validation.log", "vkCreateInstance(): Current Validation Enabled:\n  - Core Checks\nvkCreateInstance(): Current Validation Disabled:\n  - Synchronization\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.len() == 2 && summary.vvl_activation[1] == "- Core Checks"
+        std.sys.write_text("/validation.log", "  - Synchronization\nDeprecated: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.is_empty()
         std.sys.write_text("/validation.log", "SYNC-HAZARD-WRITE-AFTER-WRITE\n")?
         session_logs(session, 0, mut summary)?
         assert summary.vvl_activation.is_empty() && summary.vvl_errors == .Some(1)

@@ -1144,14 +1144,22 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
         summary.vvl_examples.clear()
         summary.vvl_activation.clear()
         let validation = existing_log(std.path.join(session.log_dir, "validation.log"))?
-        for log in [proton, game, validation] {
+        for log in [validation, proton, game] {
             if log is .Some(path) {
+                let enabled_list = false
                 read_log_lines(path, { line =>
-                    if !nonempty && !std.text.trim_view(line).is_empty() { nonempty = true }
+                    let trimmed = std.text.trim_view(line)
+                    if !nonempty && !trimmed.is_empty() { nonempty = true }
+                    // Recent layers print one feature per line. Only accept entries in
+                    // the enabled section, never the settings warning or disabled list.
+                    let heading = trimmed == "vkCreateInstance(): Current Validation Enabled:"
+                    let feature = enabled_list && (trimmed == "- Core Checks" || trimmed == "- Synchronization")
+                    enabled_list = heading || (enabled_list && trimmed.starts_with("- "))
                     if summary.vvl_activation.len() < 8 && line.len() <= 1024 &&
-                       (line.contains("Khronos Validation Layer Active") || line.contains("Current Enables:") ||
+                       (heading || feature || line.contains("[ CURRENT-VALIDATION-ENABLED ]") ||
+                        line.contains("Khronos Validation Layer Active") || line.contains("Current Enables:") ||
                         line.contains("Current Disables:")) {
-                        summary.vvl_activation.push(std.text.trim_view(line).to_owned())
+                        summary.vvl_activation.push(trimmed.to_owned())
                     }
                     if line.contains("Validation Error") || line.contains("VUID-") || line.contains("SYNC-HAZARD") {
                         errors += 1

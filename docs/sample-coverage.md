@@ -86,7 +86,10 @@ containing `Validation Error`, `VUID-` or `SYNC-HAZARD`. A count of zero means
 the scan found no matches. It does not establish that the validation layer
 or synchronization validation was active. The runner requests informational
 output in the session's `validation.log`. Check `vvl_activation` for the
-layer's startup report and the list of enabled checks. When those lines are
+layer's startup report and the list of enabled checks. Recent layers print
+`- Core Checks` and `- Synchronization` under `Current Validation Enabled`.
+Older layers report `Current Enables`. A settings warning or an entry in
+the disabled list cannot confirm activation. When the enabled checks are
 absent, treat activation as unconfirmed.
 
 `vvl_examples` keeps up to eight matching lines of at most 4096 bytes each.
