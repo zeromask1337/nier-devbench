@@ -554,3 +554,84 @@ test "CPU series verification checks the bytes of every segment including an int
         assert (try record_result(cmd, mut record, output)).is_err()
     }
 }
+
+test "Native HAP uses only measured parents, retains zero and sub-microsecond precision across CPU files" {
+    provide { std.sys.MemFs } {
+        let first = CPU_FIRST.replace("0.125", "0.125125")
+        let skipped = CPU_SECOND.replace("10000,0,0,0,0,", "10000,0,0,0,99,")
+        let next = CPU_FIRST.replace("1,9000000", "4,9020000").replace("500,0.125", "1500,0")
+        std.sys.write_text("/part", "$CPU_HEADER\n$first\n$skipped\n")?
+        std.sys.write_text("/part.1", "$CPU_HEADER\n$next\n")?
+        let output = analyze_cpu("/part", 8.333, .None, 2)?
+        let hap = std.json.Cursor.new(output).field("hap_ms")?
+        assert hap.field("samples")?.as_u64()? == 2
+        assert hap.field("mean_ms")?.as_f64()? == 0.0625625
+        assert hap.field("p50_ms")?.as_f64()? == 0.0625625
+        assert std.f64.abs(hap.field("p95_ms")?.as_f64()? - 0.11886875) < 1e-10
+        assert std.f64.abs(hap.field("p99_ms")?.as_f64()? - 0.12387375) < 1e-10
+        assert hap.field("max_ms")?.as_f64()? == 0.125125
+        assert std.f64.abs(hap.field("pre_callbacks_hap_pct")?.as_f64()? - 6.25625) < 1e-10
+        std.sys.write_text("/log", "$CPU_HEADER\n$skipped\n")?
+        let unpaired = analyze_cpu("/log", 8.333, .None)?
+        assert unpaired.contains("\"pre_callbacks_hap_pct\":null")
+        assert !unpaired.contains("engine_intervals")
+    }
+}
+
+test "Engine CPU counters keep sampled calls distinct from overlapping worker and draw times" {
+    provide { std.sys.MemFs } {
+        let header = "$CPU_HEADER$CPU_SLICE_SUFFIX$CPU_ENGINE_SUFFIX"
+        let base = "$CPU_FIRST,1,50,0,100,,700,900,1200,1600,2100,2700,3400,3500,3700"
+        let next = base.replace("1,9000000", "2,9010000")
+        let fields = "3200,1,2345,1,75,8,506,0,0,40,5,3291,5,9601,10"
+        let quiet = "0,0,0,0,0,0,29,25,1,0,0,0,0,0,0"
+        std.sys.write_text("/cpu", "$header\n$base,$fields\n")?
+        std.sys.write_text("/cpu.1", "$header\n$next,$quiet\n")?
+        let output = analyze_cpu("/cpu", 8.333, .Some("/trace"), 2)?
+        let stats = std.json.Cursor.new(output).field("engine_intervals")?
+        assert stats.field("main_draw")?.field("total_ms")?.as_f64()? == 3.2
+        assert stats.field("main_draw")?.field("active_intervals")?.as_u64()? == 1
+        assert stats.field("worker_work")?.field("max_interval_ms")?.as_f64()? == 9.601
+        assert stats.field("worker_join")?.field("mean_call_us")?.as_f64()? == 8.0
+        assert stats.field("mrb_full_gc")?.field("calls")?.as_u64()? == 1
+        assert stats.field("d3d11_flush_calls")?.as_u64()? == 535
+        assert stats.field("d3d11_flush_sample")?.field("calls")?.as_u64()? == 8
+        assert stats.field("d3d11_flush_sample")?.field("mean_call_us")?.as_f64()? == 9.375
+        assert std.sys.Fs.read_text("/trace")?.contains("\"worker_work\":9601")
+        for bad in [fields.replace("75,8,506", "75,8,7"), fields.replace("3200,1", "3200,0"),
+            fields.replace("3200,1", "0,1"), fields.replace("3200,1", ",1"), fields.replace("3200,1", "-1,1")] {
+            assert (try cpu_rows("$header\n$base,$bad")).is_err()
+        }
+        std.sys.write_text("/cpu.1", "$CPU_HEADER$CPU_SLICE_SUFFIX\n$next\n")?
+        assert (try analyze_cpu("/cpu", 8.333, .None, 2)).is_err()
+        let huge = quiet.replace("29,25", "18446744073709551615,25")
+        std.sys.write_text("/cpu.1", "$header\n$next,$huge\n")?
+        assert (try analyze_cpu("/cpu", 8.333, .None, 2)).is_err()
+    }
+}
+
+test "CPU sweep binds extended engine counters to the declared recording format and every rotated segment" {
+    provide { std.sys.MemFs } {
+        let json = fixture_cpu_status().replace("\"written\":1", "\"written\":129,\"segment_rows\":128,\"d3d11_flush_stride\":64")
+            .replace("\"segment\":0", "\"segment\":1")
+        let status = std.json.Value.parse(json)?
+        let header = "$CPU_HEADER$CPU_SLICE_SUFFIX"
+        let suffix = ",3200,1,2345,1,75,8,506,0,0,40,5,3291,5,9601,10"
+        let legacy = fixture_cpu_segment(1, 128)
+        let first = legacy.replace("12,13\n", "12,13$suffix\n").replace(header, "$header$CPU_ENGINE_SUFFIX")
+        let second = fixture_cpu_segment(129, 1).replace("12,13\n", "12,13$suffix\n").replace(header, "$header$CPU_ENGINE_SUFFIX")
+        std.sys.write_text("/in", first)?
+        std.sys.write_text("/in.1", second)?
+        let hashes = Vec.new<str>()
+        let combined = collect_cpu_segments("/in", status, .Some(128), mut hashes)?
+        assert hashes == [text_digest(first), text_digest(second)].to_vec()
+        assert cpu_rows(combined)?.len() == 129
+        assert (try validate_cpu_export(combined.replace("3200,1", "3100,1"), 129, 128, hashes, status)).is_err()
+        std.sys.write_text("/in", legacy)?
+        hashes.clear()
+        assert (try collect_cpu_segments("/in", status, .Some(128), mut hashes)).is_err()
+        std.sys.write_text("/in.1", fixture_cpu_segment(129, 1))?
+        hashes.clear()
+        assert (try collect_cpu_segments("/in", status, .Some(128), mut hashes)).is_err()
+    }
+}

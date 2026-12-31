@@ -175,6 +175,28 @@ The optional callers discard the return. The scene adapter preserves EAX.
 Other paths to the same functions, including world collision at `76398f`,
 are outside this instrumentation.
 
+### Render and job timers
+
+The profiling path also checks the following instructions in Steam build
+`26534214`. All addresses are RVAs. The indirect dispatches keep their
+original return address. Their stubs replay displaced argument setup and
+tail-call the compiled Win64 adapters.
+
+| Measurement | Rewritten range start | Original bytes | Target |
+|---|---|---|---|
+| Serial replay | `75E7ED` | `E8 AE 00 AF FF` | `24E8A0`, enclosing the indirect call at `24E920` |
+| Full GC | `34DC3D` | `E8 EE 4B F5 FF` | `2A2830` |
+| Lane 0 | `270D1A` | `48 8B 50 28 FF 50 20` | Dispatch at `270D1E` |
+| Join | `270D3D` | `FF 15 95 A5 9A 00` | `WaitForSingleObject` through the game IAT |
+| Worker | `270DA9` | `33 C9 FF 53 20` | Dispatch at `270DAB` |
+
+The job registration at `75EF37` loads `75EDB0` (MainDraw). The timing
+adapter identifies that job by its callback address. It leaves the entry
+untouched. The seven calls to the state flusher at `2554F0` are `255F4D`,
+`256D0B`, `256DEB`, `256EE3`, `256FE3`, `257102` and `2571B2`. See
+[the exact signature table](../companion/core/src/offsets.blood) and
+[interval semantics](cpu-profiling.md#render-gc-and-job-intervals).
+
 ## Scene changes and phase records
 
 **Full change.** The short engine wrapper at `7613E0` takes the direct scene

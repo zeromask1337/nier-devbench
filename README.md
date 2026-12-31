@@ -13,7 +13,7 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 - **[Companion IPC DLL](companion/README.md)** (`companion/core/src/*.blood`)
   Blood implements the Windows loader, XInput forwarding, IPC, numeric formatting, synchronization, engine calls and camera controls.
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 23 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
-  [CPU profiling](docs/cpu-profiling.md) adds live simulation counters and per-tick recordings. Use `--cpu-slices` for measured subsystem intervals in Perfetto.
+  [CPU profiling](docs/cpu-profiling.md) adds live simulation counters and per-tick recordings. Use `--cpu-slices` for Perfetto intervals, render and worker timings, native HAP statistics and a render-target allocation snapshot.
   The [engine source study](docs/nier-source-study.md) maps those intervals to the game code and compares stock GPU profiles across six Oasis zones and three FX zones.
   On Linux, `--proton-amd-contrib` for session start or diagnostic sweeps can supply a missing optional Steam DLL in a disposable copy of stable Proton.
 - **Linux NVIDIA runner** ([session layer](src/linux_nvidia.blood), [GPU guard](src/gpu_guard.blood))
@@ -388,6 +388,12 @@ the requested locations but skips candidate and source verification. Its
 durations exclude startup, travel, readbacks and retries.
 
 Use `sweep --profile-only` for guarded GPU diagnostics without FPS windows.
+When the selected DXVK bridge includes `nier_engine_opt.dll`, DevBench
+stages it alongside DXGI. Use `build-nvr --dxvk` for changes to that bridge.
+The host stays separate from the development XInput companion. An explicit
+`--opt NVR_OPT_STATE_FLUSH=0` or `=1` reaches the host for diagnostics.
+Inherited settings are cleared, and the Phase 0 host installs no patches.
+
 Read the [phase timing guide](docs/phase-timing.md) to compare planned work
 with elapsed time, interpret retries and inspect interrupted runs.
 

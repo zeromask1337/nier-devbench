@@ -27,12 +27,12 @@ devbench session stop
 Save the session's `prof_dir`. The new file is `cpu.csv` in that directory.
 The following modes work independently of Vulkan `--profile`.
 
-| Session option | Total patched calls | CPU recording |
+| Session option | Instrumentation | CPU recording |
 |---|---:|---|
-| Neither | 2 | Live counters and scene statistics through `cpu-status` |
-| `--cpu-log` | 2 | Scene time and counters in CSV |
-| `--cpu-profile` | 15 | Scene time, 13 additional timings and counters in CSV |
-| `--cpu-slices` | 15 | The same durations plus start offsets and the enemy-stop bit |
+| Neither | Scene and camera | Live counters and scene statistics through `cpu-status` |
+| `--cpu-log` | Scene and camera | Scene time and counters in CSV |
+| `--cpu-profile` | All profiling sites | Legacy CSV, live engine totals and allocation snapshot at stop |
+| `--cpu-slices` | All profiling sites | Per-tick offsets, enemy-stop bit, engine timing totals and allocation snapshot at stop |
 
 Both session backends clear inherited profiling settings, including
 settings in the FX systemd user manager. They pass
@@ -164,7 +164,14 @@ enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offs
   measured site. Repeated calls accumulate raw QPC ticks before rounding
   the per-tick total. Zero means skipped or uninstrumented. The native HAP
   accumulator is a float in milliseconds, separate from `pre_cb_us`.
-- Offline `calls` counts nonzero tick samples per site. The companion sums
+- The top-level `hap_ms` object reports `samples`, `mean_ms`, `p50_ms`,
+  `p95_ms`, `p99_ms` and `max_ms` at native precision. Only ticks with a
+  measured `pre_cb_us` participate. A skipped parent can leave the previous
+  HAP reading in memory. Zero readings on measured ticks count.
+  `pre_callbacks_hap_pct` is 100 times the sum of those HAP times divided by
+  the sum of parent times in the same units. It is null without a measured
+  parent, including for `--cpu-log`. The two clocks can disagree slightly.
+- Under `subsystems`, offline `calls` counts nonzero tick samples per site. The companion sums
   repeated calls in one tick. Only live aggregates retain individual calls.
   Mean and linearly interpolated p50, p95 and p99 use called ticks only.
   An unused site reports zeros. `scene_pct` divides total site time by total
@@ -175,7 +182,7 @@ enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offs
   remain in all distributions. `vetoed_ticks` counts nonzero veto samples.
   Entity, enemy and NPC ranges include all recorded rows. `missing_ticks`
   includes pauses as well as drops.
-- The parser accepts either exact UTF-8 header, unquoted rows,
+- The parser accepts the exact 22, 36 and 51 column UTF-8 headers, unquoted rows,
   LF or CRLF and a complete final row without a newline. Tick and QPC values
   must increase. It rejects malformed or incomplete rows, non-finite numbers,
   out-of-range counters, files above 64 MiB, records above 16 KiB and logs
@@ -193,6 +200,36 @@ enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offs
   `trace_truncated`. Existing trace paths are refused. If the CSV changes
   before verification or the receipt cannot be saved, DevBench removes the
   trace it just created when that file is still unchanged.
+
+### Render, GC and job intervals
+
+The current `--cpu-slices` writer appends a further 15 fields to the
+36-column header. All files in a rotated recording must use the same schema.
+
+```csv
+main_draw_us,main_draw_calls,ot_replay_us,ot_replay_calls,d3d11_flush_sample_us,d3d11_flush_samples,d3d11_flush_calls,mrb_full_gc_us,mrb_full_gc_calls,worker_join_us,worker_join_calls,lane0_work_us,lane0_work_calls,worker_work_us,worker_work_calls
+```
+
+`analyze cpu` reports these measurements under `engine_intervals`. Each
+site reports individual `calls`, `total_ms`, `mean_call_us`, the number of
+`active_intervals` and the largest interval sum in `max_interval_ms`.
+The trace displays counters at publication boundaries. An interval contains
+work reported since the previous scene publication, including startup for
+the first row. Timings are process-wide and inclusive. Worker lanes can run
+in parallel, and `main_draw` is also part of a job. Adding these elapsed
+times or dividing them by `scene_tick` would double count work.
+
+| Counter | What it covers |
+|---|---|
+| `main_draw` | Jobs registered with the exact MainDraw entry |
+| `ot_replay` | The manager call enclosing the serial callback loop |
+| `d3d11_flush_sample` | Only timed calls, one in 64 across seven callers. `d3d11_flush_calls` counts all calls. No extrapolation is applied. |
+| `mrb_full_gc` | Calls from the inspected mruby collection site. Other VM work is outside this timer. |
+| `worker_join` | Completion semaphore waits on the joining thread |
+| `lane0_work`, `worker_work` | The two job dispatch paths, excluding idle worker waits |
+
+Use the [call-site table](re-offsets.md#render-and-job-timers) for the
+exact scope. Keep profiling disabled for A/B/B/A and throughput runs.
 
 ## Live check
 
