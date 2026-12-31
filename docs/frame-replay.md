@@ -20,7 +20,7 @@ resolution, disables the optional FSR menu edit to the private game
 executable and requires any staged optimizer host to report a matching
 Steam hash, matching code sites and zero active patches. Run `./replay/build.sh` in
 DevBench with MinGW-w64. The optional `./replay/build.sh --check` also
-runs both Win64 COM fixtures in a temporary Wine prefix. Set
+runs three Win64 COM fixtures in a temporary Wine prefix. Set
 `DEVBENCH_TEST_WINE` if Wine is outside PATH.
 
 Keep several GiB free per view. A command stream can contain shaders,

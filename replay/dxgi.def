@@ -1,7 +1,7 @@
 LIBRARY dxgi
 EXPORTS
     CreateDXGIFactory=d3d11.NdbFactory @9
-    CreateDXGIFactory1=ndb_dxgi.CreateDXGIFactory1 @10
-    CreateDXGIFactory2=ndb_dxgi.CreateDXGIFactory2 @11
+    CreateDXGIFactory1=d3d11.NdbFactory1 @10
+    CreateDXGIFactory2=d3d11.NdbFactory2 @11
     DXGIDeclareAdapterRemovalSupport=ndb_dxgi.DXGIDeclareAdapterRemovalSupport @16
     DXGIGetDebugInterface1=ndb_dxgi.DXGIGetDebugInterface1 @17

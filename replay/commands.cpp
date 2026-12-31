@@ -1,4 +1,5 @@
 #include "commands.hpp"
+#include "context_device.hpp"
 #include "resources.hpp"
 
 #include <algorithm>
@@ -1039,7 +1040,9 @@ public:
 
 #define FORWARD(result, name, params, args) \
     result STDMETHODCALLTYPE name params override { return real->name args; }
-    FORWARD(void, GetDevice, (ID3D11Device** d), (d))
+    void STDMETHODCALLTYPE GetDevice(ID3D11Device** out) override {
+        getContextDevice(real, out);
+    }
     FORWARD(HRESULT, GetPrivateData, (REFGUID g, UINT* n, void* p), (g,n,p))
     FORWARD(HRESULT, SetPrivateData, (REFGUID g, UINT n, const void* p), (g,n,p))
     FORWARD(HRESULT, SetPrivateDataInterface, (REFGUID g, const IUnknown* p), (g,p))
