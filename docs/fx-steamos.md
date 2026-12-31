@@ -78,8 +78,10 @@ for a guarded stock CPU diagnostic. Only this mode accepts `result/cpu.csv`.
 The guest combines the recorded segments into one bounded CSV. Use
 `--cpu-segment-rows 128` for a short rollover check. The controller checks
 the original segment hashes, combined CSV, row and stop counts, and timer
-coverage against the guest receipt and recording status. No FPS windows
-are collected.
+coverage against the guest receipt and recording status. When the guest
+reports `rt_tracking`, it also requires [`result/rt.json`](rt-telemetry.md)
+and checks its digest, resource totals and depth-copy samples. No FPS
+windows are collected.
 
 The export contains `result/summary.json`, any captures, `guest/<id>.json`
 and `guest/<id>.out`, `host-telemetry.json` and `vm.json`. Keep the absolute

@@ -112,6 +112,40 @@ For each command use its newly printed evidence ID and the corresponding
 build name. Keep the complete sweep and raw profile files with the clock
 readings when reproducing per-zone CPU windows.
 
+## Native HAP readings across the full recordings
+
+PR #15 at `9635f25280860f3c631086e9aadebdde2771e7d3` reanalyzed the
+original PR #14 CPU files on Mac. Every input digest matched the verified
+sweep artifact. Unlike the 24-frame samples, these recordings include
+travel, streaming and warmup. The denominator for the last column is the
+sum of measured `pre_callbacks_hap` durations. A skipped parent can leave a
+stale HAP value, so only rows with a measured parent contribute. All
+recordings had zero missing ticks. The high percentages locate the cost
+inside HAP but do not distinguish script execution from native work.
+
+| Recording | Samples | Mean ms | p50 ms | p95 ms | p99 ms | Max ms | Parent share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 1,694 | 0.628 | 0.541 | 1.225 | 2.671 | 20.463 | 99.44% |
+| Native | 5,878 | 0.542 | 0.549 | 1.154 | 1.284 | 19.941 | 99.52% |
+| Native repeat | 5,912 | 0.540 | 0.541 | 1.153 | 1.298 | 21.271 | 99.50% |
+| Quality | 7,542 | 0.488 | 0.245 | 1.157 | 1.320 | 20.115 | 99.48% |
+| FX stock, three zones | 1,522 | 0.548 | 0.280 | 1.073 | 2.770 | 63.092 | 98.55% |
+
+The Mac ran `"$DB" analyze cpu "$D/$label.csv" --trace "$D/$label.trace.json"`
+with `D=$HOME/.local/state/nier-devbench/runs/pr15-hap-9635f25`. The FX
+input was the original `build/fx-study-3zone/result/cpu.csv` in the Mac
+checkout. All five commands and their `verify "$ID" --command analyze`
+checks exited 0. Each trace covers every recorded tick. These saved-file
+analyses required no renderer test or build.
+
+| Label | DevBench evidence |
+| --- | --- |
+| stock6 | `2b7f5a54eb7c8eb81cf7ec9aa43f18d30c39e7bdd65c1d6558cff3ea23f89e6f` |
+| native | `ab51a804574b800c539cf332999742f3f84d7496c35a38f8bdeb8632534b99c6` |
+| native-repeat | `7face640ea0d59f2152c77a600fb9cb84081f80258d3b56f3ffa8bc162bf37c8` |
+| quality | `e7f20453c44960ccdde4b07098d949dffd3c24084320db756e7546dec74dcf3a` |
+| fx | `a419098dca4a0e528bac3fbd7eb6401d0e6a6f53948669a69b03d5c66db80747` |
+
 ## Phase 1 instruction map
 
 These RVAs are instruction boundaries checked against Steam build
