@@ -10,6 +10,13 @@
 
 void preparePlayback();
 void prepareBoundary(bool play);
+ULONG liveReferences();
+const char* queryCalls();
+ID3D11Texture2D* testTexture(DXGI_FORMAT format);
+void enablePredicate();
+void checkPredicate();
+void failUpload(bool fail);
+void checkWrite(BYTE fill, BYTE sixth);
 
 template<class Fn> void rejects(Fn fn, const char* text = "") {
     try { fn(); }
@@ -17,7 +24,8 @@ template<class Fn> void rejects(Fn fn, const char* text = "") {
     assert(false && "bad command stream accepted");
 }
 
-void runCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* buffer) {
+void runCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* buffer,
+                 ID3D11Buffer* alias) {
     auto proxy = wrapContext(real);
     assert(proxy && proxy != real && wrapContext(proxy) == proxy);
     real->AddRef();
@@ -35,9 +43,11 @@ void runCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* 
     assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map) == S_OK);
     std::memset(map.pData, 0x7f, 16);
     proxy->Unmap(buffer, 0);
-    assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &map) == S_OK);
+    assert(proxy->Map(alias, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &map) == S_OK);
     static_cast<BYTE*>(map.pData)[6] = 0x12;
+    enablePredicate();
     proxy->Unmap(buffer, 0);
+    checkPredicate();
     UINT strides[]{8, 0}, offsets[]{0, 3};
     ID3D11Buffer* buffers[]{buffer, nullptr};
     proxy->IASetVertexBuffers(4, 2, buffers, strides, offsets);
@@ -48,6 +58,16 @@ void runCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* 
     char src[] = "box";
     proxy->UpdateSubresource(buffer, 0, &box, src, 0, 0);
     proxy->DrawIndexed(19, 7, -5);
+    proxy->VSSetConstantBuffers(3, 2, nullptr);
+    proxy->PSSetShaderResources(3, 2, nullptr);
+    proxy->PSSetSamplers(3, 2, nullptr);
+    proxy->IASetVertexBuffers(3, 2, nullptr, nullptr, nullptr);
+    proxy->SOSetTargets(2, nullptr, nullptr);
+    proxy->OMSetRenderTargets(2, nullptr, nullptr);
+    proxy->CSSetUnorderedAccessViews(3, 2, nullptr, nullptr);
+    proxy->OMSetRenderTargetsAndUnorderedAccessViews(2, nullptr, nullptr, 3, 2, nullptr, nullptr);
+    for (auto empty : {D3D11_BOX{4,0,0,4,1,1}, D3D11_BOX{0,2,0,1,1,1}, D3D11_BOX{0,0,0,1,1,0}})
+        proxy->UpdateSubresource(buffer, 0, &empty, nullptr, 0, 0);
     strides[0] = offsets[1] = explicitCount = box.left = 0;
     src[0] = 0;
     buffers[0] = nullptr;
@@ -107,16 +127,19 @@ void runCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* 
     // Two frame edges. One upload starts before capture, the other finishes
     // after capture. No GPU copy may be attempted while either is mapped.
     Resources edge(device, real, nullptr);
-    assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &map) == S_OK);
-    std::memset(map.pData, 0x56, 16);
+    auto before = liveReferences();
+    assert(proxy->Map(alias, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &map) == S_OK);
+    assert(liveReferences() == before + 1);
     startCommands(edge, real);
     static_cast<BYTE*>(map.pData)[6] = 0x7b;
     proxy->Unmap(buffer, 0);
+    assert(liveReferences() == before + 1); // Only the resource table retains it.
     assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map) == S_OK);
     file = std::tmpfile();
     assert(file);
     stopCommands(file);
-    proxy->Unmap(buffer, 0);
+    proxy->Unmap(alias, 0);
+    assert(liveReferences() == before + 1);
     end = std::ftell(file);
     edge.write(file);
     std::fseek(file, end, SEEK_SET);
@@ -124,10 +147,138 @@ void runCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* 
     target.read(file);
     std::rewind(file);
     readCommands(target, file);
-    std::fclose(file);
     prepareBoundary(true);
     playCommands(real);
     resetCommands();
+    // The final CMD1 pair contains a complete discard. A legacy range-only
+    // first Map would overwrite bytes still in use by the previous replay.
+    constexpr long pairSize = 8 * sizeof(UINT) + 16;
+    assert(!std::fseek(file, end - pairSize + 3 * sizeof(UINT), SEEK_SET));
+    UINT noOverwrite = D3D11_MAP_WRITE_NO_OVERWRITE;
+    assert(std::fwrite(&noOverwrite, sizeof noOverwrite, 1, file) == 1);
+    std::rewind(file);
+    rejects([&] { readCommands(target, file); }, "without a prior buffer discard");
+    std::fclose(file);
     proxy->Release();
+}
+
+// Keep both tables alive while checking the loaded actions and wire data.
+struct RoundTrip {
+    Resources from, to;
+    std::unique_ptr<FILE, decltype(&std::fclose)> file{std::tmpfile(), &std::fclose};
+
+    RoundTrip(ID3D11Device* device, ID3D11DeviceContext* real)
+        : from(device, real, nullptr), to(device, real, nullptr) {
+        assert(file);
+        prepareBoundary(false);
+        startCommands(from, real);
+    }
+    ~RoundTrip() { resetCommands(); }
+
+    void load() {
+        auto f = file.get();
+        stopCommands(f);
+        auto end = std::ftell(f);
+        from.write(f);
+        std::fseek(f, end, SEEK_SET);
+        to.read(f);
+        std::rewind(f);
+        readCommands(to, f);
+        preparePlayback();
+    }
+};
+
+void runExtraCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* buffer,
+                      ID3D11Buffer* cpu, ID3D11Query* query) {
+    auto proxy = wrapContext(real);
+    D3D11_MAPPED_SUBRESOURCE map{};
+    {
+        RoundTrip frame(device, real);
+        const UINT flags = D3D11_MAP_FLAG_DO_NOT_WAIT;
+        assert(proxy->Map(cpu, 0, D3D11_MAP_WRITE, flags, &map) == DXGI_ERROR_WAS_STILL_DRAWING);
+        assert(proxy->Map(cpu, 0, D3D11_MAP_WRITE, flags, &map) == S_OK);
+        std::memset(map.pData, 0x97, 16);
+        proxy->Unmap(cpu, 0);
+        frame.load();
+        playCommands(real);
+        checkWrite(0x97, 0x97);
+    }
+    {
+        // Even when the first upload in this frame appends to an existing
+        // buffer, each replay must discard and restore all untouched bytes.
+        RoundTrip frame(device, real);
+        assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &map) == S_OK);
+        static_cast<BYTE*>(map.pData)[6] = 0x7b;
+        proxy->Unmap(buffer, 0);
+        frame.load();
+        for (int i = 0; i < 2; ++i) {
+            playCommands(real);
+            checkWrite(0x56, 0x7b);
+        }
+    }
+    {
+        RoundTrip frame(device, real);
+        assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map) == S_OK);
+        failUpload(true);
+        enablePredicate();
+        proxy->Unmap(buffer, 0);
+        checkPredicate();
+        failUpload(false);
+        rejects([&] { stopCommands(nullptr); }, "cannot read staged upload");
+    }
+    assert(liveReferences() == 1);
+    {
+        RoundTrip frame(device, real);
+        UINT64 result = 0;
+        auto poll = [&] {
+            assert(proxy->GetData(query, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE);
+        };
+        poll(); // The producing End was in an earlier frame.
+        proxy->Begin(query);
+        proxy->End(query);
+        poll();
+        assert(proxy->GetData(query, &result, sizeof result, 0) == S_OK && result == 42);
+        proxy->Begin(query);
+        poll(); // This Begin invalidated the earlier End.
+        proxy->End(query);
+        poll();
+        assert(!std::strcmp(queryCalls(), "pBEpPBpEp"));
+        frame.load();
+        playCommands(real);
+        assert(!std::strcmp(queryCalls(), "pBEpPBpEpBEpPBEp"));
+        auto f = frame.file.get();
+        assert(!std::fseek(f, -long(sizeof(UINT)), SEEK_CUR));
+        UINT badFlags = 2;
+        assert(std::fwrite(&badFlags, sizeof badFlags, 1, f) == 1);
+        std::rewind(f);
+        rejects([&] { readCommands(frame.to, f); }, "bad GetData flags");
+    }
+    {
+        RoundTrip frame(device, real);
+        assert(proxy->GetData(query, nullptr, 0, 2) == E_INVALIDARG);
+        rejects([&] { stopCommands(nullptr); }, "bad GetData flags");
+    }
+    for (auto format : {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R1_UNORM, DXGI_FORMAT_R8G8_B8G8_UNORM,
+                        DXGI_FORMAT_G8R8_G8B8_UNORM, DXGI_FORMAT_YUY2}) {
+        RoundTrip frame(device, real);
+        auto texture = testTexture(format);
+        const bool bc = format == DXGI_FORMAT_BC1_UNORM;
+        const D3D11_BOX block{0,0,0,4,4,1};
+        char data[] = "abcdefghijkl----mnopqrstuvwx";
+        proxy->UpdateSubresource(texture, bc ? 3 : 0, bc ? &block : nullptr, data, 16, 0);
+        std::memset(data, 0, sizeof data);
+        frame.load();
+        playCommands(real);
+    }
+    // Dropping the last context proxy while a map is open must release its
+    // identity. The real context still belongs to the test's caller here.
+    prepareBoundary(false);
+    real->AddRef();
+    assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map) == S_OK);
+    assert(liveReferences() == 2);
+    proxy->Release();
+    assert(liveReferences() == 1);
+    real->Unmap(buffer, 0);
+    real->Release();
     std::puts("D3D11 frame command capture, playback and validation passed");
 }

@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace {
+using Microsoft::WRL::ComPtr;
 using Context = ID3D11DeviceContext;
 using Resource = ID3D11Resource;
 using Buffer = ID3D11Buffer;
@@ -52,6 +53,13 @@ void require(bool ok, const char* message) {
 
 void slots(UINT start, UINT count, UINT limit) {
     require(start <= limit && count <= limit - start, "invalid D3D11 slot range");
+}
+
+template<class T> ComPtr<T> query(IUnknown* obj) {
+    ComPtr<T> result;
+    require(obj && SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(&result))) && result,
+            "missing D3D11 resource interface");
+    return result;
 }
 
 #define STAGES(X) \
@@ -156,11 +164,18 @@ Format pixelFormat(DXGI_FORMAT f) {
         f == DXGI_FORMAT_B5G6R5_UNORM || f == DXGI_FORMAT_B5G5R5A1_UNORM ||
         f == DXGI_FORMAT_B4G4R4A4_UNORM) return {1,1,2};
     if (f >= DXGI_FORMAT_R8_TYPELESS && f <= DXGI_FORMAT_A8_UNORM) return {1,1,1};
+    if (f == DXGI_FORMAT_R1_UNORM) return {8,1,1};
+    if (f == DXGI_FORMAT_R8G8_B8G8_UNORM || f == DXGI_FORMAT_G8R8_G8B8_UNORM ||
+        f == DXGI_FORMAT_YUY2) return {2,1,4};
     if ((f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC1_UNORM_SRGB) ||
         (f >= DXGI_FORMAT_BC4_TYPELESS && f <= DXGI_FORMAT_BC4_SNORM)) return {4,4,8};
     if ((f >= DXGI_FORMAT_BC2_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM) ||
         (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB)) return {4,4,16};
     throw std::runtime_error("unsupported D3D11 upload format");
+}
+
+bool emptyBox(const D3D11_BOX* b) {
+    return b && (b->left >= b->right || b->top >= b->bottom || b->front >= b->back);
 }
 
 Layout layout(Resource* r, UINT sub, const D3D11_BOX* box) {
@@ -171,20 +186,20 @@ Layout layout(Resource* r, UINT sub, const D3D11_BOX* box) {
     switch (dim) {
     case D3D11_RESOURCE_DIMENSION_BUFFER: {
         D3D11_BUFFER_DESC b{};
-        static_cast<Buffer*>(r)->GetDesc(&b);
+        query<Buffer>(r)->GetDesc(&b);
         w = b.ByteWidth;
         break;
     }
     case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
         D3D11_TEXTURE1D_DESC t{};
-        static_cast<ID3D11Texture1D*>(r)->GetDesc(&t);
+        query<ID3D11Texture1D>(r)->GetDesc(&t);
         w = t.Width; mips = t.MipLevels; layers = t.ArraySize;
         block = pixelFormat(t.Format);
         break;
     }
     case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
         D3D11_TEXTURE2D_DESC t{};
-        static_cast<ID3D11Texture2D*>(r)->GetDesc(&t);
+        query<ID3D11Texture2D>(r)->GetDesc(&t);
         require(t.SampleDesc.Count == 1, "multisampled upload");
         w = t.Width; h = t.Height; mips = t.MipLevels; layers = t.ArraySize;
         block = pixelFormat(t.Format);
@@ -192,7 +207,7 @@ Layout layout(Resource* r, UINT sub, const D3D11_BOX* box) {
     }
     case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
         D3D11_TEXTURE3D_DESC t{};
-        static_cast<ID3D11Texture3D*>(r)->GetDesc(&t);
+        query<ID3D11Texture3D>(r)->GetDesc(&t);
         w = t.Width; h = t.Height; d = t.Depth; mips = t.MipLevels;
         block = pixelFormat(t.Format);
         break;
@@ -203,10 +218,13 @@ Layout layout(Resource* r, UINT sub, const D3D11_BOX* box) {
     for (auto extent : {&w, &h, &d}) *extent = (std::max)(1u, *extent >> (sub % mips));
     if (box) {
         const auto& b = *box;
-        require(b.left < b.right && b.right <= w && b.top < b.bottom && b.bottom <= h &&
-                b.front < b.back && b.back <= d && b.left % block.width == 0 &&
-                b.top % block.height == 0 && (b.right == w || b.right % block.width == 0) &&
-                (b.bottom == h || b.bottom % block.height == 0), "invalid D3D11 upload box");
+        // A small compressed mip still occupies at least one physical block.
+        auto fits = [](UINT first, UINT end, UINT size, UINT unit) {
+            return first % unit == 0 && (end == size ||
+                (end % unit == 0 && (end - 1) / unit <= (size - 1) / unit));
+        };
+        require(!emptyBox(box) && fits(b.left, b.right, w, block.width) &&
+                fits(b.top, b.bottom, h, block.height) && b.back <= d, "invalid D3D11 upload box");
         w = b.right - b.left; h = b.bottom - b.top; d = b.back - b.front;
     }
     const uint64_t bytes = ((w - 1) / block.width + 1ull) * block.bytes;
@@ -215,16 +233,73 @@ Layout layout(Resource* r, UINT sub, const D3D11_BOX* box) {
     return {UINT(bytes), rows, d};
 }
 
-struct Mapping {
-    Resource* resource;
+// QueryInterface may return a different resource interface for Unmap.
+// The controlling IUnknown owns the object until the matching Unmap.
+struct OpenMap {
+    ComPtr<IUnknown> identity;
     UINT sub;
     D3D11_MAP type;
-    Layout shape;
-    D3D11_MAPPED_SUBRESOURCE memory{};
-    Bytes before;
-    UINT deferredId = 0;
-    UINT flags = 0;
+
+    bool dynamic() const {
+        return type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE;
+    }
 };
+
+template<class T, class D, auto create>
+ComPtr<Resource> staging(ID3D11Device* device, Resource* src) {
+    D desc{};
+    query<T>(src)->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.BindFlags = desc.MiscFlags = 0;
+    if constexpr (std::is_same_v<T, Buffer>) desc.StructureByteStride = 0;
+    ComPtr<T> result;
+    require(SUCCEEDED((device->*create)(&desc, nullptr, result.GetAddressOf())) && result,
+            "cannot create upload staging resource");
+    return result;
+}
+
+// Called only after the real Unmap. Write-only mappings may be write-combined
+// and need not expose the previous contents of a no-overwrite buffer at all.
+void snapshotUpload(Context* ctx, Resource* src, UINT sub, Layout shape, uint8_t* dst) {
+    ComPtr<ID3D11Device> device;
+    ctx->GetDevice(&device);
+    require(device.Get(), "missing upload device");
+    D3D11_RESOURCE_DIMENSION dim{};
+    src->GetType(&dim);
+    ComPtr<Resource> copy;
+    switch (dim) {
+    case D3D11_RESOURCE_DIMENSION_BUFFER:
+        copy = staging<Buffer, D3D11_BUFFER_DESC, &ID3D11Device::CreateBuffer>(device.Get(), src);
+        break;
+    case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+        copy = staging<ID3D11Texture1D, D3D11_TEXTURE1D_DESC, &ID3D11Device::CreateTexture1D>(device.Get(), src);
+        break;
+    case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+        copy = staging<ID3D11Texture2D, D3D11_TEXTURE2D_DESC, &ID3D11Device::CreateTexture2D>(device.Get(), src);
+        break;
+    case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+        copy = staging<ID3D11Texture3D, D3D11_TEXTURE3D_DESC, &ID3D11Device::CreateTexture3D>(device.Get(), src);
+        break;
+    default: throw std::runtime_error("unknown D3D11 upload resource");
+    }
+    // The game's predicate must neither suppress the copy nor be lost.
+    ComPtr<ID3D11Predicate> predicate;
+    BOOL value{};
+    ctx->GetPredication(&predicate, &value);
+    if (predicate) ctx->SetPredication(nullptr, FALSE);
+    ctx->CopySubresourceRegion(copy.Get(), sub, 0, 0, 0, src, sub, nullptr);
+    if (predicate) ctx->SetPredication(predicate.Get(), value);
+    D3D11_MAPPED_SUBRESOURCE read{};
+    require(SUCCEEDED(ctx->Map(copy.Get(), sub, D3D11_MAP_READ, 0, &read)), "cannot read staged upload");
+    struct Unmap {
+        Context* ctx;
+        Resource* copy;
+        UINT sub;
+        ~Unmap() { ctx->Unmap(copy, sub); }
+    } unmap{ctx, copy.Get(), sub};
+    shape.copy(dst, read.pData, read.RowPitch, read.DepthPitch, false);
+}
 
 template<class T>
 constexpr bool wireType = std::is_arithmetic_v<T> || std::is_enum_v<T> ||
@@ -237,7 +312,11 @@ struct Capture {
     Bytes bytes;
     UINT calls = 0;
     UINT initialCalls = 0;
-    std::vector<Mapping> maps;
+    struct Pending : OpenMap {
+        UINT id, flags;
+        size_t idOffset;
+    };
+    std::vector<Pending> maps;
     const char* method = nullptr;
     std::exception_ptr failure;
 
@@ -269,8 +348,16 @@ struct Capture {
     }
 
     template<class T> void array(const T* p, UINT n) {
-        require(p || !n, "missing D3D11 array");
-        for (UINT i = 0; i < n; ++i) put(p[i]);
+        // Null binding arrays clear every slot in the specified range.
+        require(p || !n || std::is_pointer_v<T>, "missing D3D11 array");
+        for (UINT i = 0; i < n; ++i) put(p ? p[i] : T{});
+    }
+
+    void bufferValues(Buffer* const* buffers, const UINT* values, UINT n) {
+        for (UINT i = 0; i < n; ++i) {
+            require(values || !buffers || !buffers[i], "missing D3D11 buffer values");
+            put(values ? values[i] : 0u);
+        }
     }
 
     template<class T> void optional(const T* p) {
@@ -308,8 +395,8 @@ struct Capture {
 
     void IASetVertexBuffers(UINT s, UINT n, Buffer* const* b, const UINT* strides, const UINT* offsets) {
         bindings(Op::IASetVertexBuffers, s, n, b, vbSlots);
-        array(strides, n);
-        array(offsets, n);
+        bufferValues(b, strides, n);
+        bufferValues(b, offsets, n);
     }
 
     void targets(UINT n, RTV* const* v, DSV* d) {
@@ -321,7 +408,7 @@ struct Capture {
     void uavs(UINT s, UINT n, UAV* const* u, const UINT* counts) {
         slots(s, n, uavSlots);
         array(u, n);
-        for (UINT i = 0; i < n; ++i) {
+        for (UINT i = 0; u && i < n; ++i) {
             if (!u[i] || (counts && counts[i] != keep)) continue;
             D3D11_UNORDERED_ACCESS_VIEW_DESC desc{};
             u[i]->GetDesc(&desc);
@@ -364,7 +451,7 @@ struct Capture {
         op(Op::SOSetTargets);
         put(n);
         array(b, n);
-        array(offsets, n);
+        bufferValues(b, offsets, n);
     }
 
     void RSSetViewports(UINT n, const D3D11_VIEWPORT* v) {
@@ -393,6 +480,7 @@ struct Capture {
 
     void CopySubresourceRegion(Resource* dst, UINT d, UINT x, UINT y, UINT z,
                                Resource* src, UINT s, const D3D11_BOX* box) {
+        if (emptyBox(box)) return;
         op(Op::CopySubresourceRegion);
         fields(dst, d, x, y, z, src, s);
         optional(box);
@@ -400,6 +488,7 @@ struct Capture {
 
     void UpdateSubresource(Resource* dst, UINT sub, const D3D11_BOX* box,
                            const void* src, UINT row, UINT depth) {
+        if (emptyBox(box)) return;
         require(dst, "null UpdateSubresource destination");
         op(Op::UpdateSubresource);
         fields(dst, sub);
@@ -412,64 +501,52 @@ struct Capture {
     void GetData(ID3D11Asynchronous* query, void* data, UINT size, UINT flags) {
         require(query && (data ? size == query->GetDataSize() : !size) && size <= 4096,
                 "invalid GetData size");
+        require(!(flags & ~D3D11_ASYNC_GETDATA_DONOTFLUSH), "bad GetData flags");
         op(Op::GetData);
         fields(query, size, flags);
     }
 
-    // Snapshot IDs before the driver maps anything. During Unmap only copy
-    // CPU memory, never ask Resources to stage a still-mapped subresource.
-    void mapped(Resource* r, UINT sub, D3D11_MAP type, UINT flags, UINT id,
-                const D3D11_MAPPED_SUBRESOURCE& memory) {
-        require(maps.size() < maxMaps && id && memory.pData, "invalid mapping");
-        require(type >= D3D11_MAP_READ && type <= D3D11_MAP_WRITE_NO_OVERWRITE, "bad map type");
-        Mapping m{r, sub, type, layout(r, sub, nullptr), memory, {}};
-        if (type == D3D11_MAP_WRITE_NO_OVERWRITE) {
-            require(m.shape.rows == 1 && m.shape.slices == 1, "unsupported no-overwrite texture");
-            m.before.resize(m.shape.size());
-            std::memcpy(m.before.data(), memory.pData, m.before.size());
-        }
-        // Dynamic buffer writes can straddle Present. They are unavailable
-        // to the GPU until Unmap. Serialize such pairs together at that point,
-        // never reading a still-open CPU write at the end of the frame.
-        if (type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE) {
-            m.deferredId = id;
-            m.flags = flags;
-        } else {
+    // Dynamic writes can span Present. Emit a complete pair when the upload
+    // becomes available to the GPU, even if the Map preceded capture.
+    void mapped(const OpenMap& m, UINT flags, UINT id) {
+        require(maps.size() < maxMaps && m.identity, "invalid mapping");
+        require(m.type >= D3D11_MAP_READ && m.type <= D3D11_MAP_WRITE_NO_OVERWRITE &&
+                !(flags & ~D3D11_MAP_FLAG_DO_NOT_WAIT), "invalid Map");
+        Pending pending{m, id, flags, 0};
+        if (!m.dynamic()) {
             op(Op::Map);
-            fields(id, sub, type, flags);
+            pending.idOffset = bytes.size();
+            fields(id, m.sub, m.type, flags);
         }
-        maps.push_back(std::move(m));
+        maps.push_back(std::move(pending));
     }
 
-    void Unmap(Resource* r, UINT sub) {
-        auto it = std::find_if(maps.begin(), maps.end(), [&](const Mapping& m) {
-            return m.resource == r && m.sub == sub;
+    void Unmap(IUnknown* identity, UINT sub) {
+        auto it = std::find_if(maps.begin(), maps.end(), [&](const Pending& m) {
+            return m.identity.Get() == identity && m.sub == sub;
         });
         require(it != maps.end(), "Unmap without captured Map");
+        auto r = query<Resource>(identity);
+        if (!it->id) {
+            // A nonblocking Map must reach the driver before any readback.
+            // A first use here has no earlier consumers in the command stream.
+            it->id = resources.id(r.Get());
+            if (!it->dynamic()) std::memcpy(bytes.data() + it->idOffset, &it->id, sizeof(it->id));
+        }
         auto end = it;
-        if (it->deferredId) {
+        if (it->dynamic()) {
+            // A fresh allocation on *every* replay protects prior in-flight
+            // draws. The post-Unmap snapshot includes all untouched ranges.
             op(Op::Map);
-            fields(it->deferredId, sub, it->type, it->flags);
+            fields(it->id, sub, D3D11_MAP_WRITE_DISCARD, it->flags);
             end = maps.end();
         }
         op(Op::Unmap);
-        put(UINT(std::count_if(maps.begin(), end, [](const Mapping& m) { return !m.deferredId; })));
-        const auto& mem = it->memory;
-        if (it->type == D3D11_MAP_WRITE_NO_OVERWRITE) {
-            // Preserve the driver's no-overwrite contract for in-flight ranges.
-            const auto* src = static_cast<const uint8_t*>(mem.pData);
-            UINT n = it->shape.size();
-            for (UINT i = 0; i < n;) {
-                if (src[i] == it->before[i]) { ++i; continue; }
-                UINT first = i++;
-                while (i < n && src[i] != it->before[i]) ++i;
-                fields(first, i - first);
-                std::memcpy(reserve(i - first), src + first, i - first);
-            }
-            put(n); // end of ranges
-        } else if (it->type != D3D11_MAP_READ) {
-            put(it->shape.size());
-            it->shape.copy(reserve(it->shape.size()), mem.pData, mem.RowPitch, mem.DepthPitch, false);
+        put(UINT(std::count_if(maps.begin(), end, [](const Pending& m) { return !m.dynamic(); })));
+        if (it->type != D3D11_MAP_READ) {
+            auto shape = layout(r.Get(), sub, nullptr);
+            put(shape.size());
+            snapshotUpload(real, r.Get(), sub, shape, reserve(shape.size()));
         }
         maps.erase(it);
     }
@@ -575,6 +652,14 @@ void Capture::initialState() {
 #undef INITIAL_STAGE
 }
 
+struct Mapping {
+    Resource* resource;
+    UINT sub;
+    D3D11_MAP type;
+    Layout shape;
+    D3D11_MAPPED_SUBRESOURCE memory{};
+};
+
 struct Playback {
     Bytes bytes;
     std::vector<Action> actions;
@@ -588,6 +673,7 @@ struct Reader {
     Playback& frame;
     std::vector<Mapping*> active;
     std::unordered_set<ID3D11Asynchronous*> ended;
+    std::unordered_set<Resource*> discarded;
     size_t pos = 0;
 
     uint8_t* take(size_t n) {
@@ -692,12 +778,20 @@ struct Reader {
         const bool full = type == D3D11_MAP_WRITE_DISCARD && kind == D3D11_RESOURCE_DIMENSION_BUFFER;
         resources.use(id, full ? Resources::Access::Discard :
                           type == D3D11_MAP_READ ? Resources::Access::Read : Resources::Access::Modify);
-        frame.maps.emplace_back(std::make_unique<Mapping>(Mapping{r, sub, type, shape, {}, {}}));
+        if (type == D3D11_MAP_WRITE_NO_OVERWRITE) {
+            // Legacy CMD1 ranges are safe only after this iteration discarded
+            // the buffer. A previous repetition may still be using it.
+            require(kind == D3D11_RESOURCE_DIMENSION_BUFFER && discarded.count(r),
+                    "no-overwrite without a prior buffer discard");
+        }
+        frame.maps.emplace_back(std::make_unique<Mapping>(Mapping{r, sub, type, shape}));
         auto m = frame.maps.back().get();
         active.push_back(m);
         return [=](Context* c) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            require(SUCCEEDED(c->Map(r, sub, type, flags, &mapped)), "D3D11 replay Map failed");
+            // Only successful maps are in the stream. Wait for them even if
+            // the original caller polled with DO_NOT_WAIT.
+            require(SUCCEEDED(c->Map(r, sub, type, 0, &mapped)), "D3D11 replay Map failed");
             m->memory = mapped;
             if (!mapped.pData) {
                 c->Unmap(r, sub);
@@ -711,10 +805,10 @@ struct Reader {
         require(index < active.size(), "unmatched Unmap");
         auto m = active[index];
         active.erase(active.begin() + index);
+        if (m->type == D3D11_MAP_WRITE_DISCARD) discarded.insert(m->resource);
         UINT n = m->shape.size();
         uint8_t* data = nullptr;
         if (m->type == D3D11_MAP_WRITE_NO_OVERWRITE) {
-            require(m->shape.rows == 1 && m->shape.slices == 1, "unsupported no-overwrite texture");
             data = take(0);
             UINT end = 0;
             for (;;) {
@@ -880,12 +974,6 @@ Proxy* proxies = nullptr;
 
 class Proxy final : public Context {
     std::atomic<ULONG> refs{1};
-    struct OpenMap {
-        Resource* resource;
-        UINT sub;
-        D3D11_MAP type;
-        D3D11_MAPPED_SUBRESOURCE memory;
-    };
     std::array<OpenMap, maxMaps> open;
     size_t openCount = 0;
     bool trackingLost = false;
@@ -913,12 +1001,9 @@ public:
         require(!trackingLost, "lost cross-frame Map tracking");
         for (size_t i = 0; i < openCount; ++i) {
             const auto& m = open[i];
-            require(m.sub == 0 && (m.type == D3D11_MAP_WRITE_DISCARD ||
-                    m.type == D3D11_MAP_WRITE_NO_OVERWRITE), "unsupported cross-frame Map mode");
-            UINT id = frame.resources.mappedBuffer(m.resource);
-            // No in-flight ranges in the new command stream yet. Restore all
-            // bytes on the first write, including prior no-overwrite ranges.
-            frame.mapped(m.resource, 0, D3D11_MAP_WRITE_DISCARD, 0, id, m.memory);
+            require(m.sub == 0 && m.dynamic(), "unsupported cross-frame Map mode");
+            auto resource = query<Resource>(m.identity.Get());
+            frame.mapped(m, 0, frame.resources.mappedBuffer(resource.Get()));
         }
     }
 
@@ -1010,28 +1095,41 @@ public:
     HRESULT STDMETHODCALLTYPE Map(Resource* r, UINT sub, D3D11_MAP type, UINT flags,
                                   D3D11_MAPPED_SUBRESOURCE* result) override {
         UINT id = 0;
-        record("Map", [&](Capture& w) { id = w.resources.id(r); });
+        if (!(flags & D3D11_MAP_FLAG_DO_NOT_WAIT))
+            record("Map", [&](Capture& w) { id = w.resources.id(r); });
         HRESULT hr = real->Map(r, sub, type, flags, result);
         if (SUCCEEDED(hr)) {
-            if (result && openCount < open.size()) open[openCount++] = {r, sub, type, *result};
-            else trackingLost = true;
-            record("Map", [&](Capture& w) {
-                require(result, "null Map output");
-                w.mapped(r, sub, type, flags, id, *result);
-            });
-        } else record("Map", [](Capture&) { throw std::runtime_error("live Map failed"); });
+            ComPtr<IUnknown> identity;
+            if (r && SUCCEEDED(r->QueryInterface(IID_PPV_ARGS(&identity))) && identity &&
+                openCount < open.size()) {
+                auto& m = open[openCount++];
+                m = {std::move(identity), sub, type};
+                record("Map", [&](Capture& w) {
+                    require(result && result->pData, "null Map output");
+                    w.mapped(m, flags, id);
+                });
+            } else {
+                trackingLost = true;
+                unsupported("Map");
+            }
+        } else if (hr != DXGI_ERROR_WAS_STILL_DRAWING || !(flags & D3D11_MAP_FLAG_DO_NOT_WAIT)) {
+            record("Map", [](Capture&) { throw std::runtime_error("live Map failed"); });
+        }
         return hr;
     }
 
     void STDMETHODCALLTYPE Unmap(Resource* r, UINT sub) override {
-        record("Unmap", [&](Capture& w) { w.Unmap(r, sub); });
+        ComPtr<IUnknown> identity;
+        if (r) r->QueryInterface(IID_PPV_ARGS(&identity));
+        real->Unmap(r, sub);
+        record("Unmap", [&](Capture& w) { w.Unmap(identity.Get(), sub); });
         for (size_t i = 0; i < openCount; ++i) {
-            if (open[i].resource == r && open[i].sub == sub) {
-                open[i] = open[--openCount];
+            if (open[i].identity.Get() == identity.Get() && open[i].sub == sub) {
+                if (i != --openCount) open[i] = std::move(open[openCount]);
+                open[openCount] = {};
                 break;
             }
         }
-        real->Unmap(r, sub);
     }
 
     void STDMETHODCALLTYPE ExecuteCommandList(ID3D11CommandList* list, BOOL restore) override {
@@ -1097,7 +1195,7 @@ void stopCommands(FILE* file) {
         }
     }
     for (const auto& m : frame->maps)
-        require(m.deferredId, "non-dynamic Map outstanding at Present");
+        require(m.dynamic(), "non-dynamic Map outstanding at Present");
     require(frame->calls > frame->initialCalls, "no immediate-context commands captured");
     const uint32_t header[] = {magic, frame->calls, UINT(frame->bytes.size())};
     require(file && std::fwrite(header, sizeof(header), 1, file) == 1 &&
@@ -1114,7 +1212,7 @@ void readCommands(Resources& resources, FILE* file) {
     auto frame = std::make_unique<Playback>();
     frame->bytes.resize(header[2]);
     require(std::fread(frame->bytes.data(), frame->bytes.size(), 1, file) == 1, "truncated D3D11 commands");
-    Reader in{resources, *frame, {}, {}};
+    Reader in{resources, *frame, {}, {}, {}};
     frame->actions.reserve(header[1]);
     for (UINT i = 0; i < header[1]; ++i) frame->actions.push_back(in.next());
     require(in.pos == frame->bytes.size() && in.active.empty(), "incomplete D3D11 command stream");
