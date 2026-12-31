@@ -340,6 +340,9 @@ test "queue rejects contention, incomplete results and changed inputs even befor
             assert (try fake_queue(paths, true, mut trace)).is_err()
         }
         fixture_file("$root/plan.json", QUEUE_FIXTURE)?
+        fixture_file("$root/live/$ENGINE_HOST", "new host")?
+        assert (try fake_queue(paths, true, mut trace)).is_err()
+        std.sys.Fs.remove("$root/live/$ENGINE_HOST")?
         for file in ["state/builds/demo/run.sh", "live/bridge/bin/dxgi.dll", "lab/opts/high/Graphic.ini",
                      "layers/devbench_prof.so", "companion/xinput1_4.dll", "game.exe", "saves/save.dat", CATALOG] {
             let path = "$root/$file"

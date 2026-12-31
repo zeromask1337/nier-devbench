@@ -325,7 +325,7 @@ priv fn proxy_name(path: str) -> str fails { DevError } {
     let name = std.path.file_name(path) ?? ""
     let lower = to_lower_ascii(name)
     if name.len() <= 4 || !lower.ends_with(".dll") ||
-        runner_has(["steam_api64.dll", "dinput8.dll", "d3d11.dll", "dxgi.dll"], lower) {
+        runner_has(["steam_api64.dll", "dinput8.dll", "d3d11.dll", "dxgi.dll", "nier_engine_opt.dll"], lower) {
         fail value_err("Conflicting or invalid proxy DLL $name")
     }
     for i in 0..(name.len() - 4) {
@@ -341,7 +341,8 @@ priv fn fsr_needs_menu(options: Map<str, str>) -> bool {
     false
 }
 
-priv fn renderer_key(key: str) -> bool {
+priv fn renderer_option(key: str, value: str, engine: bool = true) -> bool {
+    if key == "NVR_OPT_STATE_FLUSH" { return engine && (value == "0" || value == "1") }
     if !key.starts_with("NIER_") || key.len() <= 5 { return false }
     for i in 5..key.len() {
         let c = key.byte(i)
@@ -423,8 +424,9 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
     if !stock {
         argv.push("${std.path.parent(work) ?? "."}/nvr/run.sh")
         for key in opts.options.keys_view() {
-            if !renderer_key(key) { fail value_err("Invalid renderer option $key") }
-            env.insert(key.clone(), opts.options.get(key) ?? "")
+            let value = opts.options.get(key) ?? ""
+            if !renderer_option(key, value) { fail value_err("Invalid renderer option $key") }
+            env.insert(key.clone(), move value)
         }
         env.insert("NIER_FPS", if opts.highfps { "unlimited" } else { "stock" })
     }

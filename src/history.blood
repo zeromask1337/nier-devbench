@@ -258,7 +258,8 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
     else if !history_guarded(plan, summary) { entry.baseline_note = "Incomplete or ambiguous timing evidence" }
     else {
         for key in options.keys_view() {
-            if !renderer_key(key) || (options.get(key) ?? "").trim().is_empty() {
+            let value = options.get(key) ?? ""
+            if !renderer_option(key, value) || value.trim().is_empty() {
                 entry.baseline_note = "Invalid or empty renderer setting"
                 return
             }

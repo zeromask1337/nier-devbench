@@ -690,8 +690,8 @@ priv fn add_opt_items(mut out: Map<str, str>, items: Vec<str>) fails { DevError 
         let eq = item.find("=") ?? fail value_err("Expected KEY=VAL renderer option, got '$item'")
         let key = item[0..eq].trim().clone()
         let val = item[eq + 1..item.len()].clone()
-        if !key.starts_with("NIER_") || key.len() <= 5 {
-            fail value_err("Invalid renderer option '$key' (expected NIER_*)")
+        if !renderer_option(key, val) {
+            fail value_err("Invalid renderer option '$key' (expected NIER_* or NVR_OPT_STATE_FLUSH=0|1)")
         }
         out.insert(move key, move val)
     }

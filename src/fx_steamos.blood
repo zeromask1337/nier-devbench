@@ -111,8 +111,9 @@ priv fn fx_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) 
         layers.push(":${fx_layer_name("$root/nvr")?}")
         dirs.push(":$root/nvr")
         for key in opts.options.keys_view() {
-            if !renderer_key(key) { fail value_err("Invalid renderer option $key") }
-            env.insert(key.clone(), opts.options.get(key) ?? "")
+            let value = opts.options.get(key) ?? ""
+            if !renderer_option(key, value, false) { fail value_err("Invalid FX renderer option $key") }
+            env.insert(key.clone(), move value)
         }
     } else if session.build != "stock" || !opts.options.is_empty() {
         fail value_err("FX renderer options require fx-msaa")

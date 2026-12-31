@@ -78,7 +78,8 @@ priv fn queue_workload(plan: QueuePlan, catalog: Map<str, LocationSpec>, paths: 
         queue_unique(block.motions)?
         for options in block.arm_options {
             for key in options.keys_view() {
-                if !renderer_key(key) || (options.get(key) ?? "").contains("\0") {
+                let value = options.get(key) ?? ""
+                if !renderer_option(key, value, paths.backend != .Fx) || value.contains("\0") {
                     fail value_err("Invalid queue renderer option $key")
                 }
             }
@@ -187,6 +188,7 @@ priv fn queue_inputs(plan: QueuePlan, paths: RunnerPaths, catalog_hash: str) -> 
     }
     if stages.contains("live-v31") {
         for name in RUNTIME_FILES { files.push("${paths.live}/$name") }
+        if engine_host_present(paths.live)? { files.push("${paths.live}/$ENGINE_HOST") }
         for name in FPS_FILES { files.push("${paths.live}/$name") }
     }
     let hashes: Vec<str> = [std.json.encode(stages), catalog_hash.clone(), tree_digest(paths.saves, false)?]
