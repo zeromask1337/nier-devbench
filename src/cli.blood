@@ -823,6 +823,7 @@ priv struct BenchmarkRow {
     session: str
     @std.Json(omit_empty) arm: Option<str> = .None
     @std.Json(omit_empty) cpu: Option<CpuWindowStats> = .None
+    @std.Json(omit_empty) frame_reference: Option<FrameFidelity> = .None
     @std.Json(omit_empty) bracketed_counters: Option<Vec<str>> = .None
     @std.Json(omit_empty) profile: Option<ProfileAnalysis> = .None
     @std.Json(omit_empty) capture: Option<str> = .None

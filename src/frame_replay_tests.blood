@@ -199,3 +199,24 @@ test "frame tool archive binds exact binaries and a missing diagnostic summary f
         assert (try verify_artifacts(r)).is_err()
     }
 }
+
+test "replay checks reference pixels across the whole frame with the same RGB tolerance as diff" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src = dir.join("source.png")?
+        let dst = dir.join("capture.png")?
+        let frame = visual_fixture(FRAME_WIDTH, FRAME_HEIGHT, 0xff000000)
+        visual_save(src, frame)?
+        frame.pixels[0] = 2
+        frame.pixels[6] = 3
+        frame.pixels[frame.pixels.len() - 3] = 9
+        visual_save(dst, frame)?
+        let f = frame_fidelity(src, dst)?
+        let d = compare_images(src, dst, dir.path(), ComparisonOptions { metrics_only: true })?
+        assert f.pixels_gt_2 == 2 && f.pixels_gt_8 == 1 && f.max_delta == 9
+        assert d.max_delta == f.max_delta && d.pct_diff_gt_2 == 200.0 / 3686400.0
+        visual_save(dst, visual_fixture(2, 1, 0))?
+        assert (try frame_fidelity(src, dst)).is_err()
+    }
+}

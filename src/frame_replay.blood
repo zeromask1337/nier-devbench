@@ -70,7 +70,8 @@ priv fn frame_directory(plan: BenchmarkPlan, paths: RunnerPaths) -> str
         for location in plan.locations {
             for mode in plan.motions {
                 let key = frame_key(location, mode)?
-                if !recording.artifacts.contains_str("$dir/$key.ndb") { fail value_err("No verified frame for $key") }
+                if !recording.artifacts.contains_str("$dir/$key.ndb") ||
+                    !recording.artifacts.contains_str("$dir/$key.reference.png") { fail value_err("No verified frame for $key") }
             }
         }
     }
@@ -220,6 +221,26 @@ priv fn playback_window(gate: TimingReservation, mut phases: PhaseTiming, ctl: P
     }
 }
 
+@derive(std.Json)
+priv struct FrameFidelity {
+    pixels_gt_2: u64
+    pixels_gt_8: u64
+    max_delta: u8
+}
+
+// Keep raw counts, without imposing a verdict on intentional shader changes.
+// This uses the very same RGB metric as diff and runs outside all GPU windows.
+priv fn frame_fidelity(reference: str, capture: str) -> FrameFidelity needs { std.sys.Fs } fails { DevError } {
+    let a = visual_load(reference)?
+    let b = visual_load(capture)?
+    let metrics = comparison_for(a, "Game", "Replay")
+    if !metrics.resolution_ok || a.w != b.w || a.h != b.h { fail value_err("Expected two native frame images") }
+    let peak = Vec.new<u8>()
+    let heat = Vec.new<u8>()
+    let (gt2, gt8) = visual_delta(a.pixels, b.pixels, mut peak, mut heat, mut metrics)
+    FrameFidelity { pixels_gt_2: gt2, pixels_gt_8: gt8, max_delta: metrics.max_delta }
+}
+
 priv fn play_frames(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan, gate: TimingReservation, mut summary: RunSummary)
     needs { std.sys.Fs, std.sys.Clock, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
     let ctl = ProfilerControl.new(session.prof_dir)?
@@ -256,6 +277,9 @@ priv fn play_frames(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan,
                 let name = "$tag.png"
                 summary.phase_timing.checkpoint(plan.out, "capture $tag")?
                 summary.phase_timing.during("capture", tag) { => capture_png(ctl, std.path.join(plan.out, name))? }?
+                row.frame_reference = .Some(summary.phase_timing.during("frame_diff", tag) { =>
+                    frame_fidelity("${plan.frame_dir}/$key.reference.png", std.path.join(plan.out, name))?
+                }?)
                 row.capture = .Some(name)
             }
             check_frame_process(ctl.prof_dir, unit, game)?
@@ -311,6 +335,7 @@ priv fn check_frame_summary(doc: std.json.Value, command: CommandRecord, file: s
     if !has_request && !capture && replay.is_empty() && recording.is_empty() && streams.is_empty() &&
         command.frame_tools.is_empty() && command.frame_tools_archived.is_none() && doc.get_view("recorded_frames").is_none() { return }
     let cmd = parse_command(command.argv) catch { _ => fail bad }
+    let images = cmd is .Sweep { capture: true, .. } || cmd is .Abba { capture: true, .. }
     let (requested, id, only) = match cmd {
         .Sweep { timing, profile_only, .. } => (timing.record_frames, timing.replay_frames ?? "", profile_only),
         .Abba { timing, .. } => (timing.record_frames, timing.replay_frames ?? "", false),
@@ -384,13 +409,26 @@ priv fn check_frame_summary(doc: std.json.Value, command: CommandRecord, file: s
         if path.ends_with(".ndb") && command.artifacts.get_view(path) != origin.artifacts.get_view(path) { fail bad }
     }
     if rows.len() == 0 || doc.get_view("recorded_frames").is_some() { fail bad }
+    let checked = Set.new<str>()
     for i in 0..rows.len() {
         let row = rows.at_view(i) ?? fail bad
         let key = frame_key(report_get(row, "location", ""), report_get(row, "motion", ""))?
         let reference = "$source/$key.reference.png"
         if !streams.contains("$source/$key.ndb") || !origin.artifacts.contains_str(reference) { fail bad }
-        if command.frame_tools_archived == .Some(true) && origin.artifacts.get_view(reference) != .Some(digest_file(reference)?) {
-            fail bad
+        if command.frame_tools_archived != .Some(true) { continue }
+        if checked.insert(reference.clone()) && (!safe_absolute(reference)? ||
+            origin.artifacts.get_view(reference) != .Some(digest_file(reference)?)) { fail bad }
+        if images != row.get_view("capture").is_some() || images != row.get_view("frame_reference").is_some() { fail bad }
+        if images {
+            let tag = report_get(row, "tag", "")
+            let file = report_get(row, "capture", "")
+            if tag.is_empty() || file != "$tag.png" || file.contains("/") ||
+                !command.artifacts.contains_str("$parent/$file") { fail bad }
+            let stats = frame_fidelity(reference, "$parent/$file")?
+            let saved = report_field(row, "frame_reference")
+            if report_field(saved, "pixels_gt_2").as_u64() != .Some(stats.pixels_gt_2) ||
+                report_field(saved, "pixels_gt_8").as_u64() != .Some(stats.pixels_gt_8) ||
+                report_field(saved, "max_delta").as_u64() != .Some(stats.max_delta.to_u64()) { fail bad }
         }
     }
 }

@@ -460,7 +460,7 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
         }
     }
     if !opts.frame_dir.is_empty() {
-        if stock || paths.backend != .Nvidia { fail value_err("Frame diagnostics require a staged NVR build") }
+        if stock || session.build == "live-v31" || paths.backend != .Nvidia { fail value_err("Frame diagnostics require a staged NVR build") }
         // Playback runs without the companion. NVR's default menu otherwise
         // rewrites the staged PE and the engine host rejects its digest.
         native_frame_options(opts.options)?
