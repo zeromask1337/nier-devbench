@@ -373,6 +373,11 @@ independent of `--gpu` and `--dxvk`.
 
 ## Compare captures
 
+For runs where the game moves between visits, use the optional
+[fixed-frame diagnostic](docs/frame-replay.md) to check one recorded
+D3D11 frame per view on both builds. It measures renderer throughput
+and checks the result against the game’s original back buffer.
+
 `diff --metrics-only` writes just `comparison.json` and records that file
 in evidence. Existing images in the output directory stay untouched. Use a
 fresh directory for a full `diff` when you need the strip and crops for review.
