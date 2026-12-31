@@ -60,7 +60,9 @@ prefix without a display or inherited game flags. On a Linux Steam host,
 selects the Proton Wine binary. The Windows test client feeds 250,001
 synthetic ticks through the real CPU queue, writer thread and stop/start
 commands. The test checks all four CSV headers, row order and rollover
-every 80,000 rows. The fixture entry point is excluded from the shipping DLL.
+every 80,000 rows. Mock D3D11 objects exercise texture and depth-copy
+callbacks, bounded storage and repeated snapshots. Python 3 checks the JSON.
+The fixture entry points are excluded from the shipping DLL.
 
 The client loads the DLL under a distinct filename, checks
 lazy XInput lookup and confirms that the enabled proxy rejects the synthetic
@@ -91,7 +93,8 @@ The default path forwards XInput only. An explicit IPC port or
 validates the image against [offsets.blood](core/src/offsets.blood) and checks
 the signatures again before installing the selected calls. The default pair
 measures inclusive scene time and controls the camera. [CPU profiling](../docs/cpu-profiling.md)
-adds 13 gameplay calls and 12 other call sites only when
+adds 13 gameplay calls, four [D3D11 texture and depth-copy sites](../docs/rt-telemetry.md)
+and 12 timing sites only when
 `DEVBENCH_CPU_PROFILE=1`. The latter cover replay, full GC, seven state flush
 callers, two job dispatches and one completion wait. The installer checks
 suspended instruction pointers before changing multi-instruction sequences

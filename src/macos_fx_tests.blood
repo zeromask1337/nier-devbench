@@ -84,7 +84,8 @@ priv fn fixture_cpu_status() -> str {
     w.finish()
 }
 
-priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { std.sys.Fs, HostBridge } fails { DevError } {
+priv fn fixture_fx_export(dir: str, cpu: bool = false, rt: Option<str> = .None, attach_rt: bool = true)
+    -> CommandRecord needs { std.sys.Fs, HostBridge } fails { DevError } {
     let argv = "fx sweep --build stock --locations flooded_city --capture".split(" ")
     if cpu { argv.append_move(["--profile-only", "--cpu-slices"]) }
     let guest_dir = "/home/steamos/fx-run.test/state/runs/sweep-1"
@@ -95,6 +96,9 @@ priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { 
         body = body.replace("\"results\":", "\"profile_only\":true,\"fps_comparable\":false,\"results\":[],\"diagnostics\":")
         body = "\"cpu_recording\":${fixture_cpu_status()},$body"
     }
+    if rt is .Some(snapshot) {
+        body = body.replace("\"cpu_recording\":{", "\"rt_sha256\":\"${text_digest(snapshot)}\",\"cpu_recording\":{\"rt_tracking\":true,")
+    }
     let summary = "${header[0..header.len() - 1]},$body"
     let telemetry = text_digest(FX_TEST_OBSERVATIONS)
     let guest = CommandRecord { identity: backend_platform(.Fx), argv: argv.slice(1, argv.len()), cwd: "/home/steamos",
@@ -102,6 +106,7 @@ priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { 
         output_sha256: text_digest(output), host_telemetry: .Some(FX_TELEMETRY) }
     let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n1,10,5,50,45,1,1,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,2,3,4,5,6,7,8,9,10,11,12,13\n"
     if cpu { guest.artifacts.insert("$guest_dir/cpu.csv", text_digest(csv)) }
+    if rt is .Some(snapshot) && attach_rt { guest.artifacts.insert("$guest_dir/rt.json", text_digest(snapshot)) }
     guest.artifacts.insert(output.clone(), text_digest(summary))
     guest.artifacts.insert("$guest_dir/frame.png", text_digest("PNG"))
     guest.artifacts.insert(FX_TELEMETRY.clone(), telemetry.clone())
@@ -119,6 +124,10 @@ priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { 
     if cpu {
         fixture_file("$dir/result/cpu.csv", csv)?
         record_artifact(mut record, "$dir/result/cpu.csv")?
+    }
+    if rt is .Some(snapshot) && attach_rt {
+        fixture_file("$dir/result/rt.json", snapshot)?
+        record_artifact(mut record, "$dir/result/rt.json")?
     }
     for (name, value) in [("vm.json", std.json.encode(vm)), ("guest/$id.json", json), ("guest/$id.out", output),
         ("host-telemetry.json", FX_TEST_OBSERVATIONS), ("result/summary.json", summary), ("result/frame.png", "PNG")] {

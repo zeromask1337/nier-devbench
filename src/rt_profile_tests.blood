@@ -1,0 +1,130 @@
+namespace devbench
+
+priv const RT_FIXTURE: str = r#"{
+    "schema":1,"scope":"successful_factories_since_install","setup_calls":1,"setup_success":1,"target_count":1,
+    "totals":{
+        "targets":{"created":2,"factory_failures":0,"detail_dropped":0,"unknown_sizes":0,
+                   "overflow":false,"known_logical_bytes":20971520,"known_logical_mib":20},
+        "dds":{"created":2,"factory_failures":0,"detail_dropped":0,"unknown_sizes":0,
+               "overflow":false,"known_logical_bytes":16,"known_logical_mib":0.0000152587890625}
+    },
+    "depth_copy":{"copy_calls":3,"nonnull_source":3,"nonnull_destination":2,"same_resource":0,
+                  "inferred_get_resource_calls":6,"inferred_unreleased_in_function":5,
+                  "static_release_calls_in_function":0,"observed_refcounts":null,"net_leak":null},
+    "targets":[
+        {"target_id":1,"name":"g_Target","kind":"primary","site":"0x259775",
+         "target_logical_bytes":20971520,"target_logical_mib":20,
+         "dimension":2,"width":1024,"height":1024,"depth":1,"array_size":1,"mip_levels":1,"sample_count":4,
+         "sample_quality":0,"dxgi_format":28,"usage":0,"bind_flags":40,"cpu_access_flags":0,"misc_flags":0,
+         "logical_bytes":16777216,"logical_mib":16},
+        {"target_id":1,"name":"g_Target","kind":"resolve","site":"0x2597a7",
+         "dimension":2,"width":1024,"height":1024,"depth":1,"array_size":1,"mip_levels":1,"sample_count":1,
+         "sample_quality":0,"dxgi_format":28,"usage":0,"bind_flags":40,"cpu_access_flags":0,"misc_flags":0,
+         "logical_bytes":4194304,"logical_mib":4}
+    ],
+    "dds":[{"count":2,"site":"0x25bee1","dimension":2,"width":2,"height":2,"depth":1,"array_size":1,
+            "mip_levels":1,"sample_count":1,"sample_quality":0,"dxgi_format":71,"usage":0,
+            "bind_flags":8,"cpu_access_flags":0,"misc_flags":0,"logical_bytes":8,"logical_mib":0.00000762939453125}]
+}"#
+
+test "RT sidecar collection is opt in, bounded and never overwrites a previous export" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prof")?
+        std.sys.Fs.make_dir_all("/out")?
+        let status = std.json.Value.parse(r#"{"rt_tracking":true}"#)?
+        let legacy = std.json.Value.parse("{}")?
+        assert collect_rt_snapshot("/prof", "/out", legacy)?.is_none()
+        assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+        for bad in ["", "{}", RT_FIXTURE.replace("4194304", "4194303"), RT_FIXTURE.replace("\"count\":2", "\"count\":1"),
+            RT_FIXTURE.replace("refcounts\":null", "refcounts\":6"), RT_FIXTURE.replace("function\":5", "function\":6"),
+            RT_FIXTURE.replace("target_id\":1", "target_id\":2"), RT_FIXTURE.replace("resolve", "primary"),
+            RT_FIXTURE.replace("20971520", "16777216").replace("_mib\":20", "_mib\":16"),
+            RT_FIXTURE.replace("target_logical_bytes\":20971520", "target_logical_bytes\":16777216")
+                .replace("target_logical_mib\":20", "target_logical_mib\":16"),
+            RT_FIXTURE.replace("calls\":3", "calls\":18446744073709551615"), RT_FIXTURE.replace("depth_copy", "missing")] {
+            std.sys.write_text("/prof/rt.json", bad)?
+            assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+            assert !std.sys.Fs.exists("/out/rt.json")?
+        }
+        std.sys.Fs.write("/prof/rt.json", Vec.filled<u8>(2 * 1024 * 1024 + 1, 0))?
+        assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+        std.sys.write_text("/prof/rt.json", RT_FIXTURE)?
+        assert collect_rt_snapshot("/prof", "/out", legacy)?.is_none()
+        assert collect_rt_snapshot("/prof", "/out", status)? == .Some(text_digest(RT_FIXTURE))
+        assert std.sys.Fs.read_text("/out/rt.json")? == RT_FIXTURE
+        assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+    }
+}
+
+test "RT verification accepts bounded detail loss and rejects inconsistent status, counts or sizes" {
+    validate_rt_snapshot(RT_FIXTURE)?
+    let rows = std.json.Value.parse(r#"[{"target_id":1,"kind":"primary","logical_bytes":8,"logical_mib":0.00000762939453125,
+        "target_logical_bytes":8,"target_logical_mib":0.00000762939453125}]"#)?
+    validate_rt_pairs(rows, 1, 1, 0)?
+    validate_rt_pairs(rows, 1, 2, 1)?
+    validate_rt_pairs(std.json.Value.parse("[]")?, 0, 0, 0)?
+    validate_rt_snapshot(RT_FIXTURE.replace("\"dds\":{\"created\":2,\"factory_failures\":0,\"detail_dropped\":0,\"unknown_sizes\":0",
+        "\"dds\":{\"created\":3,\"factory_failures\":0,\"detail_dropped\":1,\"unknown_sizes\":1"))?
+    for doc in [r#"{"cpu_recording":{"rt_tracking":true}}"#, r#"{"cpu_recording":{},"rt_sha256":"stale"}"#,
+                r#"{"cpu_recording":{"rt_tracking":1}}"#, r#"{"cpu_recording":{"rt_tracking":false},"rt_sha256":null}"#] {
+        let v = std.json.Value.parse(doc)?
+        assert (try rt_digest(v)).is_err()
+    }
+}
+
+test "native CPU sweep receipt binds the advertised RT snapshot to its unmodified summary" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let root = host_realpath(t.path())?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let args = "sweep --build stock --locations flooded_city --profile-only --cpu-slices".split(" ")
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let summary = "$root/summary.json"
+        let snapshot = "$root/rt.json"
+        let status = fixture_cpu_status().replace("\"profile\":true", "\"profile\":true,\"rt_tracking\":true")
+        let digest = text_digest(RT_FIXTURE)
+        let doc = "{\"results\":[],\"profile_only\":true,\"fps_comparable\":false,\"cpu_recording\":$status,\"rt_sha256\":\"$digest\"}"
+        fixture_file(summary, doc)?
+        fixture_file("$root/cpu.csv", fixture_cpu_segment(1, 1))?
+        assert (try record_result(cmd, mut record, summary)).is_err()
+        fixture_file(snapshot, RT_FIXTURE)?
+        record_result(cmd, mut record, summary)?
+        record.output_sha256 = text_digest(summary)
+        let id = save_record(record, summary, paths)?
+        assert verify_evidence(id, "sweep", .None, .Some("stock"), paths)?.contains("rt.json")
+        let stray = record.clone()
+        std.sys.Fs.make_dir_all("$root/stray")?
+        fixture_file("$root/stray/rt.json", RT_FIXTURE)?
+        record_artifact(mut stray, "$root/stray/rt.json")?
+        let extra = save_record(stray, summary, paths)?
+        assert (try verify_evidence(extra, "sweep", .None, .Some("stock"), paths)).is_err()
+        let changed = record.clone()
+        let _ = changed.artifacts.remove(snapshot)
+        let missing = save_record(changed, summary, paths)?
+        assert (try verify_evidence(missing, "sweep", .None, .Some("stock"), paths)).is_err()
+        fixture_file(snapshot, "$RT_FIXTURE\n")?
+        assert (try verify_evidence(id, "sweep", .None, .Some("stock"), paths)).is_err()
+        record_artifact(mut changed, snapshot)?
+        let changed_id = save_record(changed, summary, paths)?
+        assert (try verify_evidence(changed_id, "sweep", .None, .Some("stock"), paths)).is_err()
+    }
+}
+
+test "FX RT sidecar must match the guest digest, local receipt and CPU summary" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let dir = host_realpath(t.path())?
+        let missing = fixture_fx_export(dir, true, .Some(RT_FIXTURE), false)?
+        assert (try verify_fx_export(missing, .Some("stock"))).is_err()
+        let record = fixture_fx_export(dir, true, .Some(RT_FIXTURE))?
+        verify_fx_export(record, .Some("stock"))?
+        let path = "$dir/result/rt.json"
+        fixture_file(path, "$RT_FIXTURE\n")?
+        assert (try verify_fx_export(record, .None)).is_err()
+        record_artifact(mut record, path)?
+        assert (try verify_fx_export(record, .None)).is_err()
+    }
+}

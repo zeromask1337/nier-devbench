@@ -45,6 +45,7 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         if !wine.is_empty() {
             assert combined.contains("Windows companion callbacks and DLL load passed")
             assert combined.contains("Windows CPU writer verified 250,001 rows across four segments")
+            assert combined.contains("Windows RT and DDS callbacks, depth copy and repeated snapshots verified")
         }
 
         // 1. x64 DLL, NX-compat, zero RWX sections

@@ -402,13 +402,13 @@ priv fn checked_cpu_log(file: str, status: std.json.Value, requested: Option<u64
 
 priv fn check_no_cpu_recording(doc: std.json.Value) fails { DevError } {
     let plan = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
-    if doc.get_view("cpu_recording").is_some() || doc.get_view("cpu_segment_sha256").is_some() ||
+    if doc.get_view("rt_sha256").is_some() || doc.get_view("cpu_recording").is_some() || doc.get_view("cpu_segment_sha256").is_some() ||
        plan.get_view("cpu_slices").is_some() || plan.get_view("cpu_segment_rows").is_some() {
         fail runtime_err("Unexpected CPU recording in benchmark summary")
     }
 }
 
-priv fn verify_cpu_sweep(cmd: DevCommand, doc: std.json.Value, file: str, digest: str)
+priv fn verify_cpu_sweep(cmd: DevCommand, doc: std.json.Value, file: str, digest: str, rt: Option<str> = .None)
     needs { std.sys.Fs } fails { DevError } {
     let bad = runtime_err("Incomplete CPU sweep evidence")
     let .Sweep { cpu_segment_rows, cpu_slices: true, profile_only: true, .. } = cmd else { fail bad }
@@ -421,6 +421,7 @@ priv fn verify_cpu_sweep(cmd: DevCommand, doc: std.json.Value, file: str, digest
     } else { [] }
     let csv = checked_cpu_log(file, status, cpu_segment_rows, hashes)?
     if digest != text_digest(csv) { fail bad }
+    verify_rt_sweep(doc, std.path.parent(file) ?? fail bad, rt)?
 }
 
 // An edge describes two adjacent samples. Conditions can overlap and

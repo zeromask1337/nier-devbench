@@ -34,6 +34,10 @@ The following modes work independently of Vulkan `--profile`.
 | `--cpu-profile` | All profiling sites | Legacy CSV, live engine totals and allocation snapshot at stop |
 | `--cpu-slices` | All profiling sites | Per-tick offsets, enemy-stop bit, engine timing totals and allocation snapshot at stop |
 
+The two profiling modes also enable four [D3D11 texture and depth-copy
+sites](rt-telemetry.md). With this companion, a successful `cpu-stop` in
+either mode writes a cumulative `rt.json` beside the CPU recording.
+
 Both session backends clear inherited profiling settings, including
 settings in the FX systemd user manager. They pass
 `DEVBENCH_CPU_LOG=Z:<prof_dir>/cpu.csv` for recording,

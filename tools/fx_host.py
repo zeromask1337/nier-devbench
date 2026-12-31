@@ -358,7 +358,9 @@ def main(out, bundle, args):
                 require(item.name in (receipt + ".json", receipt + ".out") if directory == "guest"
                         else item.name == "summary.json" or item.suffix == ".png"
                         or (item.name == "cpu.csv" and "--cpu-slices" in args
-                            and item.stat().st_size <= 64 * 1024 * 1024), "Unexpected guest artifact")
+                            and item.stat().st_size <= 64 * 1024 * 1024)
+                        or (item.name == "rt.json" and "--cpu-slices" in args
+                            and 0 < item.stat().st_size <= 2 * 1024 * 1024), "Unexpected guest artifact")
                 shutil.copyfile(item, out / directory / item.name)
         (out / "host-telemetry.json").write_bytes(telemetry)
     require(not tmp.exists(), "FX clone cleanup failed")

@@ -103,8 +103,9 @@ priv fn Peers.collect(mut p: Peers, context: bool) -> bool needs { Win, std.Unsa
 priv fn inside_phase_patch(image: u64, rip: u64) -> bool {
     if rip < image { return false }
     let rva = rip - image
-    for s in PHASE_SITES {
-        if rva > s.call && rva < s.call + s.width { return true }
+    for i in FIRST_PHASE..HOOK_COUNT {
+        let at = hook_site(i)
+        if rva > at && rva < at + hook_width(i) { return true }
     }
     false
 }
@@ -135,14 +136,15 @@ priv fn Peers.close(mut p: Peers) needs { Win, std.Unsafe } {
 }
 
 priv const FIRST_PHASE: u64 = 15
-priv const HOOK_COUNT: u64 = 27
+priv const FIRST_RT: u64 = 27
+priv const HOOK_COUNT: u64 = 31
 priv const STUB_SIZE: u64 = 48
 
 @repr(C) @derive(Copy)
 priv struct Hooks {
     page: u64 = 0
     count: u64 = 2
-    changed: [[u8; 7]; 27] = [[0u8; 7]; 27]
+    changed: [[u8; 7]; 31] = [[0u8; 7]; 31]
 }
 
 priv fn reserve_near(image: u64, size: u64) -> u64 needs { Win } {
@@ -165,15 +167,18 @@ priv fn reserve_near(image: u64, size: u64) -> u64 needs { Win } {
 }
 
 priv fn hook_site(i: u64) -> u64 {
+    if i >= FIRST_RT { return RT_PATCHES[i - FIRST_RT].rva }
     if i >= FIRST_PHASE { return PHASE_SITES[i - FIRST_PHASE].call }
     if i == 0 { CODE_NORMAL_TICK_CALL } else if i == 1 { CODE_CAMERA_COMMIT_CALL } else { CPU_SITES[i - 2].call }
 }
 
 priv fn hook_width(i: u64) -> u64 {
+    if i >= FIRST_RT { return RT_PATCHES[i - FIRST_RT].len }
     if i >= FIRST_PHASE { PHASE_SITES[i - FIRST_PHASE].width } else { 5 }
 }
 
 priv fn original_call(i: u64) -> [u8; 7] {
+    if i >= FIRST_RT { return RT_PATCHES[i - FIRST_RT].original }
     if i >= FIRST_PHASE { return PHASE_SITES[i - FIRST_PHASE].signature }
     let sig = if i == 0 { SIG_NORMAL_TICK_CALL } else if i == 1 { SIG_CAMERA_COMMIT_CALL } else { CPU_SITES[i - 2].signature }
     [sig[0], sig[1], sig[2], sig[3], sig[4], 0, 0]
@@ -198,7 +203,7 @@ priv fn cpu_signatures(image: u64, size: u64) -> bool needs { Win, std.Unsafe } 
         if !matches_code(image, size, site.call, site.signature) ||
            !matches_code(image, size, site.target, site.entry) { return false }
     }
-    phase_signatures(image, size)
+    phase_signatures(image, size) && rt_signatures(image, size)
 }
 
 // The flush gate uses only volatile R10, RAX and flags. Non-samples go
@@ -273,10 +278,10 @@ priv fn encode_call(addr: u64, page: u64, target: u64, i: u64, mut next: [u8; 7]
 }
 
 priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { Win, std.Unsafe } {
-    // All sites sharing a page are contiguous in the table. Protect each
-    // page once and restore the original protection even on partial failure.
-    let pages = [0u64; 27]
-    let prior = [0u32; 27]
+    // A depth copy and several flush calls share the same page. Make
+    // every distinct page writable once, before changing any instruction.
+    let pages = [0u64; 31]
+    let prior = [0u32; 31]
     let writable = 0u64
     let checked = 0u64
     for i in 0..hooks.count {
@@ -284,14 +289,19 @@ priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { W
         let expected = if install { original_call(i) } else { hooks.changed[i] }
         if !equal_bytes(addr, expected[..hook_width(i)]) { break }
         let page = addr - addr % 4096
-        if writable == 0 || pages[writable - 1] != page {
+        let seen = false
+        for j in 0..writable {
+            if pages[j] == page { seen = true; break }
+        }
+        if !seen {
             if Win.protect(page, 4096, 4, mut prior[writable]) == 0 { break }
             pages[writable] = page
             writable += 1
         }
         checked += 1
     }
-    if checked == hooks.count {
+    let ready = checked == hooks.count
+    if ready {
         for i in 0..hooks.count {
             let replacement = if install { hooks.changed[i] } else { original_call(i) }
             for j in 0..hook_width(i) { store(image + hook_site(i) + j, replacement[j]) }
@@ -306,7 +316,7 @@ priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { W
         }
         let _ = Win.flush(Win.process(), addr, 4096)
     }
-    checked == hooks.count
+    ready
 }
 
 priv fn install_checked(image: u64, size: u64, h: Hooks) -> bool needs { Win, std.Unsafe } {
@@ -337,6 +347,14 @@ priv fn install_hooks(size: u64, profile: bool) -> bool needs { Win, std.Unsafe 
     if page == 0 { return false }
     let hooks = Hooks { page, count: if profile { HOOK_COUNT } else { 2 } }
     for i in 0..hooks.count {
+        if i >= FIRST_RT {
+            let j = i - FIRST_RT
+            if !rt_encode(RT_PATCHES[j], image + hook_site(i), page + RT_STUBS + 16 * j, mut hooks.changed[i]) {
+                let _ = Win.release(page, 0, 0x8000)
+                return false
+            }
+            continue
+        }
         let target = hook_target(i)
         let stub = [0u8; 48]
         let addr = page + i * STUB_SIZE
@@ -346,7 +364,15 @@ priv fn install_hooks(size: u64, profile: bool) -> bool needs { Win, std.Unsafe 
         }
         store(addr, stub)
     }
+    if profile && !rt_prepare(page) {
+        let _ = Win.release(page, 0, 0x8000)
+        return false
+    }
     if !install_checked(image, size, hooks) {
+        if profile {
+            let _ = Win.release(load<u64>(slot(RT_BASE)), 0, 0x8000)
+            store(slot(RT_BASE), 0u64)
+        }
         let _ = Win.release(page, 0, 0x8000)
         return false
     }

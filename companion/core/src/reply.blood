@@ -61,17 +61,17 @@ pub struct Message { used: u64 = 0, data: [u8; 8192] = [0u8; 8192] }
 
 // Reuse the socket buffer once all input spans have been consumed. An
 // overflow marks the entire reply invalid. Never send truncated JSON.
-priv fn Message.byte(mut w: Message, c: u8) {
+pub fn Message.byte(mut w: Message, c: u8) {
     if w.used >= w.data.len() { w.used = std.u64.MAX; return }
     w.data[w.used] = c
     w.used += 1
 }
 
-priv fn Message.text(mut w: Message, s: [u8]) {
+pub fn Message.text(mut w: Message, s: [u8]) {
     for c in s { w.byte(c) }
 }
 
-priv fn Message.quoted(mut w: Message, s: [u8]) {
+pub fn Message.quoted(mut w: Message, s: [u8]) {
     w.byte('"')
     for c in s {
         if c == 0 { break }
@@ -81,7 +81,7 @@ priv fn Message.quoted(mut w: Message, s: [u8]) {
     w.byte('"')
 }
 
-priv fn Message.key(mut w: Message, key: [u8]) {
+pub fn Message.key(mut w: Message, key: [u8]) {
     w.text(b",\"")
     w.text(key)
     w.text(b"\":")
@@ -93,7 +93,7 @@ priv fn Message.integer(mut w: Message, key: [u8], n: i64) {
     w.unsigned(if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() })
 }
 
-priv fn Message.unsigned(mut w: Message, n: u64) {
+pub fn Message.unsigned(mut w: Message, n: u64) {
     let value = n
     let digits = [0u8; 20]
     let at = digits.len()
@@ -221,7 +221,7 @@ priv fn Message.point(mut w: Message, key: [u8], p: Vec3) {
     w.byte(']')
 }
 
-priv fn Message.flag(mut w: Message, key: [u8], on: bool) {
+pub fn Message.flag(mut w: Message, key: [u8], on: bool) {
     w.key(key)
     if on { w.text(b"true") } else { w.text(b"false") }
 }
@@ -405,6 +405,7 @@ priv fn cpu_reply(s: CpuStats, q: CpuQueue, mut w: Message) -> u64 {
     w.used = 0
     w.text(b"{\"ok\":true")
     w.flag(b"profile", s.profile != 0)
+    if s.profile != 0 { w.flag(b"rt_tracking", true) }
     w.flag(b"recording", q.recording != 0)
     w.flag(b"log_error", q.failed != 0)
     w.flag(b"log_full", false)

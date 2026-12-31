@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <xinput.h>
 extern "C" int ndb_test_cpu_log();
+void test_rt_callbacks();
 #endif
 #include "control.hpp"
 #include <cassert>
@@ -189,6 +190,7 @@ int main() {
     assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", "cpu.csv"));
     assert(ndb_test_cpu_log() == 1);
     assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", nullptr));
+    test_rt_callbacks();
     // This small synthetic PE must fail validation before any socket or
     // in-process patch. Keep the module loaded until the test process exits.
     assert(SetEnvironmentVariableA("DEVBENCH_CTRL_LOG", "guard.log"));

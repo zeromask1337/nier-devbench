@@ -177,7 +177,11 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
         let verified_summary = false
         for file in record.artifacts.keys_view() {
-            if !cpu && file.ends_with("/cpu.csv") { fail value_err("Unexpected CPU artifact") }
+            if !cpu && (file.ends_with("/cpu.csv") || file.ends_with("/rt.json")) { fail value_err("Unexpected CPU artifact") }
+            if file.ends_with("/rt.json") {
+                let dir = std.path.parent(file) ?? fail value_err("Expected an RT sweep directory")
+                if record.artifacts.get_view("$dir/summary.json").is_none() { fail value_err("Unexpected RT artifact") }
+            }
             if file.ends_with("/summary.json") {
                 let json = read_evidence_text(file)?
                 if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
@@ -187,7 +191,8 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
                 if cpu {
                     let dir = std.path.parent(file) ?? fail value_err("Expected a CPU sweep directory")
                     let csv = "$dir/cpu.csv"
-                    verify_cpu_sweep(sweep ?? fail value_err("Expected CPU sweep"), doc, csv, record.artifacts.get(csv) ?? "")?
+                    verify_cpu_sweep(sweep ?? fail value_err("Expected CPU sweep"), doc, csv, record.artifacts.get(csv) ?? "",
+                        record.artifacts.lookup("$dir/rt.json"))?
                 } else { check_no_cpu_recording(doc)? }
                 verified_summary = true
             }
@@ -324,6 +329,7 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
             if cmd is .Sweep { cpu_slices: true, .. } {
                 let dir = std.path.parent(output) ?? "."
                 record_artifact(mut record, "$dir/cpu.csv")?
+                record_rt_sweep(mut record, output, dir)?
             }
             if record.identity.backend == "fx-steamos" && (cmd is .Sweep { .. } || cmd is .Abba { .. }) {
                 let json = profile_text(output)?

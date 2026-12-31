@@ -12,7 +12,7 @@ Package {
             "GetStdHandle", "GetSystemDirectoryA", "GetThreadContext", "GetTickCount64", "HeapAlloc",
             "HeapFree", "HeapReAlloc", "InitOnceExecuteOnce", "LoadLibraryA",
             "OpenThread", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReleaseSRWLockExclusive",
-            "ResumeThread", "Sleep", "SleepConditionVariableSRW", "SuspendThread",
+            "ResumeThread", "SetLastError", "SetFilePointerEx", "SetEndOfFile", "Sleep", "SleepConditionVariableSRW", "SuspendThread",
             "Thread32First", "Thread32Next", "TlsAlloc", "TlsFree",
             "TlsGetValue", "TlsSetValue", "VirtualAlloc", "VirtualFree",
             "VirtualProtect", "VirtualQuery", "WSACleanup", "WSAStartup",

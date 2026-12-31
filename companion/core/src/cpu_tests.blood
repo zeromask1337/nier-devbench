@@ -44,8 +44,8 @@ test "CPU slots and manager range checks" {
     assert PHASE_LOCK + 8 <= PHASE_TIMINGS
     assert PHASE_TIMINGS + std.mem.size_of<PhaseCalls>() <= FLUSH_TICKETS
     assert FLUSH_TICKETS % 8 == 0 && FLUSH_TICKETS + 8 <= HOOKS
-    assert HOOKS + std.mem.size_of<Hooks>() <= 4080
-    assert HOOK_COUNT * STUB_SIZE <= 4096 - 64
+    assert HOOKS + std.mem.size_of<Hooks>() <= RT_LOCK
+    assert FIRST_RT * STUB_SIZE <= RT_STUBS
     assert RVA_HAP_TIMER_MS == 0x100d3c0 && RVA_ENTITY_LIVE_COUNT == RVA_ENTITY_CAPACITY + 4
     assert RVA_EMBASE_MANAGER == 0x1017b28 && RVA_EMBASE_VTABLE == 0xc9d8b8
     assert RVA_NPC_MANAGER == 0x101f4b0 && RVA_NPC_VTABLE == 0xca6558
@@ -237,7 +237,16 @@ test "CPU hook bytes and target fingerprints match the stock Steam image when su
 }
 
 test "CPU phase patches keep return addresses and reject peers between overwritten instructions" {
-    assert FIRST_PHASE == CPU_SITES.len() + 2 && HOOK_COUNT == FIRST_PHASE + PHASE_SITES.len()
+    assert FIRST_PHASE == CPU_SITES.len() + 2 && FIRST_RT == FIRST_PHASE + PHASE_SITES.len()
+    assert HOOK_COUNT == FIRST_RT + RT_PATCHES.len()
+    for i in 0..HOOK_COUNT {
+        let start = hook_site(i)
+        let end = start + hook_width(i)
+        assert start / 4096 == (end - 1) / 4096
+        for j in 0..i {
+            assert hook_site(j) >= end || hook_site(j) + hook_width(j) <= start
+        }
+    }
     assert Hooks{}.changed.len() == HOOK_COUNT
     let image = 0x140000000u64
     let tickets = 0x8877665544332210u64

@@ -833,6 +833,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) proton_amd_sha256: Option<str> = .None
     @std.Json(omit_empty) cpu_recording: Option<std.json.Value> = .None
     @std.Json(omit_empty) cpu_segment_sha256: Vec<str> = []
+    @std.Json(omit_empty) rt_sha256: Option<str> = .None
     @std.Json(omit_empty) diagnostics: Vec<DiagnosticRow> = []
     gpu_guard: Vec<GateEvidence> = []
     integrity: Vec<IntegrityCheck> = []
@@ -1075,6 +1076,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
         let fd = std.sys.Fs.open(target, .CreateNew) catch { e => fail io_to_dev(e) }
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, bytes) catch { e => fail io_to_dev(e) }
+        summary.rt_sha256 = collect_rt_snapshot(session.prof_dir, plan.out, status)?
         summary.cpu_recording = .Some(move status)
     }
     for i in first..summary.results.len() {

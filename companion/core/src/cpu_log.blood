@@ -179,5 +179,9 @@ priv fn cpu_command(command: u32, mut w: Message) -> u64 needs { Win, std.Unsafe
     let s = load<CpuStats>(slot(CPU_STATS))
     Win.unlock(slot(CPU_LOCK))
     if command == CPU_STOP && q.failed != 0 { return reply(Response{}, b"CPU write failed", mut w) }
+    if command == CPU_STOP && s.profile != 0 {
+        let log = load<CpuLog>(q.rows + CPU_CAPACITY * std.mem.size_of<CpuRow>())
+        if !rt_snapshot(log, mut w) { return reply(Response{}, b"RT snapshot write failed", mut w) }
+    }
     cpu_reply(s, q, mut w)
 }

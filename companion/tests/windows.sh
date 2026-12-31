@@ -34,3 +34,22 @@ awk -F, '
 [[ ! -e cpu.csv.4 ]]
 echo "Windows companion callbacks and DLL load passed"
 echo "Windows CPU writer verified 250,001 rows across four segments"
+python3 - <<'PY'
+import json
+from pathlib import Path
+doc = json.loads(Path("rt.json").read_text())
+assert doc["setup_calls"] == doc["setup_success"] == 1
+assert doc["target_count"] == 1026 and len(doc["targets"]) == 1024
+assert [(r["target_id"], r["kind"], r["logical_bytes"]) for r in doc["targets"][:3]] == [
+    (1, "primary", 262144), (2, "primary", 262144), (2, "resolve", 65536)]
+assert doc["targets"][1]["target_logical_bytes"] == 327680 and doc["targets"][1]["target_logical_mib"] == 0.3125
+assert doc["totals"]["targets"]["known_logical_bytes"] == 589824 + 1024 * 262144
+assert doc["totals"]["targets"]["detail_dropped"] == 3
+assert doc["totals"]["targets"]["factory_failures"] == doc["totals"]["dds"]["factory_failures"] == 1
+assert len(doc["dds"]) == 16 and {r["sample_quality"]: r["count"] for r in doc["dds"]}[7] == 2
+assert doc["totals"]["dds"]["known_logical_mib"] == 1.125 and doc["totals"]["dds"]["detail_dropped"] == 1
+assert Path("rt.json").stat().st_size <= 2 * 1024 * 1024
+assert doc["depth_copy"]["copy_calls"] == 1 and doc["depth_copy"]["inferred_unreleased_in_function"] == 2
+assert doc["depth_copy"]["observed_refcounts"] is None and doc["depth_copy"]["net_leak"] is None
+print("Windows RT and DDS callbacks, depth copy and repeated snapshots verified")
+PY
