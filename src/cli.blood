@@ -1094,6 +1094,7 @@ priv fn engine_host_log(session: SessionInfo, mut summary: RunSummary) needs { s
     if session.backend != "linux-nvidia" || session.build == "stock" { return }
     let .Some(path) = existing_log(std.path.join(session.log_dir, "NieRAutomata_dxgi.log"))? else { return }
     let marker: Option<str> = .None
+    let loaded = false
     let invalid = false
     read_log_lines(path, { line =>
         for prefix in ["info:  nier_engine_opt ", "warn:  nier_engine_opt "] {
@@ -1101,6 +1102,7 @@ priv fn engine_host_log(session: SessionInfo, mut summary: RunSummary) needs { s
                 if marker.is_some() || line.len() > 4096 { invalid = true }
                 else {
                     let payload: view str = line[prefix.len()..]
+                    loaded = prefix.starts_with("info:")
                     marker = .Some(payload.to_owned())
                 }
             }
@@ -1111,7 +1113,7 @@ priv fn engine_host_log(session: SessionInfo, mut summary: RunSummary) needs { s
     let .Some(json) = marker else { return }
     let value = std.json.Value.parse(json) ?? fail error
     if (value.get_view("schema") ?? fail error).as_u64() != .Some(1) ||
-       (value.get_view("initialized") ?? fail error).as_bool().is_none() ||
+       (value.get_view("initialized") ?? fail error).as_bool() != .Some(loaded) ||
        (value.get_view("status") ?? fail error).as_str().is_none() ||
        (value.get_view("active_patches") ?? fail error).as_u64().is_none() { fail error }
     summary.engine_host.insert(session.id.clone(), move value)

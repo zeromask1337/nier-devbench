@@ -197,6 +197,12 @@ untouched. The seven calls to the state flusher at `2554F0` are `255F4D`,
 [the exact signature table](../companion/core/src/offsets.blood) and
 [interval semantics](cpu-profiling.md#render-gc-and-job-intervals).
 
+The four [resource probes](rt-telemetry.md#verified-sites-and-abi) share
+the same installation transaction. This gives 31 sites when profiling and
+two in ordinary sessions. The depth-copy call shares a page with several
+flusher calls. The installer checks every selected site, makes each page
+writable once, and restores protection before resuming the process.
+
 ## Scene changes and phase records
 
 **Full change.** The short engine wrapper at `7613E0` takes the direct scene

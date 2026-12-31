@@ -626,6 +626,12 @@ test "CPU sweep binds extended engine counters to the declared recording format 
         let combined = collect_cpu_segments("/in", status, .Some(128), mut hashes)?
         assert hashes == [text_digest(first), text_digest(second)].to_vec()
         assert cpu_rows(combined)?.len() == 129
+        let missing = std.json.Value.parse(json.replace(",\"d3d11_flush_stride\":64", ""))?
+        assert (try validate_cpu_export(combined, 129, 128, hashes, missing)).is_err()
+        for value in ["0", "32", "null", "\"64\""] {
+            let invalid = std.json.Value.parse(json.replace("\"d3d11_flush_stride\":64", "\"d3d11_flush_stride\":$value"))?
+            assert (try validate_cpu_export(combined, 129, 128, hashes, invalid)).is_err()
+        }
         assert (try validate_cpu_export(combined.replace("3200,1", "3100,1"), 129, 128, hashes, status)).is_err()
         std.sys.write_text("/in", legacy)?
         hashes.clear()

@@ -18,6 +18,7 @@ pub fn main() {
     let _ = rt_dds(0, 0, 0, 0)
     rt_copy(0, 0, 0, 0, 0, 0, 0, 0, 0)
     let _ = cpu_writer(0)
+    let _ = abi_peers()
     let _ = abi_cpu_log()
     let _ = abi_rt_snapshot()
     let _ = load_proxy(0, 0, 0)

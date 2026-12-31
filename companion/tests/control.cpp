@@ -4,8 +4,27 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <cassert>
 #include <xinput.h>
 extern "C" int ndb_test_cpu_log();
+extern "C" unsigned ndb_test_peers();
+static DWORD WINAPI peer_wait(void* event) {
+    return WaitForSingleObject(event, 15000);
+}
+
+static void test_peer_pause() {
+    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(stop);
+    HANDLE peer = CreateThread(nullptr, 0, peer_wait, stop, 0, nullptr);
+    assert(peer);
+    const auto checked = ndb_test_peers();
+    assert(SetEvent(stop));
+    assert(WaitForSingleObject(peer, 5000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    assert(GetExitCodeThread(peer, &code) && code == WAIT_OBJECT_0);
+    assert(CloseHandle(peer) && CloseHandle(stop));
+    assert(checked == 1);
+}
 void test_rt_callbacks();
 #endif
 #include "control.hpp"
@@ -188,6 +207,7 @@ int main() {
     assert(!ndb_arrive(&gate, 101, 0, 1, 0, 1) && !gate.expires);
 #ifdef _WIN32
     assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", "cpu.csv"));
+    test_peer_pause();
     assert(ndb_test_cpu_log() == 1);
     assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", nullptr));
     test_rt_callbacks();

@@ -60,6 +60,8 @@ priv extern service Win {
     fn first(h: u64, mut e: ThreadEntry) -> i32 = "Thread32First"
     fn next(h: u64, mut e: ThreadEntry) -> i32 = "Thread32Next"
     fn open_thread(access: u32, inherit: i32, tid: u32) -> u64 = "OpenThread"
+    fn thread_id(h: u64) -> u32 = "GetThreadId"
+    @indirect fn next_peer(fp: u64, process: u64, previous: u64, access: u32, attrs: u32, flags: u32, mut handle: u64) -> u32
     fn owner(h: u64) -> u32 = "GetProcessIdOfThread"
     // MinGW supplies the x64 lock xadd leaf in its static kernel32 library.
     fn fetch_add(addr: u64, value: u64) -> u64 = "_InterlockedExchangeAdd64"

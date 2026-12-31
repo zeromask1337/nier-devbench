@@ -102,7 +102,7 @@ while read -r symbol; do
         AcquireSRWLockExclusive|CloseHandle|CreateFileA|CreateThread|CreateToolhelp32Snapshot|FlushInstructionCache|\
         FreeLibrary|GetCurrentProcess|GetCurrentProcessId|GetCurrentThreadId|GetEnvironmentVariableA|GetLastError|\
         GetModuleFileNameA|GetModuleHandleA|GetModuleHandleExA|GetProcAddress|GetProcessHeap|GetProcessIdOfThread|\
-        GetStdHandle|GetSystemDirectoryA|GetThreadContext|GetTickCount64|HeapAlloc|HeapFree|HeapReAlloc|InitOnceExecuteOnce|\
+        GetStdHandle|GetSystemDirectoryA|GetThreadContext|GetThreadId|GetTickCount64|HeapAlloc|HeapFree|HeapReAlloc|InitOnceExecuteOnce|\
         LoadLibraryA|LoadLibraryExA|OpenThread|QueryPerformanceCounter|QueryPerformanceFrequency|ReleaseSRWLockExclusive|\
         ResumeThread|RtlCaptureStackBackTrace|RtlLookupFunctionEntry|SetLastError|SetFilePointerEx|SetEndOfFile|Sleep|SleepConditionVariableSRW|\
         SuspendThread|Thread32First|Thread32Next|TlsAlloc|TlsFree|TlsGetValue|TlsSetValue|VirtualAlloc|VirtualFree|\
@@ -145,7 +145,7 @@ if [[ ${1:-} == --check ]]; then
     if [[ -n ${DEVBENCH_TEST_WINE:-} ]]; then
         # Only the Windows client can run the real file writer and its worker.
         llvm-link "$work"/ir/*.ll |
-            opt -passes="$fixture_passes" --internalize-public-api-list="$api,ndb_test_cpu_log,ndb_variables,ndb_rt_setup,ndb_rt_create,ndb_rt_dds,ndb_rt_copy,ndb_test_rt_snapshot" -o "$work/windows.bc"
+            opt -passes="$fixture_passes" --internalize-public-api-list="$api,ndb_test_cpu_log,ndb_test_peers,ndb_variables,ndb_rt_setup,ndb_rt_create,ndb_rt_dds,ndb_rt_copy,ndb_test_rt_snapshot" -o "$work/windows.bc"
         "${windows[@]}" "$work/windows.bc" -o "$work/control.obj"
     fi
 fi

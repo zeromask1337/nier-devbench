@@ -610,7 +610,9 @@ test "DXGI engine host status is preserved per session without inferring activat
         std.sys.write_text(path, r#"warn:  nier_engine_opt {"schema":1,"initialized":false,"status":"load_failed","active_patches":0}"#)?
         engine_host_log(session, mut summary)?
         assert summary.engine_host.get("s2")?.get("initialized")?.as_bool() == .Some(false)
-        for bad in ["$marker\n$marker", "info:  nier_engine_opt {}", "warn:  nier_engine_opt {", "info:  nier_engine_opt ${"a".repeat(4096)}"] {
+        for bad in ["$marker\n$marker", "info:  nier_engine_opt {}", "warn:  nier_engine_opt {", "info:  nier_engine_opt ${"a".repeat(4096)}",
+                    r#"warn:  nier_engine_opt {"schema":1,"initialized":true,"status":"verified","active_patches":0}"#,
+                    r#"info:  nier_engine_opt {"schema":1,"initialized":false,"status":"load_failed","active_patches":0}"#] {
             std.sys.write_text(path, bad)?
             assert (try engine_host_log(session, mut summary)).is_err()
         }

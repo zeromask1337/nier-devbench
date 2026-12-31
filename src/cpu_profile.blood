@@ -345,9 +345,11 @@ priv fn validate_cpu_export(source: str, written: u64, size: u64, hashes: [str],
     if rows[0].data.enemy_stop_flag.is_none() || written != rows.len() {
         fail runtime_err("Missing or incomplete CPU recording")
     }
-    if status.get_view("d3d11_flush_stride").is_some() && rows[0].engine.is_none() {
-        fail runtime_err("Missing engine CPU counters")
+    let stride = status.get_view("d3d11_flush_stride")
+    if stride.is_some() != rows[0].engine.is_some() {
+        fail runtime_err("Inconsistent engine CPU counters")
     }
+    if stride is .Some(value) && value.as_u64() != .Some(64) { fail runtime_err("Invalid flush sampling stride") }
     let measured = [false; 13]
     let flagged = 0u64
     for row in rows {

@@ -9,7 +9,7 @@ Package {
             "FlushInstructionCache", "FreeLibrary", "GetCurrentProcess", "GetCurrentProcessId",
             "GetCurrentThreadId", "GetEnvironmentVariableA", "GetLastError", "GetModuleHandleA",
             "GetModuleHandleExA", "GetProcAddress", "GetProcessHeap", "GetProcessIdOfThread",
-            "GetStdHandle", "GetSystemDirectoryA", "GetThreadContext", "GetTickCount64", "HeapAlloc",
+            "GetStdHandle", "GetSystemDirectoryA", "GetThreadContext", "GetThreadId", "GetTickCount64", "HeapAlloc",
             "HeapFree", "HeapReAlloc", "InitOnceExecuteOnce", "LoadLibraryA",
             "OpenThread", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReleaseSRWLockExclusive",
             "ResumeThread", "SetLastError", "SetFilePointerEx", "SetEndOfFile", "Sleep", "SleepConditionVariableSRW", "SuspendThread",

@@ -96,11 +96,18 @@ measures inclusive scene time and controls the camera. [CPU profiling](../docs/c
 adds 13 gameplay calls, four [D3D11 texture and depth-copy sites](../docs/rt-telemetry.md)
 and 12 timing sites only when
 `DEVBENCH_CPU_PROFILE=1`. The latter cover replay, full GC, seven state flush
-callers, two job dispatches and one completion wait. The installer checks
-suspended instruction pointers before changing multi-instruction sequences
-and resumes peers before writing diagnostics. The generated stubs tail-jump
-without changing the stack. The build's `--check` verifies Win64 unwind
-records for the compiled phase callbacks.
+callers, two job dispatches and one completion wait. The generated stubs
+preserve the stack. The build's `--check` verifies Win64 unwind records
+for the compiled phase and resource callbacks.
+
+The installer collects handles before suspending any peer. It synchronizes
+each suspension with `GetThreadContext` and checks for instruction pointers
+inside displaced sequences. It then uses `NtGetNextThread` on this process
+to confirm the same set of thread IDs without repeating a heap-allocating
+snapshot while peers are paused. A mismatch resumes the entire set before
+retrying, up to eight attempts. Missing iterator support, repeated acquisition
+failures or changed signatures leave the game unpatched. The Wine fixture
+checks rejection of an incomplete set and resumption of a real worker.
 
 [Phase counters](core/src/cpu_phases.blood) aggregate across threads between
 scene publications. A MainDraw job also contributes to worker time. The

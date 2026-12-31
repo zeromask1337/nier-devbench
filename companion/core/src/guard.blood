@@ -52,6 +52,13 @@ priv fn validate_image(image: u64) -> u64 needs { Win, std.Unsafe } {
 // All selected unaligned calls must change together. Build the handle
 // list first. Never allocate, log, or acquire a user lock while a peer is
 // suspended. Every exit resumes all paused threads in reverse order.
+@repr(C) @derive(Copy)
+priv struct Peer {
+    handle: u64
+    id: u32
+    seen: u32 = 0
+}
+
 priv struct Peers {
     handles: u64 = 0
     count: u64 = 0
@@ -59,21 +66,27 @@ priv struct Peers {
     paused: u64 = 0
 }
 
-priv fn Peers.push(mut p: Peers, h: u64) -> bool needs { Win, std.Unsafe } {
+priv fn Peers.at(p: Peers, i: u64) -> u64 {
+    p.handles + i * std.mem.size_of<Peer>()
+}
+
+priv fn Peers.push(mut p: Peers, h: u64, id: u32) -> bool needs { Win, std.Unsafe } {
     if p.count == p.capacity {
+        if p.capacity >= 4096 { return false }
         let n = if p.capacity == 0 { 32u64 } else { p.capacity * 2 }
-        let addr = if p.handles == 0 { Win.alloc(Win.heap(), 0, n * 8) }
-            else { Win.resize(Win.heap(), 0, p.handles, n * 8) }
+        let bytes = n * std.mem.size_of<Peer>()
+        let addr = if p.handles == 0 { Win.alloc(Win.heap(), 0, bytes) }
+            else { Win.resize(Win.heap(), 0, p.handles, bytes) }
         if addr == 0 { return false }
         p.handles = addr
         p.capacity = n
     }
-    store(p.handles + p.count * 8, h)
+    store(p.at(p.count), Peer { handle: h, id })
     p.count += 1
     true
 }
 
-priv fn Peers.collect(mut p: Peers, context: bool) -> bool needs { Win, std.Unsafe } {
+priv fn Peers.collect(mut p: Peers) -> bool needs { Win, std.Unsafe } {
     let snap = Win.snapshot(4, 0)
     if snap == std.u64.MAX { return false }
     defer { let _ = Win.close(snap) }
@@ -83,10 +96,15 @@ priv fn Peers.collect(mut p: Peers, context: bool) -> bool needs { Win, std.Unsa
     if Win.first(snap, mut e) == 0 { return false }
     loop {
         if e.pid == pid && e.id != tid {
-            let h = Win.open_thread(if context { 0x80a } else { 0x802 }, 0, e.id)
+            // THREAD_QUERY_LIMITED_INFORMATION | GET_CONTEXT | SUSPEND_RESUME
+            let h = Win.open_thread(0x80a, 0, e.id)
             if h != 0 {
                 // IDs can be reused between the snapshot and OpenThread.
-                if Win.owner(h) != pid || !p.push(h) {
+                let owner = Win.owner(h)
+                if owner != pid {
+                    let _ = Win.close(h)
+                    if owner == 0 { return false }
+                } else if !p.push(h, e.id) {
                     let _ = Win.close(h)
                     return false
                 }
@@ -94,6 +112,39 @@ priv fn Peers.collect(mut p: Peers, context: bool) -> bool needs { Win, std.Unsa
         }
         e.size = 28
         if Win.next(snap, mut e) == 0 { return Win.last_error() == 18 }
+    }
+}
+
+// A second Toolhelp snapshot can allocate on the process heap while its
+// owner is suspended. Walk just this process through the native iterator
+// instead. Require a one-to-one match, including the calling thread, and
+// an explicit end of enumeration. No logging or heap operations here.
+priv fn Peers.stable(p: Peers, iterator: u64) -> bool needs { Win, std.Unsafe } {
+    let self_id = Win.tid()
+    let self_seen = false
+    let current = 0u64
+    let matched = 0u64
+    loop {
+        let next = 0u64
+        let status = Win.next_peer(iterator, Win.process(), current, 0x800, 0, 0, mut next)
+        if current != 0 { let _ = Win.close(current) }
+        if status == 0x8000001a { return self_seen && matched == p.paused } // STATUS_NO_MORE_ENTRIES
+        if status != 0 || next == 0 { return false }
+        current = next
+        let id = Win.thread_id(current)
+        if id == self_id && !self_seen { self_seen = true; continue }
+        let found = false
+        for i in 0..p.paused {
+            let entry = load<Peer>(p.at(i))
+            if entry.id == id && entry.seen == 0 {
+                entry.seen = 1
+                store(p.at(i), entry)
+                matched += 1
+                found = true
+                break
+            }
+        }
+        if !found { let _ = Win.close(current); return false }
     }
 }
 
@@ -110,29 +161,68 @@ priv fn inside_phase_patch(image: u64, rip: u64) -> bool {
     false
 }
 
-priv fn Peers.pause(mut p: Peers, profile: bool) -> bool needs { Win, std.Unsafe } {
-    if !p.collect(profile) { return false }
+priv fn Peers.freeze(mut p: Peers, profile: bool, iterator: u64) -> bool needs { Win, std.Unsafe } {
+    if !p.collect() { return false }
     while p.paused < p.count {
-        if Win.suspend(load<u64>(p.handles + p.paused * 8)) == std.u32.MAX { return false }
+        let handle = load<Peer>(p.at(p.paused)).handle
+        if Win.suspend(handle) == std.u32.MAX { return false }
         p.paused += 1
     }
-    if profile {
-        for i in 0..p.paused {
-            let ctx = ThreadContext{}
-            if Win.context(load<u64>(p.handles + i * 8), mut ctx) == 0 ||
-               inside_phase_patch(base(), ctx.rip) { return false }
-        }
+    // SuspendThread alone can return before the thread actually stops.
+    for i in 0..p.paused {
+        let ctx = ThreadContext{}
+        if Win.context(load<Peer>(p.at(i)).handle, mut ctx) == 0 ||
+            (profile && inside_phase_patch(base(), ctx.rip)) { return false }
     }
-    true
+    p.stable(iterator)
 }
 
 priv fn Peers.close(mut p: Peers) needs { Win, std.Unsafe } {
     while p.paused != 0 {
         p.paused -= 1
-        let _ = Win.resume(load<u64>(p.handles + p.paused * 8))
+        let _ = Win.resume(load<Peer>(p.at(p.paused)).handle)
     }
-    for i in 0..p.count { let _ = Win.close(load<u64>(p.handles + i * 8)) }
+    for i in 0..p.count { let _ = Win.close(load<Peer>(p.at(i)).handle) }
     if p.handles != 0 { let _ = Win.free(Win.heap(), 0, p.handles) }
+    p = Peers{}
+}
+
+priv fn peer_iterator() -> u64 needs { Win, std.Unsafe } {
+    let library = Win.library(c"ntdll.dll".as_ptr())
+    if library == 0 { return 0 }
+    Win.proc(library, c"NtGetNextThread")
+}
+
+priv fn Peers.pause(mut p: Peers, profile: bool) -> bool needs { Win, std.Unsafe } {
+    let iterator = peer_iterator()
+    if iterator == 0 { return false }
+    // Retry only transient acquisition failures. A new peer, exiting thread
+    // or interior RIP always releases the whole set before the next attempt.
+    for attempt in 0..8 {
+        if p.freeze(profile, iterator) { return true }
+        p.close()
+        if attempt != 7 { Win.sleep(1) }
+    }
+    false
+}
+
+// Wine fixture only. Internalized away from the shipping DLL.
+@c_fn("ndb_test_peers")
+priv fn abi_peers() -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let iterator = peer_iterator()
+        if iterator == 0 { return 0 }
+        let peers = Peers{}
+        // The fixture owns a live worker, so an empty snapshot must fail.
+        if peers.stable(iterator) { return 0 }
+        for profile in [false, true] {
+            if !peers.pause(profile) { return 0 }
+            let count = peers.paused
+            peers.close()
+            if count == 0 || peers.handles != 0 || peers.count != 0 { return 0 }
+        }
+        1
+    } }
 }
 
 priv const FIRST_PHASE: u64 = 15
