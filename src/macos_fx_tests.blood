@@ -26,6 +26,37 @@ test "FX controller parses existing plans and keeps the export directory on the 
     }
 }
 
+test "FX AO is limited to stock draw diagnostics and verified against both settings and plan" {
+    provide { std.sys.Host } {
+        let line = "fx sweep --build stock --locations flooded_city --profile-only --profile-draws --fx-ao on"
+        for bad in [line.replace("stock", "fx-msaa"), line.replace("--profile-only ", ""),
+                    line.replace("--profile-draws ", ""), line.replace("ao on", "ao yes")] {
+            assert (try fx_request(bad.split(" "))).is_err()
+        }
+        let (args, _, _) = fx_request(line.split(" "))?
+        let cmd = parse_command(args)?
+        assert (try benchmark_plan(cmd, Map.new(), RunnerPaths {})).is_err()
+        let paths = RunnerPaths { backend: .Fx }
+        let plan = benchmark_plan(cmd, Map.new(), paths)?
+        let workload = benchmark_workload(plan)?
+        let settings = FxAoSettings { original_aa: 0, original_ao: false, width: 2560, height: 1440, aa: 4, enabled: true }
+        let json = r#"{"backend":"fx-steamos","profile_only":true,"fps_comparable":false,"results":[],"fx_ao":"#
+        json.push(std.json.encode(settings))
+        json.push(",\"phase_timing\":{\"plan\":$workload}}")
+        verify_fx_ao(std.json.Value.parse(json)?, .Some(cmd.clone()))?
+        assert (try verify_fx_ao(std.json.Value.parse(json)?, .None)).is_err()
+        for bad in [json.replace("\"enabled\":true", "\"enabled\":false"), json.replace("1440", "900"),
+                    json.replace("\"fx_ao\":true", "\"fx_ao\":false"), json.replace("fx-steamos", "linux-nvidia")] {
+            let doc = std.json.Value.parse(bad)?
+            assert (try verify_fx_ao(doc, .Some(cmd.clone()))).is_err()
+        }
+        let off = parse_command(line.replace("ao on", "ao off").split(" ").slice(1, args.len() + 1))?
+        let disabled = benchmark_plan(off, Map.new(), paths)?
+        assert disabled.fx_ao == .Some(false)
+        assert benchmark_workload(disabled)?.contains("\"fx_ao\":false")
+    }
+}
+
 test "FX preflight hashes the entire bundle and rejects missing or redirected components" {
     provide { std.sys.Host, HostBridge } {
         let tmp = std.r#test.TempDir.new()?

@@ -191,6 +191,7 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
     if guest.artifacts.get_view(output) != .Some(text_digest(summary)) { fail bad }
     let doc = std.json.Value.parse(summary) catch { e => fail json_to_dev(e) }
     check_platform(summary_platform(doc)?, guest.identity)?
+    verify_fx_ao(doc, .Some(cmd.clone()))?
     if report_get(doc, "command", "") != args[0] { fail bad }
     let captures = Set.new<str>()
     let rows_seen = 0u64
@@ -220,7 +221,7 @@ priv fn run_macos_fx(argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, HostBridge } fails { DevError } {
     let (args, out, _) = fx_request(argv)?
     if !std.os.macos() || std.os.host_arch_raw() != .Some(.Aarch64) { fail value_err("fx requires macOS ARM64") }
-    let paths = cli_paths()
+    let paths = cli_paths(.Fx)
     let cmd = parse_command(args) catch { _ => fail value_err("Invalid FX request") }
     let catalog = load_locations()?
     let plan = benchmark_plan(cmd, catalog, paths)?

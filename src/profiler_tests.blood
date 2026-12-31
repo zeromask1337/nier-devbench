@@ -411,6 +411,12 @@ test "profile recognizes the half-depth AO lead and both skin filter pairs when 
         let profile = analyze_profile(data)?
         let times = profile.per_frame[0].passes_us
         assert times.get(AO)? == (if pair.2 { 5.0 } else { 0.0 })
+        let draws = profile.per_frame[0].ao_draws
+        if pair.2 {
+            assert draws.len() == 4 && draws[0].fs_sha == main && draws[1].fs_sha == blur && draws[2].fs_sha == blur
+            assert draws[0].width == 1280 && draws[0].height == 720 && draws[0].format == 9
+            assert draws[3].fs_sha == up && draws[3].width == 2560 && draws[3].height == 1440
+        } else { assert draws.is_empty() }
         assert times.get("Other")? == (if pair.2 { 0.0 } else { 1.0 })
         assert times.get(SKIN)? == 7.0 && times.get("R26")? == 1.0
         assert profile.dxbc_by_spirv.get(pair.0)?.name == "filtershadersssssblurh.pso"

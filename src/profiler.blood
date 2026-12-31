@@ -577,9 +577,20 @@ pub fn classify_pass_with_screen(e: ProfileEvent, shaders: [view ShaderUse], ext
 }
 
 @derive(std.Json)
+pub struct AoDraw {
+    pub event: u64
+    pub width: u64
+    pub height: u64
+    pub format: u64
+    pub samples: u64
+    pub fs_sha: str
+}
+
+@derive(std.Json)
 pub struct ProfileSample {
     pub frame: u64
     pub passes_us: Map<str, f64>
+    @std.Json(omit_empty) pub ao_draws: Vec<AoDraw> = []
     pub barriers: u64
     pub gpu_ms: f64
     pub non_r32_gpu_ms: f64
@@ -1175,6 +1186,7 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
     let ordinal = 0u64
     let previous = ""
     let barriers = 0u64
+    let ao_draws = Vec.new<AoDraw>()
     let measured = Map.new<u64, MeasuredDraw>()
     for pos in 0..events.len() {
         let e = events[pos]
@@ -1182,6 +1194,16 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
         let uses = profile_event_uses(index, e.event)
         let tag = leading_filter(index, events, pos, scene, uses) ??
             classify_pass_with_screen(e, uses, scene, screen, previous, ordinal)
+        // The FX clone is discarded. Preserve the observed single-draw
+        // sequence and extents so the hotlist can be checked after teardown.
+        if tag == AO && e.op == "render" && e.draws == 1 && e.colors == 1 {
+            for s in uses {
+                if s.draws == 1 && s.fs_sha is .Some(sha) && is_hex64(sha) {
+                    ao_draws.push(AoDraw { event: e.event, width: e.w, height: e.h,
+                        format: e.format, samples: e.samples, fs_sha: sha.clone() })
+                }
+            }
+        }
         if tag != "Other" && tag != "Barriers" && tag != "Gaps" { previous = tag.clone() }
         barriers += e.barriers ?? (if e.op == "barrier" { 1 } else { 0 })
         if e.start_tick is .Some(tick) {
@@ -1195,7 +1217,7 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
     let whole = 0.0
     for v in times.values_view() { whole += v }
     let non = whole - (times.lookup(MOTION) ?? 0.0) - (times.lookup(EFFECTS) ?? 0.0)
-    ProfileSample { frame, passes_us: move times, barriers, gpu_ms: whole / 1000.0,
+    ProfileSample { frame, passes_us: move times, ao_draws, barriers, gpu_ms: whole / 1000.0,
         non_r32_gpu_ms: std.num.max(0.0, non) / 1000.0 }
 }
 

@@ -214,6 +214,7 @@ pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevErro
 @derive(std.Json)
 pub struct SessionInfo {
     pub backend: str = "linux-nvidia"
+    @std.Json(omit_empty) fx_ao: Option<FxAoSettings> = .None
     @std.Json(omit_empty) previous_app: Option<u64> = .None
     pub id: str
     pub build: str = "stock"
@@ -1010,6 +1011,7 @@ pub enum CompanionChoice {
 }
 
 pub struct StartOptions {
+    fx_ao: Option<bool> = .None
     pub proton_amd_contrib: bool = false
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
@@ -1247,6 +1249,10 @@ priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInf
 pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31", opts: StartOptions = StartOptions {}) -> SessionInfo
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
     if manager.paths.backend != SessionRuntime.backend() { fail runtime_err("Session backend mismatch") }
+    if opts.fx_ao.is_some() && (manager.paths.backend != .Fx || build != "stock" ||
+        std.sys.Env.var("DEVBENCH_HOST_HANDSHAKE") != .Some("1")) {
+        fail value_err("--fx-ao requires a managed stock FX clone")
+    }
     if opts.ipc_port < 1 || opts.ipc_port > 65535 || opts.retries < 0 { fail value_err("Invalid IPC port or retry count") }
     if opts.proton_amd_contrib {
         if manager.paths.backend != .Nvidia { fail value_err("The Proton AMD component requires the Linux NVIDIA backend") }

@@ -175,6 +175,7 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         } else { .None }
         let cpu = sweep is .Some(.Sweep { cpu_slices: true, .. })
         let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
+        let ao = sweep is .Some(.Sweep { fx_ao: .Some(_), .. })
         let verified_summary = false
         for file in record.artifacts.keys_view() {
             if !cpu && (file.ends_with("/cpu.csv") || file.ends_with("/rt.json")) { fail value_err("Unexpected CPU artifact") }
@@ -188,6 +189,7 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
                 let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary_platform(doc)?, record.identity)?
                 verify_proton_sweep(doc, supplemental, record.identity.backend)?
+                verify_fx_ao(doc, sweep)?
                 if cpu {
                     let dir = std.path.parent(file) ?? fail value_err("Expected a CPU sweep directory")
                     let csv = "$dir/cpu.csv"
@@ -197,7 +199,7 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
                 verified_summary = true
             }
         }
-        if (cpu || supplemental) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
+        if (cpu || supplemental || ao) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
     }
     if command == "build-nvr" {
         let path = record.stage_path

@@ -2,13 +2,69 @@ namespace devbench
 
 priv const FX_BAD_MENU: str = "ac0ad6597b5a79e91f267c26e37843de88575cd5bb5dd2510b7a18932759911e"
 
+// Record only graphics options. Never export the account header or save bytes.
+@derive(Copy, std.Json)
+priv struct FxAoSettings {
+    original_aa: u32
+    original_ao: bool
+    width: u32
+    height: u32
+    aa: u32
+    enabled: bool
+}
+
+// The pinned game reads an 8-byte header and a 64-byte settings block.
+// 7CC513 copies its +0x28 dword to the render settings. 79600B uses
+// that field to set bit 19 of the flags tested at 7877DE.
+priv fn stage_fx_ao(save: str, enabled: bool) -> FxAoSettings needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let path = "$save/SystemData.dat"
+    let st = host_stat(path)?
+    let bad = runtime_err("Expected FX graphics settings in the copied prefix")
+    if st.is_file == 0 || st.size != 72 || host_stat("$save/GameData.dat")?.size != 1128 { fail bad }
+    let data = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+    if data.len() != 72 { fail bad }
+    let selected = std.bytes.load_u32_le(data, 0x30)
+    let aa = std.bytes.load_u32_le(data, 0x20)
+    if selected > 1 || aa > 4 { fail bad }
+    let dst = data.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst, 8, FRAME_WIDTH)
+    std.bytes.store_u32_le_slice(mut dst, 12, FRAME_HEIGHT)
+    std.bytes.store_u32_le_slice(mut dst, 0x20, 4)
+    std.bytes.store_u32_le_slice(mut dst, 0x30, if enabled { 1 } else { 0 })
+    std.sys.Fs.write_atomic(path, data) catch { e => fail io_to_dev(e) }
+    let staged = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+    if staged != data { fail bad }
+    FxAoSettings { original_aa: aa, original_ao: selected == 1, width: std.bytes.load_u32_le(staged, 8),
+        height: std.bytes.load_u32_le(staged, 12), aa: std.bytes.load_u32_le(staged, 0x20),
+        enabled: std.bytes.load_u32_le(staged, 0x30) == 1 }
+}
+
+priv fn verify_fx_ao(doc: std.json.Value, command: Option<DevCommand>) fails { DevError } {
+    let bad = runtime_err("Inconsistent FX AO diagnostic settings")
+    let settings = doc.get_view("fx_ao")
+    let plan = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
+    let .Some(.Sweep { fx_ao: .Some(mode), .. }) = command else {
+        if settings.is_some() || plan.get_view("fx_ao").is_some() { fail bad }
+        return
+    }
+    let json = (settings ?? fail bad).encode()
+    let staged = std.json.decode<FxAoSettings>(json) catch { _ => fail bad }
+    if report_get(doc, "backend", "") != "fx-steamos" || staged.enabled != (mode == .On) ||
+        staged.width != FRAME_WIDTH || staged.height != FRAME_HEIGHT || staged.aa != 4 ||
+        (plan.get_view("fx_ao") ?? fail bad).as_bool() != .Some(staged.enabled) ||
+        (plan.get_view("profile_draws") ?? fail bad).as_bool() != .Some(true) ||
+        (doc.get_view("profile_only") ?? fail bad).as_bool() != .Some(true) ||
+        (doc.get_view("fps_comparable") ?? fail bad).as_bool() != .Some(false) ||
+        (doc.get_view("results") ?? fail bad).len() != 0 { fail bad }
+}
+
 priv fn fx_unit(id: str) -> str fails { DevError } {
     let _ = scope_name(id, "game")?
     "nier-devbench-$id-game.service"
 }
 
 // Reject links through any component of the copied save tree before changing it.
-priv fn fx_saves(root: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+priv fn fx_saves(root: str, ao: Option<bool> = .None) -> Option<FxAoSettings> needs { std.sys.Fs, HostBridge } fails { DevError } {
     let save = "$root/prefix/$SAVE_REL"
     if !safe_absolute(save)? || host_stat("$save/SlotData_0.dat")?.is_file == 0 {
         fail runtime_err("Missing or redirected FX save directory or first slot")
@@ -16,13 +72,17 @@ priv fn fx_saves(root: str) needs { std.sys.Fs, HostBridge } fails { DevError } 
     for entry in list_strict(save)? {
         if !(entry.kind is .File) { fail runtime_err("Unexpected entry in private save directory") }
     }
+    // Applying SystemData requires a successful menu load at 9C74A8..9C75AF.
+    // The diagnostic keeps the menu and disables MSAA in the private copy.
+    if ao is .Some(enabled) { return .Some(stage_fx_ao(save, enabled)?) }
     let menu = "$save/GameData.dat"
     if host_stat(menu)?.is_file != 0 && digest_file(menu)? == FX_BAD_MENU {
         rename_runner_path(menu, "$root/old-GameData.dat")?
     }
+    .None
 }
 
-priv fn prepare_fx_prefix(session: SessionInfo, paths: RunnerPaths)
+priv fn prepare_fx_prefix(mut session: SessionInfo, paths: RunnerPaths, ao: Option<bool>)
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     let root = "${paths.state_root}/sessions/${session.id}"
     let src = "${paths.steam}/steamapps/compatdata/524220"
@@ -30,7 +90,7 @@ priv fn prepare_fx_prefix(session: SessionInfo, paths: RunnerPaths)
         fail runtime_err("Unsafe FX prefix")
     }
     let _ = checked_run(runner_command(["cp", "-a", "--reflink=auto", "--", src, "$root/prefix"], "", Map.new()))?
-    fx_saves(root)?
+    session.fx_ao = fx_saves(root, ao)?
 }
 
 @derive(std.Json)
@@ -172,8 +232,8 @@ priv layer FxSessionRuntime: SessionRuntime needs {
             await_guest_idle()?
         } else { check_guest_load()? }
     }
-    fn workspace(mut session: SessionInfo, _opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError } {
-        prepare_fx_prefix(session, paths)?
+    fn workspace(mut session: SessionInfo, opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError } {
+        prepare_fx_prefix(mut session, paths, opts.fx_ao)?
         session.prefix_ready = true
         copy_game(session, paths)?
         if digest_file("${session.work_dir}/NieRAutomata.exe")? != paths.exe_sha256 {

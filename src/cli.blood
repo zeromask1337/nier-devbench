@@ -43,6 +43,9 @@ priv enum CameraCommand {
 @derive(Copy, cli.Value)
 priv enum SessionAction { Start, Stop, Status }
 
+@derive(Copy, Eq, cli.Value)
+priv enum FxAo { On, Off }
+
 @derive(cli.Command)
 priv enum AnalysisCommand {
     /// Qualify location and motion stability from verified same-build controls
@@ -181,6 +184,8 @@ priv enum DevCommand {
         build: str
         run: BenchmarkArgs
         timing: TimingArgs
+        @cli.Command(help: "Stage 1440p, AA off and selected ambient occlusion in a private FX stock draw diagnostic")
+        fx_ao: Option<FxAo>
         @cli.Command(help: "Include CPU recording and subsystem offsets with --profile-only") cpu_slices: bool
         @cli.Command(help: "Stage stable Linux Proton with the optional AMD DLL from the installed Steam experimental package")
         proton_amd_contrib: bool
@@ -339,6 +344,10 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
         }
     }
     let cmd = cli.parse<DevCommand>(tokens)?
+    if cmd is .Sweep { fx_ao: .Some(_), build, profile_only, profile_draws, .. } &&
+        (build != "stock" || !profile_only || !profile_draws) {
+        fail value_err("--fx-ao requires --build stock --profile-only --profile-draws")
+    }
     match cmd {
         .Session { proton_amd_contrib: true, action, .. } if !(action is .Start) =>
             fail value_err("Select the Proton AMD component at session start"),
@@ -720,6 +729,7 @@ priv struct BenchmarkPlan {
     profile: bool = false
     profile_draws: bool = false
     profile_only: bool = false
+    fx_ao: Option<bool> = .None
     cpu_slices: bool = false
     cpu_segment_rows: Option<u64> = .None
     proton_amd_contrib: bool = false
@@ -779,6 +789,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     w.field_u64("location_visits", visits)
     w.field_u64("timing_windows", windows)
     w.field_bool("profile_only", plan.profile_only)
+    if plan.fx_ao is .Some(enabled) { w.field_bool("fx_ao", enabled) }
     if plan.proton_amd_contrib { w.field_bool("proton_amd_contrib", true) }
     if plan.cpu_slices { w.field_bool("cpu_slices", true) }
     if plan.cpu_segment_rows is .Some(size) { w.field_u64("cpu_segment_rows", size) }
@@ -833,6 +844,7 @@ priv struct RunSummary {
     phase_timing: PhaseTiming = PhaseTiming {}
     profile_only: bool = false
     @std.Json(omit_empty) fps_comparable: Option<bool> = .None
+    @std.Json(omit_empty) fx_ao: Option<FxAoSettings> = .None
     @std.Json(omit_empty) proton_amd_sha256: Option<str> = .None
     @std.Json(omit_empty) cpu_recording: Option<std.json.Value> = .None
     @std.Json(omit_empty) cpu_segment_sha256: Vec<str> = []
@@ -1250,7 +1262,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let build = plan.builds[idx]
                 let options = if idx < plan.arm_options.len() { plan.arm_options[idx].clone() } else { Map.new() }
                 let arm: Option<str> = if idx < plan.arm_tags.len() { .Some(plan.arm_tags[idx].clone()) } else { .None }
-                let opts = StartOptions { profile: true, proton_amd_contrib: plan.proton_amd_contrib,
+                let opts = StartOptions { profile: true, proton_amd_contrib: plan.proton_amd_contrib, fx_ao: plan.fx_ao,
                     hold_enemies: plan.hold_enemies, cpu_slices: plan.cpu_slices, cpu_segment_rows: plan.cpu_segment_rows, capture: plan.capture, vvl: plan.command == "vvl",
                     keep_steam: true, options }
                 let earliest = if reserved.is_some() { std.sys.Clock.now().to_i64() } else { 0i64 }
@@ -1260,6 +1272,9 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                     { mut m => start(mut m, build, opts) })?
                 summary.phase_timing.begin("collection", session.id)
                 let collected = try {
+                    if plan.fx_ao.is_some() {
+                        summary.fx_ao = .Some(session.fx_ao ?? fail runtime_err("Missing FX AO settings"))
+                    }
                     if plan.proton_amd_contrib {
                         let hash = session.proton_amd_sha256 ?? fail runtime_err("Missing staged Proton component digest")
                         summary.proton_amd_sha256 = .Some(hash.clone())
@@ -1347,7 +1362,11 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         if catalog.get_view(id) is .Some(spec) { plan.catalog_combat_free.insert(id.clone(), spec.combat_free) }
     }
     if cmd is .Discover { src, .. } { plan.discover_src = expand_home(src, paths.home) }
-    if cmd is .Sweep { profile_only, cpu_slices, cpu_segment_rows, proton_amd_contrib, .. } {
+    if cmd is .Sweep { profile_only, cpu_slices, cpu_segment_rows, proton_amd_contrib, fx_ao, .. } {
+        if fx_ao is .Some(mode) {
+            if paths.backend != .Fx { fail value_err("--fx-ao requires FX SteamOS") }
+            plan.fx_ao = .Some(mode == .On)
+        }
         if proton_amd_contrib && paths.backend != .Nvidia { fail value_err("The Proton AMD component requires the Linux NVIDIA backend") }
         plan.proton_amd_contrib = proton_amd_contrib
         plan.profile_only = profile_only
