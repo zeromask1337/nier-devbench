@@ -221,6 +221,8 @@ struct Mapping {
     Layout shape;
     D3D11_MAPPED_SUBRESOURCE memory{};
     Bytes before;
+    UINT deferredId = 0;
+    UINT flags = 0;
 };
 
 template<class T>
@@ -425,9 +427,17 @@ struct Capture {
             m.before.resize(m.shape.size());
             std::memcpy(m.before.data(), memory.pData, m.before.size());
         }
+        // Dynamic buffer writes can straddle Present. They are unavailable
+        // to the GPU until Unmap. Serialize such pairs together at that point,
+        // never reading a still-open CPU write at the end of the frame.
+        if (type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE) {
+            m.deferredId = id;
+            m.flags = flags;
+        } else {
+            op(Op::Map);
+            fields(id, sub, type, flags);
+        }
         maps.push_back(std::move(m));
-        op(Op::Map);
-        fields(id, sub, type, flags);
     }
 
     void Unmap(Resource* r, UINT sub) {
@@ -435,8 +445,14 @@ struct Capture {
             return m.resource == r && m.sub == sub;
         });
         require(it != maps.end(), "Unmap without captured Map");
+        auto end = it;
+        if (it->deferredId) {
+            op(Op::Map);
+            fields(it->deferredId, sub, it->type, it->flags);
+            end = maps.end();
+        }
         op(Op::Unmap);
-        put(UINT(it - maps.begin()));
+        put(UINT(std::count_if(maps.begin(), end, [](const Mapping& m) { return !m.deferredId; })));
         const auto& mem = it->memory;
         if (it->type == D3D11_MAP_WRITE_NO_OVERWRITE) {
             // Preserve the driver's no-overwrite contract for in-flight ranges.
@@ -823,6 +839,15 @@ Proxy* proxies = nullptr;
 
 class Proxy final : public Context {
     std::atomic<ULONG> refs{1};
+    struct OpenMap {
+        Resource* resource;
+        UINT sub;
+        D3D11_MAP type;
+        D3D11_MAPPED_SUBRESOURCE memory;
+    };
+    std::array<OpenMap, maxMaps> open;
+    size_t openCount = 0;
+    bool trackingLost = false;
 
     template<class F> void record(const char* method, F&& f) noexcept {
         if (!capture || capture->real != real || capture->failure) return;
@@ -842,6 +867,19 @@ public:
     Context* const real;
     Proxy* next;
     explicit Proxy(Context* c) : real(c), next(proxies) {}
+
+    void carry(Capture& frame) const {
+        require(!trackingLost, "lost cross-frame Map tracking");
+        for (size_t i = 0; i < openCount; ++i) {
+            const auto& m = open[i];
+            require(m.sub == 0 && (m.type == D3D11_MAP_WRITE_DISCARD ||
+                    m.type == D3D11_MAP_WRITE_NO_OVERWRITE), "unsupported cross-frame Map mode");
+            UINT id = frame.resources.mappedBuffer(m.resource);
+            // No in-flight ranges in the new command stream yet. Restore all
+            // bytes on the first write, including prior no-overwrite ranges.
+            frame.mapped(m.resource, 0, D3D11_MAP_WRITE_DISCARD, 0, id, m.memory);
+        }
+    }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
@@ -934,6 +972,8 @@ public:
         record("Map", [&](Capture& w) { id = w.resources.id(r); });
         HRESULT hr = real->Map(r, sub, type, flags, result);
         if (SUCCEEDED(hr)) {
+            if (result && openCount < open.size()) open[openCount++] = {r, sub, type, *result};
+            else trackingLost = true;
             record("Map", [&](Capture& w) {
                 require(result, "null Map output");
                 w.mapped(r, sub, type, flags, id, *result);
@@ -944,6 +984,12 @@ public:
 
     void STDMETHODCALLTYPE Unmap(Resource* r, UINT sub) override {
         record("Unmap", [&](Capture& w) { w.Unmap(r, sub); });
+        for (size_t i = 0; i < openCount; ++i) {
+            if (open[i].resource == r && open[i].sub == sub) {
+                open[i] = open[--openCount];
+                break;
+            }
+        }
         real->Unmap(r, sub);
     }
 
@@ -986,6 +1032,12 @@ void startCommands(Resources& resources, Context* real) {
     resetCommands();
     require(real, "missing D3D11 capture context");
     auto frame = std::make_unique<Capture>(real, resources);
+    {
+        AcquireSRWLockShared(&proxyLock);
+        struct Unlock { ~Unlock() { ReleaseSRWLockShared(&proxyLock); } } unlock;
+        for (auto p = proxies; p; p = p->next)
+            if (p->real == real) p->carry(*frame);
+    }
     frame->initialState();
     frame->initialCalls = frame->calls;
     capture = std::move(frame);
@@ -1003,7 +1055,8 @@ void stopCommands(FILE* file) {
             throw std::runtime_error(frame->method);
         }
     }
-    require(frame->maps.empty(), "Map outstanding at Present");
+    for (const auto& m : frame->maps)
+        require(m.deferredId, "non-dynamic Map outstanding at Present");
     require(frame->calls > frame->initialCalls, "no immediate-context commands captured");
     const uint32_t header[] = {magic, frame->calls, UINT(frame->bytes.size())};
     require(file && std::fwrite(header, sizeof(header), 1, file) == 1 &&

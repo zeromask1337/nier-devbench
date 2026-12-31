@@ -226,7 +226,7 @@ struct Resources::Impl {
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> back;
     ComPtr<IUnknown> backIdentity;
-    bool usedBack = false, reading = false;
+    bool usedBack = false, reading = false, mapped = false;
     uint32_t omitted = 0;
     uint64_t footprint = 0, streamBytes = 0;
 
@@ -254,6 +254,13 @@ struct Resources::Impl {
         Shape shape(desc);
         account(shape);
         auto& bytes = record.bytes;
+        if constexpr (std::is_same_v<T, ID3D11Buffer>) {
+            if (mapped) {
+                require(desc.Usage == D3D11_USAGE_DYNAMIC, "cross-frame buffer is not dynamic");
+                bytes.resize(bytes.size() + shape.bytes);
+                return;
+            }
+        }
         if constexpr (std::is_same_v<T, ID3D11Texture2D>)
             append(bytes, UINT(record.identity.Get() == backIdentity.Get()));
         auto header = bytes.size();
@@ -456,6 +463,13 @@ Resources::Resources(ID3D11Device* d, ID3D11DeviceContext* c, ID3D11Texture2D* b
     : impl_(std::make_unique<Impl>(*this, d, c, b)) {}
 Resources::~Resources() = default;
 uint32_t Resources::omittedAttachments() const noexcept { return impl_->omitted; }
+
+uint32_t Resources::mappedBuffer(ID3D11Resource* resource) {
+    require(query<ID3D11Buffer>(resource).Get(), "cross-frame map is not a buffer");
+    struct Reset { bool& flag; ~Reset() { flag = false; } } reset{impl_->mapped};
+    impl_->mapped = true;
+    return id(resource);
+}
 
 uint32_t Resources::id(IUnknown* ptr) {
     if (!ptr) return 0;

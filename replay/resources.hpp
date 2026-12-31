@@ -20,6 +20,9 @@ public:
     static bool layout(ID3D11InputLayout*, const D3D11_INPUT_ELEMENT_DESC*, UINT count,
                        const void* code, SIZE_T length) noexcept;
 
+    // Do not issue a GPU copy while the game owns a dynamic buffer mapping.
+    // Its complete first upload is supplied by the subsequent Unmap.
+    uint32_t mappedBuffer(ID3D11Resource*);
     uint32_t id(IUnknown*);
     void write(FILE*) const;
     void read(FILE*);
