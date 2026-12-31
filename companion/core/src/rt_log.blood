@@ -98,9 +98,33 @@ priv fn Message.creation_totals(mut w: Message, t: CreationTotals) {
     w.byte('}')
 }
 
-priv fn Message.rt_header(mut w: Message, h: RtHeader) {
+priv fn Message.ref_range(mut w: Message, key: [u8], r: RefRange, samples: u64) {
+    w.key(key)
+    if samples == 0 { w.text(b"null"); return }
+    w.text(b"{\"first\":")
+    w.unsigned(r.first.to_u64())
+    w.count(b"last", r.last.to_u64())
+    w.count(b"min", r.minimum.to_u64())
+    w.count(b"max", r.maximum.to_u64())
+    w.byte('}')
+}
+
+priv fn Message.ref_role(mut w: Message, key: [u8], s: RefSamples, nonnull: u64) {
+    w.key(key)
+    w.text(b"{\"samples\":")
+    w.unsigned(s.samples)
+    w.count(b"inconsistent_pairs", s.inconsistent)
+    w.count(b"skipped", s.skipped)
+    // A snapshot can race a live probe. Never wait for a COM call.
+    w.count(b"pending", ref_scheduled(nonnull) - s.samples - s.skipped)
+    w.ref_range(b"add_ref", s.add_ref, s.samples)
+    w.ref_range(b"release", s.release, s.samples)
+    w.byte('}')
+}
+
+priv fn Message.rt_header(mut w: Message, h: RtHeader, src: RefSamples, dst: RefSamples) {
     w.used = 0
-    w.text(b"{\"schema\":1,\"scope\":\"successful_factories_since_install\"")
+    w.text(b"{\"schema\":2,\"scope\":\"successful_factories_since_install\"")
     w.count(b"setup_calls", h.setup_calls)
     w.count(b"setup_success", h.setup_success)
     w.count(b"target_count", h.target_id)
@@ -115,7 +139,12 @@ priv fn Message.rt_header(mut w: Message, h: RtHeader) {
     w.count(b"same_resource", h.depth.same)
     w.count(b"inferred_get_resource_calls", h.depth.calls * 2)
     w.count(b"inferred_unreleased_in_function", h.depth.source + h.depth.destination)
-    w.text(b",\"static_release_calls_in_function\":0,\"observed_refcounts\":null,\"net_leak\":null},\"targets\":[")
+    w.text(b",\"static_release_calls_in_function\":0,\"observed_refcounts\":{\"stride\":")
+    w.unsigned(DEPTH_REF_STRIDE)
+    w.text(b",\"scope\":\"per_role_diagnostic_returns\",\"same_object_across_samples\":null")
+    w.ref_role(b"source", src, h.depth.source)
+    w.ref_role(b"destination", dst, h.depth.destination)
+    w.text(b"},\"net_leak\":null},\"targets\":[")
 }
 
 priv fn Message.rt_flush(mut w: Message, file: u64) -> bool needs { Win } {
@@ -129,6 +158,8 @@ priv fn rt_snapshot(log: CpuLog, mut w: Message) -> bool needs { Win, std.Unsafe
     if p == 0 { return false }
     Win.lock(slot(RT_LOCK))
     let h = load<RtHeader>(p)
+    let src = load<RefSamples>(ref_addr(p, 0))
+    let dst = load<RefSamples>(ref_addr(p, 1))
     // Target rows are immutable once published. DDS counts can still
     // change, so freeze just that table. No formatting or I/O under lock.
     for i in 0..DDS_ROWS {
@@ -149,7 +180,7 @@ priv fn rt_snapshot(log: CpuLog, mut w: Message) -> bool needs { Win, std.Unsafe
         // Truncate only the file we created, through the same retained handle.
         if Win.seek(file, 0, 0, 0) == 0 || Win.truncate(file) == 0 { return false }
     }
-    w.rt_header(h)
+    w.rt_header(h, src, dst)
     for i in 0..std.num.min(h.targets.created, RT_ROWS) {
         if i > 0 { w.byte(',') }
         w.target_row(load<RtRow>(target_addr(p, i)))

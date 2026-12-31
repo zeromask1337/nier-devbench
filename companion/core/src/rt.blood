@@ -6,6 +6,7 @@ priv const RT_LOCK: u64 = 4080
 priv const RT_BASE: u64 = 4088
 priv const RT_ROWS: u64 = 1024
 priv const DDS_ROWS: u64 = 1024
+priv const DEPTH_REF_STRIDE: u64 = 64
 
 @repr(C) @derive(Copy, Eq)
 priv struct Texture {
@@ -111,6 +112,45 @@ priv fn observe_depth(mut d: DepthCopies, src: u64, dst: u64) {
     if src != 0 && src == dst { d.same += 1 }
 }
 
+// COM returns ULONG even on Win64. Keep both diagnostic values verbatim,
+// including zero, without retaining an object or assuming a stable identity.
+@repr(C) @derive(Copy)
+priv struct RefRange {
+    first: u32 = 0
+    last: u32 = 0
+    minimum: u32 = 0
+    maximum: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct RefSamples {
+    samples: u64 = 0
+    skipped: u64 = 0
+    inconsistent: u64 = 0
+    add_ref: RefRange = RefRange{}
+    release: RefRange = RefRange{}
+}
+
+priv fn update_range(mut r: RefRange, value: u32, first: bool) {
+    if first { r.first = value }
+    if first || value < r.minimum { r.minimum = value }
+    if first || value > r.maximum { r.maximum = value }
+    r.last = value
+}
+
+priv fn observe_refs(mut s: RefSamples, added: u32, released: u32) {
+    update_range(mut s.add_ref, added, s.samples == 0)
+    update_range(mut s.release, released, s.samples == 0)
+    if added.to_u64() != released.to_u64() + 1 { s.inconsistent += 1 }
+    s.samples += 1
+}
+
+priv fn ref_due(nonnull: u64) -> bool { nonnull % DEPTH_REF_STRIDE == 1 }
+
+priv fn ref_scheduled(nonnull: u64) -> u64 {
+    if nonnull == 0 { 0 } else { 1 + (nonnull - 1) / DEPTH_REF_STRIDE }
+}
+
 @repr(C) @derive(Copy)
 priv struct RtHeader {
     depth: DepthCopies = DepthCopies{}
@@ -134,8 +174,13 @@ priv struct RtRow {
 @repr(C) @derive(Copy)
 priv struct DdsBucket { count: u64, desc: Texture }
 
+// Keep the samples out of the header copied on every texture creation.
+priv fn ref_addr(p: u64, i: u64) -> u64 {
+    p + std.mem.size_of<RtHeader>() + std.mem.size_of<RefSamples>() * i
+}
+
 priv fn target_addr(p: u64, i: u64) -> u64 {
-    p + std.mem.size_of<RtHeader>() + std.mem.size_of<RtRow>() * i
+    ref_addr(p, 2) + std.mem.size_of<RtRow>() * i
 }
 
 priv fn dds_addr(p: u64, i: u64) -> u64 {
@@ -175,6 +220,8 @@ priv extern service D3D {
     @indirect fn dds(fp: u64, device: u64, resource: u64, srv: u64, spec: u64) -> i32
     @indirect fn get_desc(fp: u64, resource: u64, @ptr mut out: [u32])
     @indirect fn copy(fp: u64, ctx: u64, dst: u64, sub: u32, x: u32, y: u32, z: u32, src: u64, index: u32, box: u64)
+    @indirect fn add_ref(fp: u64, resource: u64) -> u32
+    @indirect fn release(fp: u64, resource: u64) -> u32
     fn restore_error(value: u32) = "SetLastError"
 }
 
@@ -284,8 +331,30 @@ priv fn rt_dds(device: u64, out: u64, srv: u64, spec: u64) -> i32 {
     } }
 }
 
-// Original Win64 CopySubresourceRegion. Observe only its arguments, never
-// call GetResource, AddRef or Release to sample a count.
+// The game's GetResource outputs are still owned by the caller here. Check
+// both slots before taking a temporary reference. Balance it immediately
+// regardless of the diagnostic AddRef return. No COM call under RT_LOCK.
+priv fn sample_refs(addr: u64, resource: u64, nonnull: u64) needs { D3D, Win, std.Unsafe } {
+    if resource == 0 || !ref_due(nonnull) { return }
+    let table = load<u64>(resource)
+    let add = if table != 0 { load<u64>(table + 8) } else { 0u64 }
+    let release = if table != 0 { load<u64>(table + 16) } else { 0u64 }
+    let available = add != 0 && release != 0
+    let added = 0u32
+    let released = 0u32
+    if available {
+        added = D3D.add_ref(add, resource)
+        released = D3D.release(release, resource)
+    }
+    Win.lock(slot(RT_LOCK))
+    let s = load<RefSamples>(addr)
+    if available { observe_refs(mut s, added, released) } else { s.skipped += 1 }
+    store(addr, s)
+    Win.unlock(slot(RT_LOCK))
+}
+
+// Only installed for CPU profiles. Number non-null occurrences under the
+// lock, then sample each role independently even when the resources alias.
 @c_fn("ndb_rt_copy")
 priv fn rt_copy(ctx: u64, dst: u64, sub: u32, x: u32, y: u32, z: u32, src: u64, index: u32, box: u64) {
     provide { std.Unsafe } { provide { Win, D3D } {
@@ -297,6 +366,8 @@ priv fn rt_copy(ctx: u64, dst: u64, sub: u32, x: u32, y: u32, z: u32, src: u64, 
         observe_depth(mut d, src, dst)
         store(p, d)
         Win.unlock(slot(RT_LOCK))
+        sample_refs(ref_addr(p, 0), src, d.source)
+        sample_refs(ref_addr(p, 1), dst, d.destination)
         D3D.restore_error(error)
     } }
 }

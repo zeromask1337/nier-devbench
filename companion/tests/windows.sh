@@ -49,7 +49,20 @@ assert doc["totals"]["targets"]["factory_failures"] == doc["totals"]["dds"]["fac
 assert len(doc["dds"]) == 16 and {r["sample_quality"]: r["count"] for r in doc["dds"]}[7] == 2
 assert doc["totals"]["dds"]["known_logical_mib"] == 1.125 and doc["totals"]["dds"]["detail_dropped"] == 1
 assert Path("rt.json").stat().st_size <= 2 * 1024 * 1024
-assert doc["depth_copy"]["copy_calls"] == 1 and doc["depth_copy"]["inferred_unreleased_in_function"] == 2
-assert doc["depth_copy"]["observed_refcounts"] is None and doc["depth_copy"]["net_leak"] is None
+depth = doc["depth_copy"]
+assert doc["schema"] == 2 and depth["copy_calls"] == 259 and depth["same_resource"] == 1
+assert depth["nonnull_source"] == depth["nonnull_destination"] == 257
+assert depth["inferred_get_resource_calls"] == 518 and depth["inferred_unreleased_in_function"] == 514
+assert depth["net_leak"] is None and depth["static_release_calls_in_function"] == 0
+refs = depth["observed_refcounts"]
+assert refs["stride"] == 64 and refs["scope"] == "per_role_diagnostic_returns"
+assert refs["same_object_across_samples"] is None
+for role in (refs["source"], refs["destination"]):
+    assert role["samples"] == 4 and role["skipped"] == 1 and role["pending"] == 0
+assert refs["source"]["inconsistent_pairs"] == 0 and refs["destination"]["inconsistent_pairs"] == 1
+assert refs["source"]["add_ref"] == dict(first=8, last=7, min=5, max=10)
+assert refs["source"]["release"] == dict(first=7, last=6, min=4, max=9)
+assert refs["destination"]["add_ref"] == dict(first=4, last=7, min=0, max=7)
+assert refs["destination"]["release"] == dict(first=3, last=6, min=0, max=6)
 print("Windows RT and DDS callbacks, depth copy and repeated snapshots verified")
 PY

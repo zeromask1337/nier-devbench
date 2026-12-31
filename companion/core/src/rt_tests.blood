@@ -89,3 +89,22 @@ test "RT logical totals flag unknown layouts and overflow without wrapping" {
     observe_depth(mut depth, 6, 9)
     assert depth.calls == 3 && depth.source == 3 && depth.destination == 2 && depth.same == 1
 }
+
+test "depth-copy probes publish raw ULONGs on the first and then each 64th non-null occurrence" {
+    let seen = 0u64
+    for i in 0..260u64 {
+        if ref_due(i) { seen += 1 }
+        assert ref_due(i) == (i == 1 || i == 65 || i == 129 || i == 193 || i == 257)
+        assert seen == ref_scheduled(i)
+    }
+    let s = RefSamples{}
+    observe_refs(mut s, std.u32.MAX, std.u32.MAX - 1)
+    observe_refs(mut s, 0, std.u32.MAX)
+    observe_refs(mut s, 0, 0)
+    observe_refs(mut s, 5, 4)
+    assert s.samples == 4 && s.inconsistent == 2
+    assert s.add_ref.first == std.u32.MAX && s.add_ref.last == 5 && s.add_ref.minimum == 0
+    assert s.release.first == std.u32.MAX - 1 && s.release.last == 4 && s.release.maximum == std.u32.MAX
+    assert ref_addr(0, 0) >= std.mem.size_of<RtHeader>()
+    assert ref_addr(0, 1) + std.mem.size_of<RefSamples>() <= target_addr(0, 0)
+}

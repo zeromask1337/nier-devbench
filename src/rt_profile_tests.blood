@@ -27,6 +27,38 @@ priv const RT_FIXTURE: str = r#"{
             "bind_flags":8,"cpu_access_flags":0,"misc_flags":0,"logical_bytes":8,"logical_mib":0.00000762939453125}]
 }"#
 
+priv fn rt_ref_fixture() -> str {
+    let refs = r#"{"stride":64,"scope":"per_role_diagnostic_returns","same_object_across_samples":null,
+        "source":{"samples":1,"inconsistent_pairs":0,"skipped":0,"pending":0,
+                  "add_ref":{"first":8,"last":8,"min":8,"max":8},"release":{"first":7,"last":7,"min":7,"max":7}},
+        "destination":{"samples":1,"inconsistent_pairs":1,"skipped":0,"pending":0,
+                       "add_ref":{"first":0,"last":0,"min":0,"max":0},"release":{"first":0,"last":0,"min":0,"max":0}}}"#
+    RT_FIXTURE.replace("\"schema\":1", "\"schema\":2").replace("\"observed_refcounts\":null", "\"observed_refcounts\":$refs")
+}
+
+test "RT schema 2 checks per-role COM ranges and cadence and preserves schema 1 evidence" {
+    let snapshot = rt_ref_fixture()
+    validate_rt_snapshot(snapshot)?
+    validate_rt_snapshot(RT_FIXTURE)?
+    for bad in [RT_FIXTURE.replace("\"schema\":1", "\"schema\":2"), snapshot.replace("\"schema\":2", "\"schema\":1"),
+        snapshot.replace("\"stride\":64", "\"stride\":2"), snapshot.replace("\"samples\":1", "\"samples\":0"),
+        snapshot.replace("\"inconsistent_pairs\":1", "\"inconsistent_pairs\":0"),
+        snapshot.replace("\"inconsistent_pairs\":0", "\"inconsistent_pairs\":1"),
+        snapshot.replace("\"first\":8", "\"first\":9"), snapshot.replace("\"min\":8", "\"min\":6"),
+        snapshot.replace("\"max\":8", "\"max\":4294967296"), snapshot.replace("\"pending\":0", "\"pending\":1"),
+        snapshot.replace("\"net_leak\":null", "\"net_leak\":5"), snapshot.replace("across_samples\":null", "across_samples\":true")] {
+        assert (try validate_rt_snapshot(bad)).is_err()
+    }
+    let empty = std.json.Value.parse(r#"{"samples":0,"skipped":1,"pending":1,"inconsistent_pairs":0,
+        "add_ref":null,"release":null}"#)?
+    validate_rt_refs(empty, 65)?
+    assert (try validate_rt_refs(empty, 64)).is_err()
+    let role = std.json.Value.parse(r#"{"samples":3,"skipped":0,"pending":0,"inconsistent_pairs":1,
+        "add_ref":{"first":6,"last":4,"min":4,"max":9},"release":{"first":5,"last":3,"min":3,"max":4294967295}}"#)?
+    validate_rt_refs(role, 129)?
+    assert (try validate_rt_refs(role, 128)).is_err()
+}
+
 test "RT sidecar collection is opt in, bounded and never overwrites a previous export" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/prof")?
@@ -84,19 +116,20 @@ test "native CPU sweep receipt binds the advertised RT snapshot to its unmodifie
         let summary = "$root/summary.json"
         let snapshot = "$root/rt.json"
         let status = fixture_cpu_status().replace("\"profile\":true", "\"profile\":true,\"rt_tracking\":true")
-        let digest = text_digest(RT_FIXTURE)
+        let data = rt_ref_fixture()
+        let digest = text_digest(data)
         let doc = "{\"results\":[],\"profile_only\":true,\"fps_comparable\":false,\"cpu_recording\":$status,\"rt_sha256\":\"$digest\"}"
         fixture_file(summary, doc)?
         fixture_file("$root/cpu.csv", fixture_cpu_segment(1, 1))?
         assert (try record_result(cmd, mut record, summary)).is_err()
-        fixture_file(snapshot, RT_FIXTURE)?
+        fixture_file(snapshot, data)?
         record_result(cmd, mut record, summary)?
         record.output_sha256 = text_digest(summary)
         let id = save_record(record, summary, paths)?
         assert verify_evidence(id, "sweep", .None, .Some("stock"), paths)?.contains("rt.json")
         let stray = record.clone()
         std.sys.Fs.make_dir_all("$root/stray")?
-        fixture_file("$root/stray/rt.json", RT_FIXTURE)?
+        fixture_file("$root/stray/rt.json", data)?
         record_artifact(mut stray, "$root/stray/rt.json")?
         let extra = save_record(stray, summary, paths)?
         assert (try verify_evidence(extra, "sweep", .None, .Some("stock"), paths)).is_err()
@@ -104,7 +137,7 @@ test "native CPU sweep receipt binds the advertised RT snapshot to its unmodifie
         let _ = changed.artifacts.remove(snapshot)
         let missing = save_record(changed, summary, paths)?
         assert (try verify_evidence(missing, "sweep", .None, .Some("stock"), paths)).is_err()
-        fixture_file(snapshot, "$RT_FIXTURE\n")?
+        fixture_file(snapshot, "$data\n")?
         assert (try verify_evidence(id, "sweep", .None, .Some("stock"), paths)).is_err()
         record_artifact(mut changed, snapshot)?
         let changed_id = save_record(changed, summary, paths)?
@@ -117,12 +150,13 @@ test "FX RT sidecar must match the guest digest, local receipt and CPU summary" 
         let t = std.r#test.TempDir.new()?
         defer t.close()?
         let dir = host_realpath(t.path())?
-        let missing = fixture_fx_export(dir, true, .Some(RT_FIXTURE), false)?
+        let data = rt_ref_fixture()
+        let missing = fixture_fx_export(dir, true, .Some(data.clone()), false)?
         assert (try verify_fx_export(missing, .Some("stock"))).is_err()
-        let record = fixture_fx_export(dir, true, .Some(RT_FIXTURE))?
+        let record = fixture_fx_export(dir, true, .Some(data.clone()))?
         verify_fx_export(record, .Some("stock"))?
         let path = "$dir/result/rt.json"
-        fixture_file(path, "$RT_FIXTURE\n")?
+        fixture_file(path, "$data\n")?
         assert (try verify_fx_export(record, .None)).is_err()
         record_artifact(mut record, path)?
         assert (try verify_fx_export(record, .None)).is_err()

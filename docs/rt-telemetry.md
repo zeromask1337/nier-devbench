@@ -23,7 +23,9 @@ the summary and the receipt's artifact digest, including the original guest
 receipt on FX. Older companions omit the flag and need no extra file.
 Changing a snapshot invalidates its evidence.
 
-**Schema 1** covers successfully returned game resources. It cannot count a
+**Schema 2** adds sampled COM return values. Verification also accepts
+schema 1, which has `observed_refcounts: null`. Both versions cover
+successfully returned game resources. The tracker cannot count a
 texture that was created and discarded inside a failing factory. The totals
 are cumulative logical sizes. They exclude driver-specific tiling, pitch,
 alignment and residency. Recreating a texture counts again, so these numbers
@@ -81,16 +83,45 @@ The dimension selects `25bfc5` (1D), `25bee1` (2D) or `25be2a` (3D).
 Only a return of one publishes a texture through the original RDX.
 The companion never retains the objects.
 
-**Depth-copy evidence** counts completed copies, non-null source and
+## Depth-copy observations and inference
+
+`depth_copy` counts completed copies, non-null source and
 destination arguments and equal non-null pointers. In the verified body,
 `25628b` and `25629d` call view slot +38, `GetResource`. Their output slots
 become the destination in RDX and source at caller RSP+30. The function
 has no matching `Release` before returning. Early exits skip both calls.
 `inferred_get_resource_calls` is twice the copy count.
 `inferred_unreleased_in_function` assigns one reference to each non-null
-result under the COM contract. External releases and actual reference
-counts are unknown. Both `observed_refcounts` and `net_leak` are null.
-The tracker never calls `GetResource`, `AddRef` or `Release` as a probe.
+result according to the [GetResource contract](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11view-getresource).
+These fields describe the original game routine and exclude the probes.
+
+After the original copy returns, the profiler samples non-null occurrences
+1, 65, 129 and so on independently for `source` and `destination`. If both
+roles refer to one resource, each probe completes separately. The profiler
+checks both IUnknown methods, calls `AddRef` at vtable offset `0x08`, then
+balances just that temporary reference with `Release` at `0x10`. Both
+calls run outside the tracker lock. The profiler never calls `GetResource`,
+releases a game reference or retains an object pointer.
+
+`observed_refcounts` reports a `stride` of 64 and the following per role.
+
+- `samples` counts completed pairs. `skipped` counts scheduled probes with
+  missing COM methods. `pending` counts probes still in progress at the
+  snapshot. Their sum equals the non-null occurrence count divided by 64
+  and rounded up.
+- `add_ref` and `release` record raw unsigned 32-bit returns, with `first`
+  and `last` in publication order and independent `min` and `max`. Both
+  ranges are null until a pair has completed. Zero is a valid observation.
+- `inconsistent_pairs` counts cases where the `AddRef` return differs from
+  the `Release` return plus one. Other threads can change references between
+  the two calls. A mismatch never triggers an extra release.
+
+Microsoft documents [AddRef](https://learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iunknown-addref)
+and [Release](https://learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iunknown-release)
+return values as diagnostics. A role can refer to different resources over
+time, and external releases are unknown. The snapshot leaves
+`same_object_across_samples` and `net_leak` null. Even rising returns cannot
+establish a net leak.
 
 ## Offline checks
 

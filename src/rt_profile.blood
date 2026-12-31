@@ -49,12 +49,52 @@ priv fn validate_rt_pairs(rows: std.json.Value, count: u64, created: u64, droppe
     if id > count || count - id > dropped { fail bad }
 }
 
+priv fn rt_ref_range(doc: std.json.Value, samples: u64) -> [u64; 4] fails { DevError } {
+    let bad = value_err("Invalid depth-copy COM return range")
+    if samples == 0 {
+        if !doc.is_null() { fail bad }
+        return [0u64; 4]
+    }
+    let first = rt_number(doc, "first")?
+    let last = rt_number(doc, "last")?
+    let low = rt_number(doc, "min")?
+    let high = rt_number(doc, "max")?
+    if high > std.u32.MAX.to_u64() || low > first || first > high || low > last || last > high ||
+        (samples == 1 && first != last) || (samples <= 2 && (low != std.num.min(first, last) ||
+        high != std.num.max(first, last))) { fail bad }
+    [first, last, low, high]
+}
+
+priv fn validate_rt_refs(role: std.json.Value, nonnull: u64) fails { DevError } {
+    let bad = value_err("Invalid depth-copy COM observations")
+    let scheduled = if nonnull == 0 { 0u64 } else { 1 + (nonnull - 1) / 64 }
+    let samples = rt_number(role, "samples")?
+    let skipped = rt_number(role, "skipped")?
+    let pending = rt_number(role, "pending")?
+    let inconsistent = rt_number(role, "inconsistent_pairs")?
+    if samples > scheduled || skipped > scheduled - samples || pending != scheduled - samples - skipped ||
+        inconsistent > samples { fail bad }
+    let added = rt_ref_range(role.get_view("add_ref") ?? fail bad, samples)?
+    let released = rt_ref_range(role.get_view("release") ?? fail bad, samples)?
+    if samples == 0 { return }
+    // The first and last values are paired. The extrema may be from
+    // different calls, but must also differ by one if all pairs matched.
+    let endpoints = std.num.min(samples, 2u64)
+    let mismatches = 0u64
+    for i in 0..endpoints {
+        if added[i] != released[i] + 1 { mismatches += 1 }
+    }
+    if inconsistent < mismatches || inconsistent - mismatches > samples - endpoints ||
+        (inconsistent == 0 && (added[2] != released[2] + 1 || added[3] != released[3] + 1)) { fail bad }
+}
+
 // Validate counts independently of the companion, including bounded losses.
 // Keep the original JSON bytes for both the summary and receipt digests.
 priv fn validate_rt_snapshot(text: str) fails { DevError } {
     let doc = std.json.Value.parse(text) catch { e => fail json_to_dev(e) }
     let bad = value_err("Invalid RT creation snapshot")
-    if rt_number(doc, "schema")? != 1 || rt_number(doc, "setup_success")? > rt_number(doc, "setup_calls")? ||
+    let schema = rt_number(doc, "schema")?
+    if (schema != 1 && schema != 2) || rt_number(doc, "setup_success")? > rt_number(doc, "setup_calls")? ||
         (doc.get_view("scope") ?? fail bad).as_str() != .Some("successful_factories_since_install") { fail bad }
     let totals = doc.get_view("totals") ?? fail bad
     for key in ["targets", "dds"] {
@@ -104,8 +144,16 @@ priv fn validate_rt_snapshot(text: str) fails { DevError } {
         rt_number(depth, "inferred_get_resource_calls")? != 2 * calls ||
         rt_number(depth, "inferred_unreleased_in_function")? != src + dst ||
         rt_number(depth, "static_release_calls_in_function")? != 0 ||
-        !(depth.get_view("observed_refcounts") ?? fail bad).is_null() ||
         !(depth.get_view("net_leak") ?? fail bad).is_null() { fail bad }
+    let refs = depth.get_view("observed_refcounts") ?? fail bad
+    if schema == 1 {
+        if !refs.is_null() { fail bad }
+    } else {
+        if rt_number(refs, "stride")? != 64 || !(refs.get_view("same_object_across_samples") ?? fail bad).is_null() ||
+            (refs.get_view("scope") ?? fail bad).as_str() != .Some("per_role_diagnostic_returns") { fail bad }
+        validate_rt_refs(refs.get_view("source") ?? fail bad, src)?
+        validate_rt_refs(refs.get_view("destination") ?? fail bad, dst)?
+    }
 }
 
 priv fn read_rt_snapshot(file: str) -> str needs { std.sys.Fs } fails { DevError } {
