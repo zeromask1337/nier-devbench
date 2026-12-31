@@ -410,6 +410,10 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
     if opts.vvl || opts.syncval {
         names.push("VK_LAYER_KHRONOS_validation")
         dirs.push("${paths.lab}/validate/vvl")
+        // Request the layer's startup report as well as actionable diagnostics.
+        env.insert("VK_KHRONOS_VALIDATION_DEBUG_ACTION", "VK_DBG_LAYER_ACTION_LOG_MSG")
+        env.insert("VK_KHRONOS_VALIDATION_REPORT_FLAGS", "error,warn,perf,info")
+        env.insert("VK_KHRONOS_VALIDATION_LOG_FILENAME", "$logs/validation.log")
     }
     if opts.syncval {
         env.insert("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")

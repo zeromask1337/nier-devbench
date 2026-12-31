@@ -393,6 +393,9 @@ stages it alongside DXGI. Use `build-nvr --dxvk` for changes to that bridge.
 The host stays separate from the development XInput companion. An explicit
 `--opt NVR_OPT_STATE_FLUSH=0` or `=1` reaches the host for diagnostics.
 Inherited settings are cleared, and the Phase 0 host installs no patches.
+Check the per-session `engine_host` entries in `summary.json` for the
+bridge's initialization status, executable digest, site checks and active
+patch count. A missing entry provides no evidence that the DLL loaded.
 
 Read the [phase timing guide](docs/phase-timing.md) to compare planned work
 with elapsed time, interpret retries and inspect interrupted runs.

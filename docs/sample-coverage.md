@@ -80,11 +80,14 @@ view and the depth view available to the layer.
 ## Validation logs
 
 The `vvl` summary reports `vvl_log_status`. Missing, empty or whitespace-only
-game and Proton logs yield `no_log_data` and omit `vvl_errors`. With usable
+game, Proton and private validation logs yield `no_log_data` and omit `vvl_errors`. With usable
 text, `diagnostics` or `no_diagnostics` accompanies the count of lines
 containing `Validation Error`, `VUID-` or `SYNC-HAZARD`. A count of zero means
 the scan found no matches. It does not establish that the validation layer
-or synchronization validation was active.
+or synchronization validation was active. The runner requests informational
+output in the session's `validation.log`. Check `vvl_activation` for the
+layer's startup report and the list of enabled checks. When those lines are
+absent, treat activation as unconfirmed.
 
 `vvl_examples` keeps up to eight matching lines of at most 4096 bytes each.
 Longer lines still count toward `vvl_errors`. Add `--profile-draws` to
