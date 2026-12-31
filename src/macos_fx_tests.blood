@@ -42,18 +42,24 @@ test "FX AO is limited to stock draw diagnostics and verified against both setti
         let settings = FxAoSettings { original_aa: 0, original_ao: false, width: 2560, height: 1440, aa: 4, enabled: true }
         let json = r#"{"backend":"fx-steamos","profile_only":true,"fps_comparable":false,"results":[],"fx_ao":"#
         json.push(std.json.encode(settings))
+        json.push(r#","diagnostics":[{"build":"stock","profile":{"valid":true,"meta":{"profile_draws":true}}}]"#)
         json.push(",\"phase_timing\":{\"plan\":$workload}}")
         verify_fx_ao(std.json.Value.parse(json)?, .Some(cmd.clone()))?
         assert (try verify_fx_ao(std.json.Value.parse(json)?, .None)).is_err()
         for bad in [json.replace("\"enabled\":true", "\"enabled\":false"), json.replace("1440", "900"),
-                    json.replace("\"fx_ao\":true", "\"fx_ao\":false"), json.replace("fx-steamos", "linux-nvidia")] {
+                    json.replace("\"fx_ao\":true", "\"fx_ao\":false"), json.replace("fx-steamos", "linux-nvidia"),
+                    json.replace("stock", "fx-msaa"), json.replace("\"valid\":true", "\"valid\":false"),
+                    json.replace("\"original_aa\":0", "\"original_aa\":9"), json.replace("diagnostics", "absent")] {
             let doc = std.json.Value.parse(bad)?
             assert (try verify_fx_ao(doc, .Some(cmd.clone()))).is_err()
         }
-        let off = parse_command(line.replace("ao on", "ao off").split(" ").slice(1, args.len() + 1))?
+        let (off_args, _, _) = fx_request(line.replace("ao on", "ao off").split(" "))?
+        let off = parse_command(off_args)?
         let disabled = benchmark_plan(off, Map.new(), paths)?
         assert disabled.fx_ao == .Some(false)
         assert benchmark_workload(disabled)?.contains("\"fx_ao\":false")
+        let off_doc = json.replace("\"enabled\":true", "\"enabled\":false").replace("\"fx_ao\":true", "\"fx_ao\":false")
+        verify_fx_ao(std.json.Value.parse(off_doc)?, .Some(off))?
     }
 }
 

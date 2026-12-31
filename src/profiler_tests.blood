@@ -383,6 +383,7 @@ test "profile keeps the 15 Bloom and three exposure graphics draws together with
 }
 
 test "profile recognizes the half-depth AO lead and both skin filter pairs when AO is optional" {
+    let depth = "7d36af4a7d403cf045d107c16401ce1d83678c72b247a8ef6acfef8e55f80b03"
     let main = "ec66121ba2e038f26530e4d08b5092e183341cebb3cd4eacd422746101a65439"
     let blur = "1a8b62f77edaf12a8d7b06967415d558245a4da247d71d9b5c593cf325872e1a"
     let up = "31c2b4b694a5b7e0ca458d66c5289c3574fe57820fb7a54b9ef748bd53bbe4c6"
@@ -397,11 +398,11 @@ test "profile recognizes the half-depth AO lead and both skin filter pairs when 
         let data = filter_fixture()?
         add_filter(mut data, render_fixture(37), "2952dda34e38a08c")
         let half = ProfileEvent { w: 1280, h: 720, samples: 1, ..render_fixture(9) }
-        add_filter(mut data, ProfileEvent { format: 100, ..half.clone() }, "half-depth")
+        add_filter(mut data, ProfileEvent { format: 100, ..half.clone() }, depth)
         if pair.2 {
             add_filter(mut data, half, main)
             for _ in 0..2u64 { add_filter(mut data, half, blur) }
-            add_filter(mut data, render_fixture(9), up)
+            add_filter(mut data, ProfileEvent { samples: 1, ..render_fixture(9) }, up)
         }
         add_filter(mut data, ProfileEvent { draws: 5, depth_format: 129, samples: 1, ..render_fixture(122) }, mask)
         for _ in 0..2u64 {
@@ -413,10 +414,18 @@ test "profile recognizes the half-depth AO lead and both skin filter pairs when 
         assert times.get(AO)? == (if pair.2 { 5.0 } else { 0.0 })
         let draws = profile.per_frame[0].ao_draws
         if pair.2 {
-            assert draws.len() == 4 && draws[0].fs_sha == main && draws[1].fs_sha == blur && draws[2].fs_sha == blur
-            assert draws[0].width == 1280 && draws[0].height == 720 && draws[0].format == 9
-            assert draws[3].fs_sha == up && draws[3].width == 2560 && draws[3].height == 1440
+            assert draws.len() == 5 && draws[0].fs_sha == depth && draws[1].fs_sha == main
+            assert draws[2].fs_sha == blur && draws[3].fs_sha == blur && draws[4].fs_sha == up
+            for i in 0..draws.len() {
+                assert draws[i].event == i + 2 && draws[i].samples == 1
+                assert draws[i].width == (if i == 4 { 2560 } else { 1280 })
+                assert draws[i].height == (if i == 4 { 1440 } else { 720 })
+                assert draws[i].format == (if i == 0 { 100 } else { 9 })
+            }
         } else { assert draws.is_empty() }
+        let source = profile.dxbc_by_spirv.get(depth)?
+        assert source.name == "saocopyz.pso" && source.stage == "fs" && game_shader("vs", depth) == .Unknown
+        assert source.sha256 == "8ab1eb2a4e362c6c2c88e6fc58808ec3878460180f08a4996fc33b5ca6a4fbdb"
         assert times.get("Other")? == (if pair.2 { 0.0 } else { 1.0 })
         assert times.get(SKIN)? == 7.0 && times.get("R26")? == 1.0
         assert profile.dxbc_by_spirv.get(pair.0)?.name == "filtershadersssssblurh.pso"

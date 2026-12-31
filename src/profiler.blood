@@ -454,6 +454,7 @@ priv fn shader_signature(s: ShaderUse, e: ProfileEvent, previous: str) -> str {
     if s.fs_match is .Some(m) && m == "probe_reader" { return "R26" }
     let sha = stage_string(s.fs_sha)
     match game_shader("fs", sha) {
+        // SaoCopyZ contributes to AO only when leading_filter confirms the chain.
         .SaoMain | .SaoBlur | .SaoUpsample => { return AO },
         .SkinMask | .SkinH | .SkinV => { return SKIN },
         .Bloom | .BloomBlur => { return BLOOM },

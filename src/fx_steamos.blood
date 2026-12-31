@@ -49,13 +49,24 @@ priv fn verify_fx_ao(doc: std.json.Value, command: Option<DevCommand>) fails { D
     }
     let json = (settings ?? fail bad).encode()
     let staged = std.json.decode<FxAoSettings>(json) catch { _ => fail bad }
-    if report_get(doc, "backend", "") != "fx-steamos" || staged.enabled != (mode == .On) ||
+    let rows = doc.get_view("diagnostics") ?? fail bad
+    let results = doc.get_view("results") ?? fail bad
+    if report_get(doc, "backend", "") != "fx-steamos" || staged.enabled != (mode == .On) || staged.original_aa > 4 ||
         staged.width != FRAME_WIDTH || staged.height != FRAME_HEIGHT || staged.aa != 4 ||
         (plan.get_view("fx_ao") ?? fail bad).as_bool() != .Some(staged.enabled) ||
         (plan.get_view("profile_draws") ?? fail bad).as_bool() != .Some(true) ||
         (doc.get_view("profile_only") ?? fail bad).as_bool() != .Some(true) ||
         (doc.get_view("fps_comparable") ?? fail bad).as_bool() != .Some(false) ||
-        (doc.get_view("results") ?? fail bad).len() != 0 { fail bad }
+        !results.is_array() || results.len() != 0 || !rows.is_array() || rows.len() == 0 { fail bad }
+    // A verified settings override can still produce no AO in a given scene.
+    // Only the observed draws and timestamps establish pass activity.
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail bad
+        let profile = row.get_view("profile") ?? fail bad
+        let meta = profile.get_view("meta") ?? fail bad
+        if report_get(row, "build", "") != "stock" || (profile.get_view("valid") ?? fail bad).as_bool() != .Some(true) ||
+            (meta.get_view("profile_draws") ?? fail bad).as_bool() != .Some(true) { fail bad }
+    }
 }
 
 priv fn fx_unit(id: str) -> str fails { DevError } {

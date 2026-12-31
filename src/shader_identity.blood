@@ -12,7 +12,7 @@ pub struct DxbcSource {
 
 @derive(Copy, Eq)
 priv enum GameShader {
-    Unknown, PointLights, SelectCube, SaoMain, SaoBlur, SaoUpsample,
+    Unknown, PointLights, SelectCube, SaoCopyZ, SaoMain, SaoBlur, SaoUpsample,
     SkinMask, SkinH, SkinV, CopyTex, Downsample, Bloom, BloomBlur, Sprite,
 }
 
@@ -29,6 +29,7 @@ priv fn game_shader(stage: str, sha: view str) -> GameShader {
     }
     if stage != "fs" { return .Unknown }
     match sha {
+        "7d36af4a7d403cf045d107c16401ce1d83678c72b247a8ef6acfef8e55f80b03" => .SaoCopyZ,
         "ec66121ba2e038f26530e4d08b5092e183341cebb3cd4eacd422746101a65439" => .SaoMain,
         "1a8b62f77edaf12a8d7b06967415d558245a4da247d71d9b5c593cf325872e1a" => .SaoBlur,
         "31c2b4b694a5b7e0ca458d66c5289c3574fe57820fb7a54b9ef748bd53bbe4c6" => .SaoUpsample,
@@ -53,6 +54,7 @@ priv fn dxbc_source(program: GameShader) -> Option<DxbcSource> {
     let (name, sha256) = match program {
         .PointLights => ("tilebasedfowardplus.cso", "5862dfdcc924b382795d200f6213bfae41bf2b6b822690c59e020c3147105055"),
         .SelectCube => ("SelectCubeTex.cso", "4db61d568a98bea7ffbc61690cb8be504687bcc22d78d475ceb6d6e3f98ef998"),
+        .SaoCopyZ => ("saocopyz.pso", "8ab1eb2a4e362c6c2c88e6fc58808ec3878460180f08a4996fc33b5ca6a4fbdb"),
         .SaoMain => ("saomain.pso", "eb8c4edd220c07bd23dc07a54150a4a525932db0041a6c4f994aefa68f55cead"),
         .SaoBlur => ("saoblur.pso", "accc9a7eee96b53e2ae8456220b58fbdc2ace5fa08a5be8d90c92972043b7bd0"),
         .SaoUpsample => ("saoupsampling.pso", "699e1af833d0e371933f2a7afa00247c0b360fbe42017fb8dadf07f41c114c98"),
