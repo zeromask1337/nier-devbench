@@ -7,6 +7,15 @@ priv struct SpirvReplay {
     hashes: Vec<str>
 }
 
+priv fn check_replay_output(selection: SpirvReplay, output: str) fails { DevError } {
+    let lines = output.split("\n")
+    for hash in selection.hashes {
+        if !lines.contains("PASS SPIR-V replay $hash") {
+            fail runtime_err("Missing SPIR-V replay evidence for $hash")
+        }
+    }
+}
+
 priv fn parse_spirv_replay(spec: str, state_root: str) -> SpirvReplay fails { DevError } {
     if spec.len() > 32 + 8 * 65 { fail value_err("Expected at most eight SPIR-V captures") }
     let parts = spec.split("/")

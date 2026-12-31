@@ -123,6 +123,9 @@ def alive(group):
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # A denied probe cannot establish exit. Keep checking membership.
+        return True
 
 
 def stop_child(proc):
@@ -145,17 +148,35 @@ class Machine:
         self.ssh = [*SSH, "-S", self.control, "-o", "BatchMode=yes", "-o", "ProxyCommand=false"]
         self.vm = self.master = self.remote = None
         self.groups = set()
+        self.members = {}
 
     def capture_groups(self):
-        # sshpass creates a separate session for ssh. Remember its PGID
-        # too in case the control socket disappears during authentication.
+        # sshpass creates a separate session for SSH. Authentication retries
+        # can leave short-lived leaders whose numeric PGIDs are later reused.
+        # A leaderless group is ours only while a known member survives.
         parents = {child.pid for child in (self.vm, self.master) if child and child.poll() is None}
-        if not parents:
-            return
-        for line in output("/bin/ps", "-axo", "pid=,ppid=,pgid=").splitlines():
-            pid, parent, group = map(int, line.split())
-            if (pid == self.vm.pid or parent in parents) and pid == group:
-                self.groups.add(group)
+        members, children, leaders = {}, set(), {}
+        saw_controller = False
+        for line in output("/bin/ps", "-axo", "pid=,ppid=,pgid=,uid=,lstart=").splitlines():
+            pid, parent, group, uid, started = line.split(None, 4)
+            pid, parent, group = int(pid), int(parent), int(group)
+            saw_controller |= pid == os.getpid()
+            identity = (pid, uid, started.strip())
+            members.setdefault(group, set()).add(identity)
+            if pid == group:
+                leaders[group] = identity
+                if parent in parents or (pid == self.vm.pid and pid in parents):
+                    children.add(group)
+        if not saw_controller:
+            raise ValueError("Incomplete process snapshot")
+        for group, known in self.members.items():
+            if group in leaders:
+                if leaders[group] in known:
+                    children.add(group)
+            elif group in members and not known.isdisjoint(members[group]):
+                children.add(group)
+        self.groups = children
+        self.members = {g: members[g] for g in children}
 
     def start(self, disk):
         with socket.socket() as tunnel, socket.socket() as ssh:
@@ -174,7 +195,6 @@ class Machine:
         self.vm = sp.Popen([VM, "--disk", disk, "--disk", f"{LAYER}:ro", *FLAGS,
                             "--ssh-port", port, "--share", self.share, "--log", self.log],
                            start_new_session=True, stdin=NULL, stdout=NULL, stderr=NULL)
-        self.groups.add(self.vm.pid)
         deadline = time.monotonic() + 100
         while time.monotonic() < deadline:
             check_running()
@@ -237,15 +257,17 @@ class Machine:
     def close(self):
         if self.vm is None:
             return
-        # A failed process snapshot or SSH shutdown must not skip the
-        # remaining signals, waits or clone removal. Fail the run afterwards.
+        # Keep reaping owned children after an error, but never use a stale
+        # process-group snapshot to send a signal.
         errors = []
 
         def attempt(operation, *args):
             try:
                 operation(*args)
+                return True
             except (OSError, sp.SubprocessError, ValueError) as error:
                 errors.append(type(error).__name__)
+                return False
 
         def wait_vm():
             try:
@@ -260,20 +282,28 @@ class Machine:
             wait_vm()
         attempt(stop_child, self.remote)
         attempt(stop_child, self.master)
+        denied = set()
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            attempt(self.capture_groups)
-            for group in self.groups:
+            verified = self.groups if attempt(self.capture_groups) else set()
+            if self.vm.pid not in verified and self.vm.poll() is None:
+                attempt(self.vm.send_signal, sig)
+            for group in verified:
                 try:
                     os.killpg(group, sig)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    denied.add(group)
                 except OSError as error:
                     errors.append(type(error).__name__)
             if sig == signal.SIGTERM:
                 wait_vm()
         self.vm.wait(timeout=3)
         for _ in range(12):
-            if not any(map(alive, self.groups)):
+            # A group can finish exiting while a signal is in flight. A
+            # denied signal requires independent confirmation from ps.
+            attempt(self.capture_groups)
+            if denied.isdisjoint(self.groups) and not any(map(alive, self.groups)):
                 break
             time.sleep(.25)
         else:
@@ -308,7 +338,13 @@ def main(out, bundle, args):
             machine.start(disk)
             receipt, telemetry = machine.benchmark()
         finally:
-            machine.close()
+            failure = sys.exc_info()[1]
+            try:
+                machine.close()
+            except (OSError, sp.SubprocessError, RuntimeError) as cleanup:
+                if isinstance(failure, RuntimeError) and str(failure).startswith("FX guest failed ("):
+                    raise RuntimeError(f"{failure}. FX teardown failed ({type(cleanup).__name__})") from cleanup
+                raise
         check_running()
         require(source == fingerprint(SOURCE), "Source disk metadata changed")
         require(not machine.control.exists() and not any(log_events(machine.log).values()), "SSH or VM log check failed")
@@ -320,7 +356,9 @@ def main(out, bundle, args):
             for item in folder.iterdir():
                 regular(item)
                 require(item.name in (receipt + ".json", receipt + ".out") if directory == "guest"
-                        else item.name == "summary.json" or item.suffix == ".png", "Unexpected guest artifact")
+                        else item.name == "summary.json" or item.suffix == ".png"
+                        or (item.name == "cpu.csv" and "--cpu-slices" in args
+                            and item.stat().st_size <= 64 * 1024 * 1024), "Unexpected guest artifact")
                 shutil.copyfile(item, out / directory / item.name)
         (out / "host-telemetry.json").write_bytes(telemetry)
     require(not tmp.exists(), "FX clone cleanup failed")
@@ -335,4 +373,7 @@ if __name__ == "__main__":
     except RuntimeError as error:
         sys.exit(str(error))
     except Exception as error:
-        sys.exit(f"FX transport failed ({type(error).__name__})")
+        # Keep guest arguments and paths out of diagnostics.
+        import traceback
+        lines = [str(f.lineno) for f in traceback.extract_tb(error.__traceback__) if f.filename == __file__]
+        sys.exit(f"FX transport failed ({type(error).__name__} at {','.join(lines)})")

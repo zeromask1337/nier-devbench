@@ -101,6 +101,13 @@ priv enum AnalysisCommand {
         @cli.Command(positional: true, allow_non_letter_hyphens: true) start_mono_ns: i64
         @cli.Command(positional: true, allow_non_letter_hyphens: true) end_mono_ns: i64
     }
+    /// Summarize companion CPU tick durations and simulation counters
+    Cpu {
+        @cli.Command(positional: true) path: str
+        @cli.Command(default: "8.333") budget_ms: f64
+        @cli.Command(default: "1", help: "Read this many files, starting with PATH then PATH.1, PATH.2, ...") segments: u64
+        @cli.Command(help: "Write a new Chrome JSON trace for Perfetto") trace: Option<str>
+    }
     /// Find missed frame budgets and export bounded context to Perfetto
     Timeline {
         @cli.Command(positional: true) prof_dir: str
@@ -142,6 +149,12 @@ priv enum DevCommand {
     }
     /// Inspect current companion state
     State
+    /// Inspect CPU counters, subsystem timings and recorder health
+    CpuStatus
+    /// Resume recording to the configured CPU log
+    CpuStart
+    /// Pause CPU recording and drain queued rows
+    CpuStop
     /// Inspect or control the gameplay camera
     Camera(CameraCommand)
     /// Manage the isolated game session
@@ -149,6 +162,12 @@ priv enum DevCommand {
         @cli.Command(positional: true) action: SessionAction
         @cli.Command(default: "live-v31") build: str
         profile: bool
+        @cli.Command(help: "Time gameplay subsystems and record prof/cpu.csv") cpu_profile: bool
+        @cli.Command(help: "Profile and record measured subsystem start offsets") cpu_slices: bool
+        @cli.Command(help: "Stage stable Linux Proton with the optional AMD DLL from the installed Steam experimental package")
+        proton_amd_contrib: bool
+        @cli.Command(help: "Rotate the CPU log after 128 to 80000 rows per file") cpu_segment_rows: Option<u64>
+        @cli.Command(help: "Record prof/cpu.csv with the normal two hooks") cpu_log: bool
         capture: bool
         vvl: bool
         keep_steam: bool
@@ -161,6 +180,10 @@ priv enum DevCommand {
         build: str
         run: BenchmarkArgs
         timing: TimingArgs
+        @cli.Command(help: "Include CPU recording and subsystem offsets with --profile-only") cpu_slices: bool
+        @cli.Command(help: "Stage stable Linux Proton with the optional AMD DLL from the installed Steam experimental package")
+        proton_amd_contrib: bool
+        @cli.Command(help: "Rotate the CPU log after 128 to 80000 rows per file") cpu_segment_rows: Option<u64>
         @cli.Command(help: "Collect guarded GPU bursts without FPS windows. Diagnostics cannot be compared as FPS.") profile_only: bool
         profile: bool
         profile_draws: bool
@@ -216,6 +239,7 @@ priv enum DevCommand {
     TestNvr {
         src: str
         @cli.Command(help: "Also run synthetic Vulkan GPU tests") gpu: bool
+        @cli.Command(help: "Require --gpu to run on the NVIDIA device reported by NVML") require_nvidia: bool
         @cli.Command(help: "Rebuild DXVK and test its patched sources") dxvk: bool
         @cli.Command(value_name: "SESSION/SHA256[,SHA256...]", help: "Replay up to eight pinned private SPIR-V captures")
         spirv_replay: Option<str>
@@ -314,6 +338,23 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
         }
     }
     let cmd = cli.parse<DevCommand>(tokens)?
+    match cmd {
+        .Session { proton_amd_contrib: true, action, .. } if !(action is .Start) =>
+            fail value_err("Select the Proton AMD component at session start"),
+        .Sweep { proton_amd_contrib: true, profile_only: false, .. } =>
+            fail value_err("The supplemental Proton DLL requires a diagnostic --profile-only sweep"),
+        .Session { cpu_segment_rows: .Some(rows), action, cpu_profile, cpu_log, cpu_slices, .. } => {
+            if !(action is .Start) || !(cpu_profile || cpu_log || cpu_slices) {
+                fail value_err("CPU segment size requires a recording session start")
+            }
+            check_segment_size(rows)?
+        },
+        .Sweep { cpu_segment_rows: .Some(rows), cpu_slices, .. } => {
+            if !cpu_slices { fail value_err("CPU segment size requires --cpu-slices") }
+            check_segment_size(rows)?
+        },
+        _ => (),
+    }
     if cmd is .TestNvr { spirv_replay: .Some(spec), .. } {
         let _ = parse_spirv_replay(spec, "")?
     }
@@ -336,8 +377,11 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
             }
         },
         .Camera(.Set { fov: .Some(fov), .. }) if !is_finite_f64(fov) => fail value_err("Expected a finite FOV"),
+        .TestNvr { require_nvidia: true, gpu: false, .. } => fail value_err("--require-nvidia requires --gpu"),
         .BuildNvr { dxvk, dxvk_cache, .. } | .TestNvr { dxvk, dxvk_cache, .. } =>
             validate_dxvk_cache(dxvk, dxvk_cache)?,
+        .Sweep { cpu_slices: true, profile_only: false, .. } =>
+            fail value_err("CPU slices require --profile-only to keep instrumented runs out of FPS comparisons"),
         .Sweep { timing, warmup, .. } | .Abba { timing, warmup, .. } => {
             check_duration(timing.seconds)?
             if !is_finite_f64(warmup) || warmup < 0.0 || warmup * 1.0e9 >= std.i64.MAX.to_f64() {
@@ -345,6 +389,9 @@ priv fn parse_command(args: Vec<str>) -> DevCommand fails { cli.Usage, DevError 
             }
             for mode in timing.motion.split(",") { check_motion(mode)? }
         },
+        .Analyze(.Cpu { budget_ms, segments, .. }) => check_cpu_options(budget_ms, segments)?,
+        .Session { action, cpu_profile, cpu_log, cpu_slices, .. } if !(action is .Start) && (cpu_profile || cpu_log || cpu_slices) =>
+            fail value_err("CPU recording options require session start"),
         .Analyze(.Profile { require_layout, require_fs, require_color_extent, .. }) => {
             let _ = profile_target(require_layout, require_fs, require_color_extent)?
         },
@@ -454,6 +501,7 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str, backend: Backend = 
             w.end_object()
             w.finish()
         },
+        .Cpu { path, budget_ms, trace, segments } => analyze_cpu(path, budget_ms, trace, segments)?,
         .Timeline { prof_dir, pid, summary, tag, fps, before, after, trace } =>
             analyze_timeline(prof_dir, pid, summary, tag, fps, before, after, trace)?,
         .Discover { src, profiles, prof_dir } => {
@@ -524,7 +572,8 @@ priv fn camera_command(client: CompanionClient, cmd: CameraCommand) -> std.json.
     }
 }
 
-priv fn warp_location(client: CompanionClient, spec: LocationSpec, pos: Option<Vec3> = .None)
+priv fn warp_location(client: CompanionClient, spec: LocationSpec, pos: Option<Vec3> = .None,
+    timeout_s: f64 = 35.0)
     -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let phase = spec.phase_group.is_some() && spec.subphase.is_some()
     if !phase && spec.transporter_id == .None { fail value_err("${spec.id} has no catalog phase or transporter") }
@@ -534,12 +583,12 @@ priv fn warp_location(client: CompanionClient, spec: LocationSpec, pos: Option<V
     let dest = if pos.is_some() { pos } else { spec.player_pos }
     if spec.transporter_id != .None {
         if !same && spec.phase_group is .Some(group) && spec.subphase is .Some(sub) {
-            let _ = client.warp(group, sub)?
+            let _ = client.warp(group, sub, .None, .None, timeout_s)?
         }
-        return client.warp_to(.None, .None, dest, spec.transporter_id)?
+        return client.warp_to(.None, .None, dest, spec.transporter_id, timeout_s)?
     }
-    if same && ipc_truth(cur.get("in_gameplay") ?? .Null) { return cur }
-    client.warp_to(spec.phase_group, spec.subphase, dest)?
+    if same && destination_ready(cur, spec.phase_group, spec.subphase) { return cur }
+    client.warp_to(spec.phase_group, spec.subphase, dest, .None, timeout_s)?
 }
 
 priv fn capture_png(layer_ctl: ProfilerControl, path: str)
@@ -670,6 +719,9 @@ priv struct BenchmarkPlan {
     profile: bool = false
     profile_draws: bool = false
     profile_only: bool = false
+    cpu_slices: bool = false
+    cpu_segment_rows: Option<u64> = .None
+    proton_amd_contrib: bool = false
     capture: bool = false
     capture_once: bool = false
     warmup: f64 = 0.0
@@ -724,6 +776,9 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     w.field_u64("location_visits", visits)
     w.field_u64("timing_windows", windows)
     w.field_bool("profile_only", plan.profile_only)
+    if plan.proton_amd_contrib { w.field_bool("proton_amd_contrib", true) }
+    if plan.cpu_slices { w.field_bool("cpu_slices", true) }
+    if plan.cpu_segment_rows is .Some(size) { w.field_u64("cpu_segment_rows", size) }
     if plan.profile_only { w.field_bool("fps_comparable", false) }
     w.field_u64("profile_bursts", if plan.profile { scenarios } else { 0 })
     w.field_bool("profile_draws", plan.profile_draws)
@@ -775,6 +830,9 @@ priv struct RunSummary {
     phase_timing: PhaseTiming = PhaseTiming {}
     profile_only: bool = false
     @std.Json(omit_empty) fps_comparable: Option<bool> = .None
+    @std.Json(omit_empty) proton_amd_sha256: Option<str> = .None
+    @std.Json(omit_empty) cpu_recording: Option<std.json.Value> = .None
+    @std.Json(omit_empty) cpu_segment_sha256: Vec<str> = []
     @std.Json(omit_empty) diagnostics: Vec<DiagnosticRow> = []
     gpu_guard: Vec<GateEvidence> = []
     integrity: Vec<IntegrityCheck> = []
@@ -806,20 +864,44 @@ priv fn prepare_camera(client: CompanionClient, spec: LocationSpec, settle_frame
     let target = spec.camera_target ?? fail value_err("Missing camera target")
     let up = spec.camera_up ?? fail value_err("Missing camera up")
     let _ = client.camera_set(eye, target, up, spec.camera_fov)?
-    let _ = client.wait_ready(30.0, settle_frames)?
+    let _ = client.wait_ready(30.0, settle_frames, .Some(spec.clone()))?
+}
+
+// Use the state already read at the start of preparation. Do not retry
+// a failed mutation or wait for the companion's arrival guard to expire.
+priv fn pin_failure(move e: DevError, spec: LocationSpec, state: std.json.Value) -> DevError {
+    if e != runtime_err("stabilize: arrival pending") { return e }
+    let group = (state.get("phase_group") ?? .Null).as_i64()
+    let name = (state.get("subphase") ?? .Null).as_str()
+    let detail = if spec.transporter_id != .None { "after travel" }
+        else if group.is_none() || name.is_none() { "without phase data" }
+        else if group != spec.phase_group || name != spec.subphase { "after phase mismatch" }
+        else { "after phase match" }
+    let message = "stabilize: arrival pending $detail at ${spec.id}"
+    if detail == "after phase mismatch" { message.push(observed_phase(state)) }
+    runtime_err(message)
 }
 
 priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: bool) -> Stabilization
     needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let pos = spec.player_pos ?? fail value_err("Missing player position")
     let state = client.state()?
+    if !destination_ready(state, spec.phase_group, spec.subphase) {
+        if destination_ready(state, .None, .None) {
+            fail runtime_err("Expected destination phase at ${spec.id}${observed_phase(state)}")
+        }
+        fail runtime_err("Expected stable gameplay at ${spec.id} before preparing the player")
+    }
     let cur = location_vector(state, "player_pos") ?? .None
     if cur.is_none() || vec3_dist(cur ?? pos, pos) > 0.75 {
         let _ = client.teleport(pos.x, pos.y, pos.z, spec.player_rot_y)?
     }
     prepare_camera(client, spec, 12)?
     if stabilize && spec.stabilize {
-        return stabilization_reply(stabilize_if_supported(client, true, true, true, spec.player_pos, spec.player_rot_y)?)
+        let reply = stabilize_if_supported(client, true, true, true, spec.player_pos, spec.player_rot_y) catch {
+            e => fail pin_failure(move e, spec, state),
+        }
+        return stabilization_reply(reply)
     }
     Stabilization {}
 }
@@ -894,11 +976,17 @@ priv fn session_device(session: SessionInfo) -> GpuDevice needs { std.sys.Fs } f
     device
 }
 
-priv fn prepare_location(client: CompanionClient, spec: LocationSpec)
+// A cold translated scene can still be loading at the normal 35-second
+// deadline on FX. Allow longer travel there, without resending the warp.
+priv fn travel_timeout(backend: str) -> f64 {
+    if backend == "fx-steamos" { 90.0 } else { 35.0 }
+}
+
+priv fn prepare_location(client: CompanionClient, spec: LocationSpec, backend: str)
     needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let _ = try client.try_stabilize(false)
     let _ = client.camera_unlock()?
-    let _ = warp_location(client, spec)?
+    let _ = warp_location(client, spec, .None, travel_timeout(backend))?
 }
 
 priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: BenchmarkPlan,
@@ -908,7 +996,7 @@ priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: B
     for id in plan.locations {
         let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
         summary.phase_timing.checkpoint(plan.out, "warp $id")?
-        summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec)? }?
+        summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec, summary.identity.backend)? }?
         if needs_warmup {
             summary.phase_timing.checkpoint(plan.out, "warmup $id")?
             let _ = summary.phase_timing.during("settle", id) { => prepare_sample(ctx.client, spec, ctx.stabilize)? }?
@@ -957,7 +1045,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
     } else {
         for id in plan.locations {
             let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
-            summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec)? }?
+            summary.phase_timing.during("warp", id) { => prepare_location(ctx.client, spec, summary.identity.backend)? }?
             summary.phase_timing.during("settle", id) { => prepare_camera(ctx.client, spec, 6)? }?
             summary.phase_timing.checkpoint(plan.out, "sample $id")?
             let (stats, cpu, scene) = measure_window(ctx.client, ctx.ctl, "still", plan.seconds, ctx.game_pid,
@@ -976,6 +1064,16 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
             }
             summary.results.push(move row)
         }
+    }
+    if plan.cpu_slices {
+        let status = ctx.client.cpu_stop()?
+        let target = "${plan.out}/cpu.csv"
+        let source = "${session.prof_dir}/cpu.csv"
+        let bytes = collect_cpu_segments(source, status, plan.cpu_segment_rows, mut summary.cpu_segment_sha256)?
+        let fd = std.sys.Fs.open(target, .CreateNew) catch { e => fail io_to_dev(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes) catch { e => fail io_to_dev(e) }
+        summary.cpu_recording = .Some(move status)
     }
     for i in first..summary.results.len() {
         if scene_warning(summary.results[i]) is .Some(warning) { std.sys.Stdio.eprintln(warning) }
@@ -1097,7 +1195,8 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 let build = plan.builds[idx]
                 let options = if idx < plan.arm_options.len() { plan.arm_options[idx].clone() } else { Map.new() }
                 let arm: Option<str> = if idx < plan.arm_tags.len() { .Some(plan.arm_tags[idx].clone()) } else { .None }
-                let opts = StartOptions { profile: true, capture: plan.capture, vvl: plan.command == "vvl",
+                let opts = StartOptions { profile: true, proton_amd_contrib: plan.proton_amd_contrib,
+                    cpu_slices: plan.cpu_slices, cpu_segment_rows: plan.cpu_segment_rows, capture: plan.capture, vvl: plan.command == "vvl",
                     keep_steam: true, options }
                 let earliest = if reserved.is_some() { std.sys.Clock.now().to_i64() } else { 0i64 }
                 let first = summary.results.len()
@@ -1106,6 +1205,10 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                     { mut m => start(mut m, build, opts) })?
                 summary.phase_timing.begin("collection", session.id)
                 let collected = try {
+                    if plan.proton_amd_contrib {
+                        let hash = session.proton_amd_sha256 ?? fail runtime_err("Missing staged Proton component digest")
+                        summary.proton_amd_sha256 = .Some(hash.clone())
+                    }
                     summary.phase_timing.checkpoint(plan.out, "collection ${session.id}")?
                     collect(session, arm, timing, mut summary)?
                 }
@@ -1188,7 +1291,13 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         if catalog.get_view(id) is .Some(spec) { plan.catalog_combat_free.insert(id.clone(), spec.combat_free) }
     }
     if cmd is .Discover { src, .. } { plan.discover_src = expand_home(src, paths.home) }
-    if cmd is .Sweep { profile_only, .. } { plan.profile_only = profile_only }
+    if cmd is .Sweep { profile_only, cpu_slices, cpu_segment_rows, proton_amd_contrib, .. } {
+        if proton_amd_contrib && paths.backend != .Nvidia { fail value_err("The Proton AMD component requires the Linux NVIDIA backend") }
+        plan.proton_amd_contrib = proton_amd_contrib
+        plan.profile_only = profile_only
+        plan.cpu_slices = cpu_slices
+        plan.cpu_segment_rows = cpu_segment_rows
+    }
     if cmd is .Abba { pairs, a, b, opt_a, opt_b, .. } {
         plan.repeats = pairs
         plan.arm_tags = ["a", "b", "b", "a"]
@@ -1278,13 +1387,16 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
     match cmd {
         .Fx => fail value_err("Expected fx sweep or fx abba"),
         .State => cli_client()?.state()?.encode(),
+        .CpuStatus => cli_client()?.cpu_status()?.encode(),
+        .CpuStart => cli_client()?.cpu_start()?.encode(),
+        .CpuStop => cli_client()?.cpu_stop()?.encode(),
         .Camera(action) => camera_command(cli_client()?, action)?.encode(),
         .Warp { location, pos } => warp_location(cli_client()?, get_location(location)?, pos)?.encode(),
-        .Session { action, build, profile, capture, vvl, opt, keep_steam } => {
+        .Session { action, build, profile, cpu_profile, cpu_log, cpu_slices, cpu_segment_rows, proton_amd_contrib, capture, vvl, opt, keep_steam } => {
             let manager = SessionManager { paths: cli_paths(SessionRuntime.backend()) }
             let options = parse_opt_map(opt)?
             match action {
-                .Start => std.json.encode(manager.start(build, StartOptions { profile, capture, vvl, options, keep_steam,
+                .Start => std.json.encode(manager.start(build, StartOptions { profile, cpu_profile, cpu_log, cpu_slices, cpu_segment_rows, proton_amd_contrib, capture, vvl, options, keep_steam,
                     ipc_port: launch_port(manager.paths.backend)? })?),
                 .Stop => std.json.encode(manager.stop(keep_steam)?),
                 .Status => std.json.encode(manager.status()?),
@@ -1319,11 +1431,18 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             paths.expected_source = expected_source.clone()
             build_nvr_cached(src, tag, dxvk, paths, NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
         },
-        .TestNvr { src, gpu, dxvk, spirv_replay, dxvk_cache, no_ccache } => {
+        .TestNvr { src, gpu, require_nvidia, dxvk, spirv_replay, dxvk_cache, no_ccache } => {
+            let device = if require_nvidia { nvidia_test_device()? } else { "" }
             let paths = cli_paths(SessionRuntime.backend())
             paths.expected_source = expected_source.clone()
-            test_nvr_cached(src, paths, TestOptions { gpu, dxvk, spirv_replay: spirv_replay.clone() },
+            let output = test_nvr_cached(src, paths, TestOptions { gpu, dxvk, spirv_replay: spirv_replay.clone() },
                 NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
+            if require_nvidia {
+                let proof = "$device\n$output"
+                check_nvidia_output(proof)?
+                return proof
+            }
+            output
         },
         .Verify { id, command, src, build } => verify_evidence(id, command, src, build, cli_paths(SessionRuntime.backend()))?,
         .History { query } => history(query, cli_paths(SessionRuntime.backend()))?,

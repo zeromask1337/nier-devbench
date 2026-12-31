@@ -1,0 +1,622 @@
+namespace devbench
+
+priv const CPU_HEADER: str = "tick,qpc_us,tid,scene_us,gameplay_us,layout_us,pre_cb_us,hap_ms,combat_us,beh1_us,beh2_us,obj_col_us,world_col_us,beh3_us,beh4_us,camera_us,beh5_us,vfx_us,entities,enemies,npcs,sim_veto"
+priv const CPU_NAMES: [str; 14] = [
+    "scene_tick", "gameplay_tick", "layout_stream", "pre_callbacks_hap", "combat_hit", "behavior_p1",
+    "behavior_p2", "obj_collision", "world_collision", "behavior_p3", "behavior_p4", "camera", "behavior_p5", "vfx_update",
+]
+priv const CPU_MAX_ROWS: u64 = 250000
+priv const CPU_SLICE_SUFFIX: str = ",enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offset_us,beh1_offset_us,beh2_offset_us,obj_col_offset_us,world_col_offset_us,beh3_offset_us,beh4_offset_us,camera_offset_us,beh5_offset_us,vfx_offset_us"
+
+@derive(std.Json)
+priv struct CpuCounters {
+    tick: u64
+    qpc_us: u64
+    scene_us: u64
+    tid: u64
+    hap_ms: f64
+    entities: u64
+    enemies: u64
+    npcs: u64
+    sim_veto: u64
+    @std.Json(omit_empty) enemy_stop_flag: Option<bool> = .None
+}
+
+priv struct CpuTick {
+    data: CpuCounters
+    us: [u64; 14] = [0u64; 14]
+    offsets: [u64; 13] = [std.u64.MAX; 13]
+}
+
+priv fn check_cpu_options(ms: f64, segments: u64) fails { DevError } {
+    if segments == 0 || segments > 4096 { fail value_err("Expected 1 to 4096 CPU files") }
+    if !is_finite_f64(ms) || ms <= 0.0 { fail value_err("Expected a positive finite CPU budget in milliseconds") }
+}
+
+priv fn cpu_tick(line: view str, slices: bool = false) -> CpuTick fails { DevError } {
+    if line.contains("\"") { fail value_err("Expected unquoted CPU fields") }
+    let count = if slices { 36u64 } else { 22u64 }
+    let fields = csv_cells(line, count)
+    if fields.len() != count { fail value_err("Expected $count CPU fields") }
+    let n = [0u64; 22]
+    for i in 0..n.len() {
+        let field: view str = fields[i]
+        if field.is_empty() { fail value_err("Empty CPU field") }
+        if i == 7 { continue }
+        n[i] = profile_uint(field)?
+    }
+    let hap = profile_float(fields[7])?
+    if hap < 0.0 || hap > 3.4028235e38 || n[2] == 0 || n[2] > std.u32.MAX.to_u64() ||
+        n[18] > std.u32.MAX.to_u64() || n[19] > 256 || n[20] > 256 || n[21] > std.u32.MAX.to_u64() {
+        fail value_err("CPU counter outside engine range")
+    }
+    let row = CpuTick { data: CpuCounters { tick: n[0], qpc_us: n[1], scene_us: n[3], tid: n[2], hap_ms: hap,
+        entities: n[18], enemies: n[19], npcs: n[20], sim_veto: n[21] } }
+    for i in 0..row.us.len() {
+        row.us[i] = n[if i < 4 { i + 3 } else { i + 4 }]
+        if row.us[i] > n[3] { fail value_err("Subsystem exceeds inclusive scene duration") }
+    }
+    if slices {
+        if fields[22] != "0" && fields[22] != "1" { fail value_err("Invalid enemy stop flag") }
+        row.data.enemy_stop_flag = .Some(fields[22] == "1")
+        for i in 0..row.offsets.len() {
+            let field: view str = fields[23 + i]
+            // Blank marks repeated calls. A per-tick total cannot locate each call.
+            let duration = row.us[i + 1]
+            if field.is_empty() && duration > 0 { continue }
+            if field.is_empty() { fail value_err("Missing CPU offset") }
+            let offset = profile_uint(field)?
+            // Both the offset and duration round independently to microseconds.
+            if offset > n[3] || (duration == 0 && offset != 0) ||
+               (duration > 0 && duration - 1 > n[3] - offset) {
+                fail value_err("CPU interval outside scene")
+            }
+            row.offsets[i] = offset
+        }
+    }
+    if n[3] == 0 { fail value_err("Expected a positive scene duration") }
+    row
+}
+
+priv fn cpu_rows(source: str) -> Vec<CpuTick> fails { DevError } {
+    if source.is_empty() { fail value_err("Empty CPU log") }
+    let bytes: [u8] = source
+    let at = 0u64
+    let header = std.bytes.next_line(bytes, mut at)
+    let slices = source[..header] == "$CPU_HEADER$CPU_SLICE_SUFFIX"
+    if !slices && source[..header] != CPU_HEADER { fail value_err("Expected companion CPU CSV header") }
+    let rows = Vec.new<CpuTick>()
+    while at < bytes.len() {
+        if rows.len() == CPU_MAX_ROWS { fail value_err("CPU log exceeds $CPU_MAX_ROWS ticks") }
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if end - start > 16384 { fail value_err("CPU CSV record exceeds 16 KiB") }
+        let row = cpu_tick(source[start..end], slices) catch { e => fail value_err("CPU row ${rows.len() + 2}: ${e.message}") }
+        if !rows.is_empty() {
+            let prev: view CpuCounters = rows[rows.len() - 1].data
+            if row.data.tick <= prev.tick || row.data.qpc_us <= prev.qpc_us {
+                fail value_err("CPU tick and QPC must increase")
+            }
+        }
+        rows.push(move row)
+    }
+    if rows.is_empty() { fail value_err("Empty CPU log") }
+    rows
+}
+
+@derive(Copy, std.Json)
+priv struct CpuDistribution {
+    calls: u64 = 0
+    mean_ms: f64 = 0.0
+    p50_ms: f64 = 0.0
+    p95_ms: f64 = 0.0
+    p99_ms: f64 = 0.0
+    max_ms: f64 = 0.0
+    scene_pct: f64 = 0.0
+    over_budget_ticks: u64 = 0
+}
+
+priv struct CpuHistogram {
+    counts: Map<u64, u64> = Map.new()
+    calls: u64 = 0
+    total_us: f64 = 0.0
+    over: u64 = 0
+}
+
+// Exact integer-microsecond frequencies keep repeated samples inexpensive.
+// Keep the worst-case number of distinct durations per site no higher than
+// in a single maximally diverse CSV, even for an adversarial series.
+priv fn CpuHistogram.add(mut h: CpuHistogram, us: u64, budget: f64) fails { DevError } {
+    if us == 0 { return }
+    let pos = h.counts.ensure(us, 0)
+    if h.counts.len() > CPU_MAX_ROWS { fail value_err("Over $CPU_MAX_ROWS distinct CPU durations at one site") }
+    let counts = h.counts.values_view_mut()
+    counts[pos] += 1
+    h.calls += 1
+    h.total_us += us.to_f64()
+    if us.to_f64() / 1000.0 > budget { h.over += 1 }
+}
+
+priv fn CpuHistogram.quantile(h: CpuHistogram, sorted: [u64], p: f64) -> f64 {
+    let pos = (h.calls - 1).to_f64() * p
+    let lo = pos.to_u64()
+    let hi = std.f64.ceil(pos).to_u64()
+    let n = 0u64
+    let a = 0.0
+    for us in sorted {
+        let next = n + (h.counts.get(us) ?? 0)
+        if n <= lo && lo < next { a = us.to_f64() / 1000.0 }
+        if hi < next { return a + (us.to_f64() / 1000.0 - a) * (pos - lo.to_f64()) }
+        n = next
+    }
+    a
+}
+
+priv fn CpuHistogram.distribution(h: CpuHistogram, scene_us: f64) -> CpuDistribution {
+    if h.calls == 0 { return CpuDistribution{} }
+    let sorted = h.counts.keys()
+    sorted.sort()
+    CpuDistribution { calls: h.calls, mean_ms: h.total_us / h.calls.to_f64() / 1000.0,
+        p50_ms: h.quantile(sorted, 0.5), p95_ms: h.quantile(sorted, 0.95),
+        p99_ms: h.quantile(sorted, 0.99), max_ms: sorted[sorted.len() - 1].to_f64() / 1000.0,
+        scene_pct: 100.0 * h.total_us / scene_us, over_budget_ticks: h.over }
+}
+
+@derive(Copy, std.Json)
+priv struct CpuRange { min: u64 = std.u64.MAX, mean: f64 = 0.0, max: u64 = 0 }
+
+priv fn CpuRange.add(mut r: CpuRange, n: u64) {
+    r.min = std.num.min(r.min, n)
+    r.max = std.num.max(r.max, n)
+    r.mean += n.to_f64()
+}
+
+// The CSV rounds durations and starts independently. Preserve each measured
+// start, but end the displayed interval by the next sibling and parent end.
+// If no whole microsecond fits, show the call as an instant. Raw durations
+// remain in event arguments and in the unmodified analysis distributions.
+priv fn cpu_slice_duration(row: CpuTick, i: u64, scene: u64) -> Option<f64> {
+    let start = row.offsets[i - 1]
+    let limit = scene
+    if i > 1 {
+        let parent = row.offsets[0]
+        if parent != std.u64.MAX && row.us[1] > 0 {
+            if start < parent || parent >= scene { return .None }
+            limit = parent + std.num.min(row.us[1], scene - parent)
+        }
+        for j in 2..CPU_NAMES.len() {
+            let other = row.offsets[j - 1]
+            if row.us[j] == 0 || other < start || (other == start && j <= i) { continue }
+            limit = std.num.min(limit, other)
+        }
+    }
+    if start >= limit { return .None }
+    .Some(std.num.min(row.us[i], limit - start).to_f64())
+}
+
+priv fn cpu_events(rows: [CpuTick], origin: u64, next_qpc: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    if rows[0].data.qpc_us == origin { trace_track(mut w, 1, 0, "Companion CPU / QPC") }
+    for k in 0..rows.len() {
+        let row: view CpuTick = rows[k]
+        let ts = (row.data.qpc_us - origin).to_f64()
+        let next = if k + 1 < rows.len() { rows[k + 1].data.qpc_us } else { next_qpc }
+        let scene = if next == 0 { row.us[0] } else { std.num.min(row.us[0], next - row.data.qpc_us) }
+        trace_event(mut w, 1, row.data.tid, "scene_tick", ts, .Some(scene.to_f64()), row.data)
+        let counters = row.data.enemy_stop_flag.is_none()
+        for i in 1..CPU_NAMES.len() {
+            if row.us[i] == 0 { continue }
+            let offset = row.offsets[i - 1]
+            if offset == std.u64.MAX { counters = true; continue }
+            trace_event(mut w, 1, row.data.tid, CPU_NAMES[i], ts + offset.to_f64(),
+                        cpu_slice_duration(row, i, scene), CpuSlice { tick: row.data.tick, measured_us: row.us[i] })
+        }
+        if counters {
+            w.begin_object()
+            w.field_str("ph", "C")
+            w.field_u64("pid", 1)
+            w.field_u64("tid", row.data.tid)
+            w.field_str("name", "Subsystem duration (us)")
+            w.field_f64("ts", ts)
+            w.key("args")
+            w.begin_object()
+            for i in 1..CPU_NAMES.len() {
+                if row.offsets[i - 1] == std.u64.MAX { w.field_u64(CPU_NAMES[i], row.us[i]) }
+            }
+            w.end_object()
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+@derive(Copy, std.Json)
+priv struct CpuSlice { tick: u64, measured_us: u64 }
+
+// Only one batch of events is resident. Hash the exact bytes as they are written.
+priv fn cpu_trace_part(out: std.os.Fd, rows: [CpuTick], origin: u64, next_qpc: u64, mut digest: std.crypto.Sha256)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = 0u64
+    while at < rows.len() {
+        let end = std.num.min(at + 128, rows.len())
+        let next = if end < rows.len() { rows[end].data.qpc_us } else { next_qpc }
+        let batch = cpu_events(rows[at..end], origin, next)
+        let prefix = if rows[at].data.qpc_us == origin { "{\"traceEvents\":[" } else { "," }
+        let bytes = batch[1..batch.len() - 1]
+        std.sys.Fs.write_all(out, prefix)?
+        std.sys.Fs.write_all(out, bytes)?
+        digest.update(prefix)
+        digest.update(bytes)
+        at = end
+    }
+}
+
+priv fn cpu_log_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size > 64 * 1024 * 1024 { fail value_err("CPU CSV exceeds 64 MiB") }
+    std.text.from_utf8(std.sys.Fs.read_exact_at(fd, 0, size)?) ?? fail value_err("Invalid UTF-8 CPU log")
+}
+
+priv const CPU_DEFAULT_SEGMENT: u64 = 80000
+
+priv fn check_segment_size(rows: u64) fails { DevError } {
+    if rows < 128 || rows > CPU_DEFAULT_SEGMENT { fail value_err("Expected 128 to 80000 CPU rows per segment") }
+}
+
+priv fn cpu_segment_limit(status: std.json.Value) -> u64 fails { DevError } {
+    let .Some(field) = status.get_view("segment_rows") else { return CPU_DEFAULT_SEGMENT }
+    let size = field.as_u64() ?? 0
+    check_segment_size(size)?
+    size
+}
+
+priv fn cpu_read(file: str) -> str needs { std.sys.Fs } fails { DevError } {
+    cpu_log_text(file) catch {
+        std.sys.IoError { path, kind } => fail io_to_dev(.{ path, kind }),
+        _ => ?,
+    }
+}
+
+// Read only the numbered files declared by the stopped writer, never a
+// directory glob. Keep the public sweep artifact a single bounded CSV.
+priv fn collect_cpu_segments(file: str, status: std.json.Value, requested: Option<u64>, mut hashes: Vec<str>)
+    -> str needs { std.sys.Fs } fails { DevError } {
+    let written = cpu_recorded_rows(status)?
+    let size = cpu_segment_limit(status)?
+    if size != (requested ?? CPU_DEFAULT_SEGMENT) { fail runtime_err("Unexpected CPU segment size") }
+    let header = "$CPU_HEADER$CPU_SLICE_SUFFIX\n"
+    let source = header.clone()
+    for i in 0..(1 + (written - 1) / size) {
+        let segment = if i == 0 { cpu_read(file)? } else { cpu_read("$file.$i")? }
+        if !segment.starts_with(header) || !segment.ends_with("\n") ||
+            segment.len() - header.len() > 64 * 1024 * 1024 - source.len() {
+            fail runtime_err("Invalid or oversized CPU segment $i")
+        }
+        hashes.push(text_digest(segment))
+        source.push(segment[header.len()..])
+    }
+    validate_cpu_export(source, written, size, hashes, status)?
+    source
+}
+
+// Recreate the exact file boundaries from the reported size. This detects a
+// partial or misplaced segment even if the total row count still matches.
+priv fn validate_cpu_export(source: str, written: u64, size: u64, hashes: [str], status: std.json.Value) fails { DevError } {
+    let rows = cpu_rows(source)?
+    if rows[0].data.enemy_stop_flag.is_none() || written != rows.len() {
+        fail runtime_err("Missing or incomplete CPU recording")
+    }
+    let measured = [false; 13]
+    let flagged = 0u64
+    for row in rows {
+        if row.data.enemy_stop_flag == .Some(true) { flagged += 1 }
+        for i in 0..measured.len() {
+            if row.us[i + 1] > 0 && row.offsets[i] != std.u64.MAX { measured[i] = true }
+        }
+    }
+    for i in 0..measured.len() {
+        if !measured[i] { fail runtime_err("Missing CPU calls for ${CPU_NAMES[i + 1]}") }
+    }
+    if status.get_view("enemy_stop_sources") is .Some(sources) {
+        let bad = runtime_err("Enemy stop samples do not match the CPU recording")
+        if (sources.get_view("neither") ?? fail bad).as_u64() != .Some(written - flagged) { fail bad }
+        for key in ["simulation_only", "camera_only", "both"] {
+            let count = (sources.get_view(key) ?? fail bad).as_u64() ?? fail bad
+            if count > flagged { fail bad }
+            flagged -= count
+        }
+        if flagged != 0 { fail bad }
+    }
+    if hashes.is_empty() {
+        if written > size { fail runtime_err("Missing CPU segment digests") }
+        return
+    }
+    if hashes.len() != 1 + (written - 1) / size { fail runtime_err("Unexpected CPU segment count") }
+    let bytes: [u8] = source
+    let at = 0u64
+    let _ = std.bytes.next_line(bytes, mut at)
+    let header: view str = source[..at]
+    for i in 0..hashes.len() {
+        let start = at
+        for _ in 0..std.num.min(size, written - i * size) { let _ = std.bytes.next_line(bytes, mut at) }
+        let digest = std.crypto.Sha256.new()
+        digest.update(header)
+        digest.update(source[start..at])
+        if std.enc.hex_32(digest.finish()) != hashes[i] { fail runtime_err("Changed CPU segment $i") }
+    }
+}
+
+priv fn checked_cpu_log(file: str, status: std.json.Value, requested: Option<u64> = .None, hashes: Vec<str> = [])
+    -> str needs { std.sys.Fs } fails { DevError } {
+    let written = cpu_recorded_rows(status)?
+    let size = cpu_segment_limit(status)?
+    if size != (requested ?? CPU_DEFAULT_SEGMENT) { fail runtime_err("Unexpected CPU segment size") }
+    // Old single-file receipts have neither a segment size nor a digest list.
+    if hashes.is_empty() && status.get_view("segment_rows").is_some() { fail runtime_err("Missing CPU segment digests") }
+    let source = cpu_read(file)?
+    validate_cpu_export(source, written, size, hashes, status)?
+    source
+}
+
+priv fn check_no_cpu_recording(doc: std.json.Value) fails { DevError } {
+    let plan = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
+    if doc.get_view("cpu_recording").is_some() || doc.get_view("cpu_segment_sha256").is_some() ||
+       plan.get_view("cpu_slices").is_some() || plan.get_view("cpu_segment_rows").is_some() {
+        fail runtime_err("Unexpected CPU recording in benchmark summary")
+    }
+}
+
+priv fn verify_cpu_sweep(cmd: DevCommand, doc: std.json.Value, file: str, digest: str)
+    needs { std.sys.Fs } fails { DevError } {
+    let bad = runtime_err("Incomplete CPU sweep evidence")
+    let .Sweep { cpu_segment_rows, cpu_slices: true, profile_only: true, .. } = cmd else { fail bad }
+    if (doc.get_view("profile_only") ?? fail bad).as_bool() != .Some(true) ||
+        (doc.get_view("fps_comparable") ?? fail bad).as_bool() != .Some(false) ||
+        (doc.get_view("results") ?? fail bad).len() != 0 || digest.is_empty() { fail bad }
+    let status = doc.get_view("cpu_recording") ?? fail bad
+    let hashes: Vec<str> = if doc.get_view("cpu_segment_sha256") is .Some(list) {
+        std.json.decode<Vec<str>>(list.encode()) ?? fail bad
+    } else { [] }
+    let csv = checked_cpu_log(file, status, cpu_segment_rows, hashes)?
+    if digest != text_digest(csv) { fail bad }
+}
+
+// An edge describes two adjacent samples. Conditions can overlap and
+// apply if either endpoint has the condition.
+@derive(Copy, std.Json)
+priv struct EnemyStopEdges {
+    total: u64 = 0
+    registration_changed: u64 = 0
+    vetoed: u64 = 0
+    gameplay_skipped: u64 = 0
+    no_enemies: u64 = 0
+}
+
+priv fn EnemyStopEdges.add(mut edges: EnemyStopEdges, changed: bool, vetoed: bool, skipped: bool, empty: bool) {
+    edges.total += 1
+    if changed { edges.registration_changed += 1 }
+    if vetoed { edges.vetoed += 1 }
+    if skipped { edges.gameplay_skipped += 1 }
+    if empty { edges.no_enemies += 1 }
+}
+
+@derive(Copy, std.Json)
+priv struct EnemyStopCycle {
+    set_tick: u64 = 0
+    clear_tick: u64 = 0
+    tid: u64 = 0
+    enemies_at_set: u64 = 0
+    set_qpc_us: u64 = 0
+    elapsed_us: u64 = 0
+    registration_changed: bool = false
+    vetoed: bool = false
+    gameplay_skipped: bool = false
+    no_enemies: bool = false
+}
+
+@derive(std.Json)
+priv struct EnemyStopContext {
+    flagged_vetoed_ticks: u64 = 0
+    flagged_skipped_gameplay_ticks: u64 = 0
+    flagged_no_enemies_ticks: u64 = 0
+    changes_across_tick_gaps: u64 = 0
+    changes_across_threads: u64 = 0
+    set_edges: EnemyStopEdges = EnemyStopEdges{}
+    clear_edges: EnemyStopEdges = EnemyStopEdges{}
+    complete_cycles: u64 = 0
+    first_cycle: Option<EnemyStopCycle> = .None
+}
+
+// Keep the original counts restricted to uninterrupted gameplay with a
+// stable positive registration count. Context covers all observed states.
+@derive(std.Json)
+priv struct EnemyStopObservations {
+    gameplay_ticks_with_enemies: u64 = 0
+    flagged_gameplay_ticks_with_enemies: u64 = 0
+    set_edges: u64 = 0
+    clear_edges: u64 = 0
+    complete_cycles: u64 = 0
+    first_cycle: Option<EnemyStopCycle> = .None
+    context: EnemyStopContext = EnemyStopContext{}
+}
+
+priv fn observe_cpu_stops(mut series: CpuSeries, rows: [CpuTick]) {
+    for i in 0..rows.len() {
+        let row: view CpuTick = rows[i]
+        let on = row.data.enemy_stop_flag == .Some(true)
+        if on {
+            if row.data.sim_veto != 0 { series.stops.context.flagged_vetoed_ticks += 1 }
+            if row.us[1] == 0 { series.stops.context.flagged_skipped_gameplay_ticks += 1 }
+            if row.data.enemies == 0 { series.stops.context.flagged_no_enemies_ticks += 1 }
+        }
+        if row.data.enemies != 0 && row.data.sim_veto == 0 && row.us[1] != 0 {
+            series.stops.gameplay_ticks_with_enemies += 1
+            if on { series.stops.flagged_gameplay_ticks_with_enemies += 1 }
+        }
+        let prev: view CpuTick = if i == 0 { series.previous ?? continue } else { rows[i - 1] }
+        let edge = row.data.enemy_stop_flag != prev.data.enemy_stop_flag
+        let gap = row.data.tick - prev.data.tick != 1
+        let switched = row.data.tid != prev.data.tid
+        if gap || switched {
+            if edge && gap { series.stops.context.changes_across_tick_gaps += 1 }
+            if edge && switched { series.stops.context.changes_across_threads += 1 }
+            series.armed = false
+            continue
+        }
+        let changed = row.data.enemies != prev.data.enemies
+        let vetoed = row.data.sim_veto != 0 || prev.data.sim_veto != 0
+        let skipped = row.us[1] == 0 || prev.us[1] == 0
+        let empty = row.data.enemies == 0 || prev.data.enemies == 0
+        let eligible = !changed && !vetoed && !skipped && !empty
+        if edge && on {
+            series.stops.context.set_edges.add(changed, vetoed, skipped, empty)
+            if eligible { series.stops.set_edges += 1 }
+            series.cycle = EnemyStopCycle { set_tick: row.data.tick, tid: row.data.tid,
+                enemies_at_set: row.data.enemies, set_qpc_us: row.data.qpc_us }
+            series.armed = true
+        } else if edge {
+            series.stops.context.clear_edges.add(changed, vetoed, skipped, empty)
+            if eligible { series.stops.clear_edges += 1 }
+        }
+        // Include both edges and every intervening tick. An initially
+        // flagged row or a change across a gap cannot start a cycle.
+        if !series.armed { continue }
+        series.cycle.registration_changed = series.cycle.registration_changed || changed
+        series.cycle.vetoed = series.cycle.vetoed || vetoed
+        series.cycle.gameplay_skipped = series.cycle.gameplay_skipped || skipped
+        series.cycle.no_enemies = series.cycle.no_enemies || empty
+        if !on {
+            series.cycle.clear_tick = row.data.tick
+            series.cycle.elapsed_us = row.data.qpc_us - series.cycle.set_qpc_us
+            series.stops.context.complete_cycles += 1
+            if series.stops.context.first_cycle.is_none() { series.stops.context.first_cycle = .Some(series.cycle) }
+            if !series.cycle.registration_changed && !series.cycle.vetoed && !series.cycle.gameplay_skipped && !series.cycle.no_enemies {
+                series.stops.complete_cycles += 1
+                if series.stops.first_cycle.is_none() { series.stops.first_cycle = .Some(series.cycle) }
+            }
+            series.armed = false
+        }
+    }
+}
+
+priv struct CpuSeries {
+    times: Vec<CpuHistogram> = []
+    hashes: Vec<str> = []
+    entities: CpuRange = CpuRange{}
+    enemies: CpuRange = CpuRange{}
+    npcs: CpuRange = CpuRange{}
+    stops: EnemyStopObservations = EnemyStopObservations{}
+    cycle: EnemyStopCycle = EnemyStopCycle{}
+    armed: bool = false
+    previous: Option<CpuTick> = .None
+    first_tick: u64 = 0
+    origin: u64 = 0
+    ticks: u64 = 0
+    vetoed: u64 = 0
+    flagged: u64 = 0
+    slices: bool = false
+}
+
+priv fn CpuSeries.read(mut series: CpuSeries, path: str, i: u64, budget: f64) -> Vec<CpuTick>
+    needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    let source = if i == 0 { cpu_log_text(path)? } else { cpu_log_text("$path.$i")? }
+    let rows = cpu_rows(source)?
+    let first: view CpuCounters = rows[0].data
+    if i == 0 {
+        for _ in 0..CPU_NAMES.len() { series.times.push(CpuHistogram{}) }
+        series.first_tick = first.tick
+        series.origin = first.qpc_us
+        series.slices = first.enemy_stop_flag.is_some()
+    } else if series.previous is .Some(prev) {
+        if first.enemy_stop_flag.is_some() != series.slices { fail value_err("Inconsistent CPU segment headers") }
+        if first.tick <= prev.data.tick || first.qpc_us <= prev.data.qpc_us {
+            fail value_err("CPU tick and QPC must increase across segment $i")
+        }
+    }
+    series.hashes.push(text_digest(source))
+    for row in rows {
+        for j in 0..CPU_NAMES.len() { series.times[j].add(row.us[j], budget)? }
+        if row.data.sim_veto != 0 { series.vetoed += 1 }
+        if row.data.enemy_stop_flag == .Some(true) { series.flagged += 1 }
+        series.entities.add(row.data.entities)
+        series.enemies.add(row.data.enemies)
+        series.npcs.add(row.data.npcs)
+    }
+    if series.slices { observe_cpu_stops(mut series, rows) }
+    series.previous = .Some(rows[rows.len() - 1].clone())
+    series.ticks += rows.len()
+    rows
+}
+
+priv fn cpu_output(path: str, budget: f64, trace: Option<str>, segments: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, DevError } {
+    check_cpu_options(budget, segments)?
+    let series = CpuSeries{}
+    let traced = 0u64
+    let trace_hash: Option<str> = .None
+    if trace is .Some(file) {
+        let out = std.sys.Fs.open(file, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move out)
+        errdefer { let _ = try profiler_unlink(file) }
+        let digest = std.crypto.Sha256.new()
+        for i in 0..segments {
+            // Hold the final row until the next segment's first QPC is known.
+            let previous = series.previous.clone()
+            let rows = series.read(path, i, budget)?
+            if previous is .Some(prev) {
+                cpu_trace_part(out, [prev], series.origin, rows[0].data.qpc_us, mut digest)?
+            }
+            let end = if i + 1 == segments { rows.len() } else { rows.len() - 1 }
+            let next = if end == rows.len() { 0u64 } else { rows[end].data.qpc_us }
+            cpu_trace_part(out, rows[..end], series.origin, next, mut digest)?
+        }
+        std.sys.Fs.write_all(out, "]}")?
+        digest.update("]}")
+        trace_hash = .Some(std.enc.hex_32(digest.finish()))
+        traced = series.ticks
+    } else {
+        for i in 0..segments { let _ = series.read(path, i, budget)? }
+    }
+    let last = series.previous ?? fail value_err("Empty CPU log")
+    series.entities.mean /= series.ticks.to_f64()
+    series.enemies.mean /= series.ticks.to_f64()
+    series.npcs.mean /= series.ticks.to_f64()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("csv_sha256", series.hashes[0])
+    if segments > 1 { w.field("cpu_segment_sha256", series.hashes) }
+    w.field_u64("ticks", series.ticks)
+    w.field_u64("missing_ticks", last.data.tick - series.first_tick - (series.ticks - 1))
+    w.field_f64("budget_ms", budget)
+    w.field_u64("vetoed_ticks", series.vetoed)
+    if series.slices {
+        w.field_u64("enemy_stop_ticks", series.flagged)
+        w.field("enemy_stop_observations", series.stops)
+    }
+    w.field("entities", series.entities)
+    w.field("enemies", series.enemies)
+    w.field("npcs", series.npcs)
+    let scene = series.times[0].total_us
+    w.field_u64("over_budget_ticks", series.times[0].over)
+    w.key("subsystems")
+    w.begin_object()
+    for i in 0..CPU_NAMES.len() { w.field(CPU_NAMES[i], series.times[i].distribution(scene)) }
+    w.end_object()
+    w.field("trace", trace)
+    w.field("trace_sha256", trace_hash)
+    w.field_u64("trace_ticks", traced)
+    w.field_bool("trace_truncated", false)
+    w.end_object()
+    w.finish()
+}
+
+priv fn analyze_cpu(csv: str, budget: f64, trace: Option<str>, segments: u64 = 1) -> str needs { std.sys.Fs } fails { DevError } {
+    cpu_output(csv, budget, trace, segments) catch {
+        std.sys.IoError { path, kind } => fail io_to_dev(.{ path, kind }),
+        _ => ?,
+    }
+}

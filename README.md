@@ -13,6 +13,8 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 - **[Companion IPC DLL](companion/README.md)** (`companion/core/src/*.blood`)
   Blood implements the Windows loader, XInput forwarding, IPC, numeric formatting, synchronization, engine calls and camera controls.
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 23 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
+  [CPU profiling](docs/cpu-profiling.md) adds live simulation counters and per-tick recordings. Use `--cpu-slices` for measured subsystem intervals in Perfetto.
+  On Linux, `--proton-amd-contrib` for session start or diagnostic sweeps can supply a missing optional Steam DLL in a disposable copy of stable Proton.
 - **Linux NVIDIA runner** ([session layer](src/linux_nvidia.blood), [GPU guard](src/gpu_guard.blood))
   Reboot-proof state under `~/.local/state/nier-devbench/` (warm Proton 11.0 prefix, persistent DXVK/NVIDIA shader caches, disposable per-run save overlay copied read-only from real Steam saves, reflinked private launch workspace, headless Gamescope 3.17.0 + managed systemd user scopes, dedicated PipeWire null sink with strict teardown verification, automatic headless zero-GPU Steam management, state-driven title bootstrap, 1600×900 stall detection, NVML + `nvidia-smi pmon` GPU clock/throttle/competitor guard, and before/after protected-file SHA-256 integrity checks).
 - **FX SteamOS ARM64 runner** ([session layer](src/fx_steamos.blood), [focus](src/fx_focus.blood), [guest guard](src/fx_guard.blood))
@@ -216,6 +218,8 @@ DEVBENCH_TEST_OVERDRAW=1 ./tests/vulkan.sh
 
 # Offline analysis of saved profiler bursts, shader coverage, counter logs, and frame logs
 ./bin/devbench analyze profile <path/to/burst.done>
+./bin/devbench analyze cpu <path/to/cpu.csv> --budget-ms 8.333 --trace cpu.trace.json
+./bin/devbench analyze cpu <path/to/cpu.csv> --segments 4 --trace session.trace.json
 ./bin/devbench analyze capture frame.ppm --out frame.png
 ./bin/devbench analyze discover --src "$SRC" --prof-dir <prof_dir>
 ./bin/devbench analyze counters --dxvk <d3d11.log> --stderr <steam-524220.log>
@@ -361,7 +365,8 @@ size, digest and Vulkan validation as `analyze spirv`. After clearing inherited
 `NVR_TEST_SPIRV_REPLAY` and the selected comma-separated digests as
 `NVR_TEST_SPIRV_REPLAY_SHA256` to the tests. The suite must print a separate
 `PASS SPIR-V replay <sha256>` line for each selected module. DevBench rechecks
-each file before reporting success and when verifying the receipt. Replay is
+each file before reporting success. Verification checks the same exact
+lines and requires the receipt to bind all selected paths and digests. Replay is
 independent of `--gpu` and `--dxvk`.
 
 ## Compare captures
@@ -401,6 +406,10 @@ After a warp, DevBench retries a player pin only when the companion explicitly
 reports `arrival pending`. Up to four pauses of 125, 250, 500 and 1,000 ms
 share the original IPC deadline. Disconnects and timeouts are never replayed.
 
+For an [enemy-stop observation](docs/cpu-profiling.md#observe-the-tower-encounter),
+`warp tower_9s` loads a combat encounter at its native spawn. This diagnostic
+has no benchmark pose and is excluded from `--locations all`.
+
 Each timing row records [scene quality](docs/scene-quality.md), including
 observed player pinning, enemy AI state and camera drift. Keep Forest Kingdom
 as a separate stress run. Use `--strict-scene` on `sweep` or `abba` to reject
@@ -416,6 +425,13 @@ files. Builds and tests compare the isolated copy against that digest.
 
 - `test-nvr` runs the standard renderer suite. Add `--gpu` for the synthetic GPU tests or
   `--dxvk` to rebuild the patched DXVK source tree and run its optional checks. Both can be combined.
+  For hardware coverage, use `--gpu --require-nvidia` on Linux. DevBench
+  samples GPU 0 through NVML and checks the PCI vendor and model from
+  `nvidia-smi` against the particle, sprite and six resolution tests. With
+  NVIDIA PCI vendor `10de`, the model names may differ by a leading
+  `NVIDIA `. Older receipts retain exact matching. A software device, mixed
+  models, skips or missing test results fail the command. Verification
+  repeats the output checks from the receipt without using a GPU.
   DevBench includes [two recorded routes](tests/fixtures/routes) for the renderer's
   camera tests. Each contains the original summary, camera and frame data.
   For each route, a recording alongside the renderer checkout takes precedence

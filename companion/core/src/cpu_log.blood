@@ -1,0 +1,181 @@
+namespace companion
+
+priv const CPU_CAPACITY: u64 = 1024
+// Even the widest numeric row fits in the analyzer's 64 MiB input budget.
+priv const CPU_SEGMENT_ROWS: u64 = 80000
+
+@repr(C) @derive(Copy)
+priv struct CpuLog {
+    path: [u8; 2048] = [0u8; 2048]
+    len: u64 = 0
+    slices: u8 = 0
+    segment_rows: u64 = CPU_SEGMENT_ROWS
+}
+
+// The oldest pending entry stays reserved throughout its WriteFile. Only
+// cpu_writer consumes. No lock is held during formatting or file access.
+@repr(C) @derive(Copy)
+priv struct CpuQueue {
+    rows: u64 = 0
+    head: u64 = 0
+    pending: u64 = 0
+    written: u64 = 0
+    dropped: u64 = 0
+    // Index by bit 29 in the simulation and camera words, after a successful write.
+    stop_sources: [u64; 4] = [0u64; 4]
+    recording: u8 = 0
+    failed: u8 = 0
+    slices: u8 = 0
+    segment_rows: u64 = CPU_SEGMENT_ROWS
+}
+
+priv fn cpu_push(mut q: CpuQueue, mut wake: bool) -> Option<u64> {
+    wake = q.pending == 0
+    if q.pending == CPU_CAPACITY { q.dropped += 1; return .None }
+    let i = (q.head + q.pending) % CPU_CAPACITY
+    q.pending += 1
+    .Some(i)
+}
+
+priv fn cpu_complete(mut q: CpuQueue, ok: bool, stop_mask: u32 = 0) {
+    if !ok {
+        q.failed = 1
+        q.recording = 0
+        q.dropped += q.pending
+        q.pending = 0
+        return
+    }
+    q.head = (q.head + 1) % CPU_CAPACITY
+    q.pending -= 1
+    q.written += 1
+    q.stop_sources[stop_mask.to_u64()] += 1
+}
+
+priv fn cpu_write(file: u64, data: [u8]) -> bool needs { Win } {
+    let n = 0u32
+    Win.write(file, data, data.len().to_u32(), mut n, 0) != 0 && n.to_u64() == data.len()
+}
+
+@c_fn("ndb_cpu_writer")
+priv fn cpu_writer(initial: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let w = Message{}
+        let file = initial
+        Win.lock(slot(CPU_LOCK))
+        let rows = load<CpuQueue>(slot(CPU_QUEUE)).rows
+        Win.unlock(slot(CPU_LOCK))
+        let log = load<CpuLog>(rows + CPU_CAPACITY * std.mem.size_of<CpuRow>())
+        loop {
+            Win.lock(slot(CPU_LOCK))
+            let q = load<CpuQueue>(slot(CPU_QUEUE))
+            while q.pending == 0 {
+                let _ = Win.wait(slot(CPU_READY), slot(CPU_LOCK), std.u32.MAX, 0)
+                q = load<CpuQueue>(slot(CPU_QUEUE))
+            }
+            let row = load<CpuRow>(q.rows + q.head * std.mem.size_of<CpuRow>())
+            Win.unlock(slot(CPU_LOCK))
+            if q.written != 0 && q.written % log.segment_rows == 0 {
+                let _ = Win.close(file)
+                file = cpu_file(log, q.written / log.segment_rows)
+            }
+            cpu_csv(row, mut w, log.slices != 0)
+            let ok = file != std.u64.MAX && w.used <= w.data.len() && cpu_write(file, w.data[..w.used])
+            Win.lock(slot(CPU_LOCK))
+            q = load<CpuQueue>(slot(CPU_QUEUE))
+            cpu_complete(mut q, ok, row.enemy_stop_mask)
+            store(slot(CPU_QUEUE), q)
+            Win.unlock(slot(CPU_LOCK))
+            if q.pending == 0 { Win.wake(slot(CPU_DRAINED)) }
+            if !ok {
+                if file != std.u64.MAX { let _ = Win.close(file) }
+                return 1
+            }
+        }
+    } }
+}
+
+priv fn cpu_file(log: CpuLog, index: u64) -> u64 needs { Win } {
+    let msg = Message{}
+    cpu_segment(log, index, mut msg)
+    let file = Win.file(msg.data, 0x40000000, 1, 0, 1, 128, 0) // CREATE_NEW, share read
+    if file == std.u64.MAX { return file }
+    cpu_header(log.slices != 0, mut msg)
+    if cpu_write(file, msg.data[..msg.used]) { return file }
+    let _ = Win.close(file)
+    std.u64.MAX
+}
+
+priv fn open_cpu_log(log: CpuLog) -> bool needs { Win, std.Unsafe } {
+    let file = cpu_file(log, 0)
+    if file == std.u64.MAX { return false }
+    let rows = Win.reserve(0, CPU_CAPACITY * std.mem.size_of<CpuRow>() + std.mem.size_of<CpuLog>(), 0x3000, 4)
+    if rows == 0 { let _ = Win.close(file); return false }
+    store(rows + CPU_CAPACITY * std.mem.size_of<CpuRow>(), log)
+    Win.lock(slot(CPU_LOCK))
+    store(slot(CPU_QUEUE), CpuQueue { rows, recording: 1, slices: log.slices, segment_rows: log.segment_rows })
+    Win.unlock(slot(CPU_LOCK))
+    let worker = Win.thread(0, 0, Win.writer().raw(), file, 0, 0)
+    if worker != 0 { let _ = Win.close(worker); return true }
+    Win.lock(slot(CPU_LOCK))
+    store(slot(CPU_QUEUE), CpuQueue{})
+    Win.unlock(slot(CPU_LOCK))
+    let _ = Win.release(rows, 0, 0x8000)
+    let _ = Win.close(file)
+    false
+}
+
+// Small segments exercise the production rollover path in short smoke tests.
+priv fn cpu_segment_size(value: [u8]) -> u64 {
+    if value.is_empty() { return CPU_SEGMENT_ROWS }
+    if value.len() > 5 { return 0 }
+    let rows = 0u64
+    for b in value {
+        if b < '0' || b > '9' { return 0 }
+        rows = rows * 10 + (b - '0').to_u64()
+    }
+    if rows < 128 || rows > CPU_SEGMENT_ROWS { 0 } else { rows }
+}
+
+priv fn init_cpu_log() needs { Win, std.Unsafe } {
+    let path = [0u8; 2048]
+    let n = Win.env(c"DEVBENCH_CPU_LOG", mut path, 2048)
+    if n == 0 { return }
+    let v = [0u8; 2]
+    let slices = Win.env(c"DEVBENCH_CPU_SLICES", mut v, 2) == 1 && v[0] == '1'
+    let size = [0u8; 6]
+    let m = Win.env(c"DEVBENCH_CPU_SEGMENT_ROWS", mut size, 6).to_u64()
+    let segment_rows = if m < size.len() { cpu_segment_size(size[..m]) } else { 0u64 }
+    if n >= 2048 || segment_rows == 0 || !open_cpu_log(CpuLog { path, len: n.to_u64(), slices: bit(slices), segment_rows }) {
+        Win.lock(slot(CPU_LOCK))
+        store(slot(CPU_QUEUE), CpuQueue { failed: 1 })
+        Win.unlock(slot(CPU_LOCK))
+        log_line(b"cannot create CPU log")
+    }
+}
+
+priv fn cpu_command(command: u32, mut w: Message) -> u64 needs { Win, std.Unsafe } {
+    Win.lock(slot(CPU_LOCK))
+    let q = load<CpuQueue>(slot(CPU_QUEUE))
+    if command != CPU_STATUS {
+        if q.rows == 0 || q.failed != 0 {
+            Win.unlock(slot(CPU_LOCK))
+            return reply(Response{}, b"CPU log unavailable, check DEVBENCH_CPU_LOG", mut w)
+        }
+        q.recording = bit(command == CPU_START)
+        store(slot(CPU_QUEUE), q)
+        let deadline = Win.clock_ms() + 2000
+        while command == CPU_STOP && q.pending != 0 {
+            let time = Win.clock_ms()
+            if time >= deadline {
+                Win.unlock(slot(CPU_LOCK))
+                return reply(Response{}, b"CPU log still draining", mut w)
+            }
+            let _ = Win.wait(slot(CPU_DRAINED), slot(CPU_LOCK), (deadline - time).to_u32(), 0)
+            q = load<CpuQueue>(slot(CPU_QUEUE))
+        }
+    }
+    let s = load<CpuStats>(slot(CPU_STATS))
+    Win.unlock(slot(CPU_LOCK))
+    if command == CPU_STOP && q.failed != 0 { return reply(Response{}, b"CPU write failed", mut w) }
+    cpu_reply(s, q, mut w)
+}

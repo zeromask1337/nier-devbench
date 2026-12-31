@@ -5,6 +5,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <xinput.h>
+extern "C" int ndb_test_cpu_log();
 #endif
 #include "control.hpp"
 #include <cassert>
@@ -15,9 +16,9 @@
 #include <limits>
 #include <string>
 
-// Only the portable application shards are linked into this host test.
-// Treat every compiler trap as a failing process, including on malformed
-// input. The shipping Windows DLL uses the compiler's own trap routines.
+// The portable host test links the application shards without the runtime.
+// Treat traps as test failures. The Windows writer fixture and shipping DLL
+// link the compiler's own trap routines.
 extern "C" {
 [[noreturn]] void __blood_trap_bounds(void*, uint64_t, uint64_t) { std::abort(); }
 [[noreturn]] void __blood_trap_bounds_check(void*) { std::abort(); }
@@ -185,6 +186,9 @@ int main() {
     assert(ndb_arrive(&gate, 4, 0, 1, 0, 1));
     assert(!ndb_arrive(&gate, 101, 0, 1, 0, 1) && !gate.expires);
 #ifdef _WIN32
+    assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", "cpu.csv"));
+    assert(ndb_test_cpu_log() == 1);
+    assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", nullptr));
     // This small synthetic PE must fail validation before any socket or
     // in-process patch. Keep the module loaded until the test process exits.
     assert(SetEnvironmentVariableA("DEVBENCH_CTRL_LOG", "guard.log"));

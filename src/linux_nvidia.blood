@@ -1,11 +1,49 @@
 namespace devbench
 
+// Stable Steam redistributables may omit their optional contrib directory.
+// Select only the specific Steam-packaged DLL. Never write into either tool.
+priv fn proton_contrib_source(paths: RunnerPaths) -> str needs { HostBridge } fails { DevError } {
+    let common = "${paths.steam}/steamapps/common"
+    for package in ["Proton 11.0", "Proton - Experimental"] {
+        let path = "$common/$package/contrib/amdxcffx64.dll"
+        if !safe_absolute(path)? { fail value_err("Unsafe Proton contrib path") }
+        let info = host_stat(path)?
+        if info.is_file != 0 && info.size > 0 { return path }
+        if info.exists != 0 { fail value_err("Invalid Proton AMD component") }
+    }
+    fail value_err("Missing optional amdxcffx64.dll in installed Steam Proton packages")
+}
+
+priv fn stage_proton_contrib(paths: RunnerPaths, root: str) -> str
+    needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
+    let src = "${paths.steam}/steamapps/common/Proton 11.0"
+    let staged = "$root/Proton 11.0"
+    let dll = proton_contrib_source(paths)?
+    let hash = digest_file(dll)?
+    if !safe_absolute("$src/proton")? || host_stat("$src/proton")?.is_file == 0 ||
+        !safe_absolute(staged)? || host_stat(staged)?.exists != 0 {
+        fail value_err("Invalid Proton staging directory or stable launcher")
+    }
+    let _ = checked_run(runner_command(["cp", "-a", CLONE_FLAG, "--", src.clone(), staged.clone()], "", Map.new()))?
+    let target = "$staged/contrib/amdxcffx64.dll"
+    if !safe_absolute(target)? { fail value_err("Unsafe staged Proton component") }
+    if host_stat(target)?.exists == 0 { copy_regular(dll, target)? }
+    if digest_file(target)? != hash || digest_file("$staged/proton")? != digest_file("$src/proton")? {
+        fail runtime_err("Proton files changed during staging")
+    }
+    hash
+}
+
 priv fn prepare_nvidia(mut session: SessionInfo, opts: StartOptions, source: Option<str>, paths: RunnerPaths)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, HostBridge } fails { DevError } {
+    let runtime = proton_paths(paths, session)
     for name in ["dxvk", "nvidia", "vessel"] {
-        let _ = state_dir(paths.state_root, ["cache", name.clone()])?
+        let _ = state_dir(runtime.state_root, ["cache", name.clone()])?
     }
-    prepare_prefix(opts.high, paths)?
+    if session.proton_amd_contrib {
+        session.proton_amd_sha256 = .Some(stage_proton_contrib(paths, runtime.state_root)?)
+    }
+    prepare_prefix(opts.high, runtime)?
     session.prefix_ready = true
     save_session(session, paths)?
     copy_game(session, paths)?
@@ -36,7 +74,7 @@ priv fn prepare_nvidia(mut session: SessionInfo, opts: StartOptions, source: Opt
 // Wire the live session under the root runtime together with the private display bindings.
 pub layer LiveSessionRuntime: SessionRuntime needs {
     std.sys.ProcSys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
-    HostBridge, X11Api, WindowIO, CompanionReader
+    HostBridge, X11Api, WindowIO, CompanionReader, std.os.Libc
 } {
     fn backend() -> Backend { .Nvidia }
     fn preflight() fails { DevError } { check_benchmark_load()? }
@@ -53,6 +91,7 @@ pub layer LiveSessionRuntime: SessionRuntime needs {
     fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError } { start_gamescope(mut session, paths)? }
     fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError } { spawn_scope(session, "game", launch)? }
     fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError } { bootstrap(mut session, opts)? }
+    fn cpu_status(port: u16) -> std.json.Value fails { DevError } { CompanionClient { port }.cpu_status()? }
     fn stop(_session: SessionInfo, unit: str, child: u64) fails { DevError } {
         if !scope_members(unit)?.is_empty() { stop_active_scope(unit)? }
         reap_scope(child)?

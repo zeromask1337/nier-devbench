@@ -9,6 +9,8 @@ priv extern service Win {
     @c_symbol("ndb_initialize") fn initializer() -> std.ffi.CFn<fn(u64) -> u32>
     @c_symbol("ndb_scene_tick") fn tick() -> std.ffi.CFn<fn(u64) -> i32>
     @c_symbol("ndb_camera_commit") fn commit() -> std.ffi.CFn<fn(u64, u32, u32)>
+    @c_symbol("ndb_subsystem") fn subsystem() -> std.ffi.CFn<fn(u64, f32, u32, u8)>
+    @c_symbol("ndb_cpu_writer") fn writer() -> std.ffi.CFn<fn(u64) -> u32>
     @c_symbol("ndb_load_proxy") fn proxy() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
     fn once(addr: u64, cb: u64, arg: u64, ctx: u64) -> i32 = "InitOnceExecuteOnce"
     fn system_dir(@ptr mut path: [u8], size: u32) -> u32 = "GetSystemDirectoryA"
@@ -90,6 +92,13 @@ priv const CAMERA_STATE: u64 = 256
 priv const SCRIPT_STATE: u64 = 336
 priv const SHARED: u64 = 448
 priv const SIMULATION: u64 = 1024
+priv const CPU_LOCK: u64 = 1280
+priv const CPU_READY: u64 = 1288
+priv const CPU_DRAINED: u64 = 1296
+priv const CPU_BUSY: u64 = 1304
+priv const CPU_TIMINGS: u64 = 1312
+priv const CPU_STATS: u64 = 1856
+priv const CPU_QUEUE: u64 = 2688
 
 @inline
 priv fn slot(offset: u64) -> u64 needs { Win } {

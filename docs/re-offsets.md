@@ -4,7 +4,9 @@ Static investigation of `NieRAutomata.exe` with SHA-256
 `09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`.
 No game launch, process attachment, patches, save access or live tests. The
 [companion address book](../companion/core/src/offsets.blood) carries the machine-readable
-layouts and 38 byte patterns. The runtime verifies 23 of those patterns before enabling the companion. Names there describe observed use.
+layouts, the original 38 patterns and the optional CPU table below. The
+runtime verifies 23 base patterns before enabling the companion. Names
+describe observed use.
 
 **Confidence.** Addresses, bytes, reads, writes, call edges and asset spellings
 below were checked directly. Interpretations of control flow are identified as
@@ -111,6 +113,68 @@ Evidence for the distinction follows.
   owns every operation. Use the simulation context and verify ownership at
   runtime. The message pump is useful for telemetry only.
 
+## CPU telemetry and optional calls
+
+**Static and runtime evidence.** The CALL bytes, destinations and callee
+entry patterns match Steam build 26534214 with the SHA-256 above. All 14
+timers fired in the [stock Proton checks](cpu-profiling.md#live-check).
+In the two-location check, gameplay skipped exactly the 50 ticks with a
+nonzero veto. Both states of bit 29 were observed without writing to it.
+The manager and HAP interpretations below still rely on static analysis.
+The [CPU profiler](cpu-profiling.md) reads these locations after the normal
+scene call, before processing companion mutations.
+
+| RVA | Read | Interpretation |
+|---|---|---|
+| `100d3c0` | f32 | HAP millisecond accumulator updated at `3effa9` |
+| `1029850`, `1029854` | u32 each | Entity handle capacity and live count |
+| `12504cc` | u32 | Nonzero simulation veto associated with an unfinished high-grid cell |
+| `1017b28` | pointer | EmBase manager, vtable RVA `c9d8b8` |
+| `101f4b0` | pointer | NPC manager, vtable RVA `ca6558` |
+| `1029b10`, `1029bbc` | u32 each | Bit 29 in either word indicates native enemy suppression (`Mrb_StopObj`) |
+
+Manager slots require a non-null aligned pointer in readable committed
+storage through offset `+1f`, the expected relocated vtable and a u64
+registration count at `+18` no greater than 256. No pointer is retained.
+The profiler leaves enemy suppression under engine control. In the stock
+image the category `20000` branch at `4a03cd` leads to bit 29 tests at
+`4a0478` and `4a0484`. Either word can select the stop path. The native
+set at `345093` also sets mask `10` in a separate object word. The clears
+at `343e1b` and `34db53` also clear that object mask. A global bit change
+alone would bypass that bookkeeping. The [live observations](cpu-profiling.md#rotation-and-native-stop-observations)
+separate the two sources and filter out vetoed ticks and skipped gameplay
+calls. The CSV has no loading-state column. The observations cannot establish
+safe ownership, restoration or actor-specific effects.
+
+| Timing | Site RVA | Original bytes | Callee RVA |
+|---|---|---|---|
+| `scene_tick` | `75ff29` | `E8 C2 0C 00 00` | `760bf0` |
+| `gameplay_tick` | `760edf` | `E8 6C 25 00 00` | `763450` |
+| `layout_stream` | `763779` | `E8 32 4C 0C 00` | `8283b0` |
+| `pre_callbacks_hap` | `763856` | `E8 75 AD FF FF` | `75e5d0` |
+| `combat_hit` | `7638f3` | `E8 08 A6 06 00` | `7cdf00` |
+| `behavior_p1` | `763922` | `E8 29 0E D8 FF` | `4e4750` |
+| `behavior_p2` | `763947` | `E8 A4 D5 D9 FF` | `500ef0` |
+| `obj_collision` | `76396b` | `E8 E0 A5 09 00` | `7fdf50` |
+| `world_collision` | `76397c` | `E8 1F 4D 06 00` | `7c86a0` |
+| `behavior_p3` | `763988` | `E8 D3 D9 D7 FF` | `4e1360` |
+| `behavior_p4` | `7639f0` | `E8 1B D8 D7 FF` | `4e1210` |
+| `camera` | `763a17` | `E8 E4 17 FC FF` | `725200` |
+| `behavior_p5` | `763a39` | `E8 72 EA D0 FF` | `4724b0` |
+| `vfx_update` | `763b2e` | `E8 6D E6 FE FF` | `7521a0` |
+
+Only the first row is part of the default pair with camera commit at
+`743cf6`. With `DEVBENCH_CPU_PROFILE=1` the guard also checks the gameplay
+entry, all 13 extra calls and 12 bytes at each destination. It rechecks
+after suspending peers and prepares every selected page before writing
+any call. The near page goes from writable to executable before use.
+The optional stubs supply an index in R9B. The pre-callback uses RCX,
+XMM1 and R8D, and the object calls use RCX. Gameplay, layout, world
+collision, camera and VFX have no observed input arguments at these sites.
+The optional callers discard the return. The scene adapter preserves EAX.
+Other paths to the same functions, including world collision at `76398f`,
+are outside this instrumentation.
+
 ## Scene changes and phase records
 
 **Full change.** The short engine wrapper at `7613E0` takes the direct scene
@@ -156,13 +220,17 @@ Each phase record is `{int32 group, uint32 hash, char name[32]}`, stride
 | 102A36C | scene fade ID i32 | 7616E8 / 761713 stores it, 75FE52 polls it |
 
 State 2 of the **phase** machine compares current and requested records at
-`86293C`. State 0 can have no active phase. Require scene state 1, phase
-state 2, no pending request, matching current and requested records, expected
-group and name, and a valid phase object before declaring the destination
-settled. This is a conservative proposed gate. `85E320` additionally checks
-phase resources before progress. `ResourceControlAction.isLoading` is registered
-at `B1C73` and compares its own +20 to `6825C6AE` at `342570`. It cannot
-establish global streaming or collision readiness.
+`86293C`. State 0 can have no active phase. The companion checks for scene
+state 1, phase state 2, matching current and requested group and name, and a
+non-null phase object. A player, a gameplay group and a completed fade are
+also required for `in_gameplay`. Named jumps wait for the requested group
+and subphase on 20 distinct simulation frames. On the stock build,
+`phase_pending` remained 1 during stable gameplay, including both ends of a
+pinned Desert Center sample. Record this word for diagnosis. Requiring
+zero would block real gameplay. `85E320` additionally checks phase resources
+before progress. `ResourceControlAction.isLoading` is registered at `B1C73`
+and compares its own +20 to `6825C6AE` at `342570`. It cannot establish
+global streaming or collision readiness.
 
 ## Destinations from the installed game
 
@@ -202,6 +270,13 @@ change the spawn.
 | Resistance Camp | 0x200 | 48 | `130_00_A_Resistance_Camp` | 276.6 9.48 654 120 |
 | Abandoned Factory | 0x100 | 15 | `00_85_A_RobotM_Pro_2ndArea` | -553.56 38.39 367.42 180 |
 | Bunker | 0x300 | 15 | `30_00_CD_Bunker_2B` | -70 142 0.4 90 |
+
+**Desert Center on build 26534214.** A jump via restart 36 settled in
+group 256 with subphase CRC32 `3575822199`, which matches restart 38
+(`52_AB_Danchi_Haikyo`). The catalog requests that phase directly and
+retains the original desert player and camera coordinates. The stock
+companion confirmed the pin and rendered view at both sample endpoints.
+CRC32 serves only as a bounded diagnostic. Arrival compares the full name.
 
 The crater-floor association uses negative Y and the city story context.
 `p200 / 00_AB_Ruined_City` explicitly describes the immediate aftermath of

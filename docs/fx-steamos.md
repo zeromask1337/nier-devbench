@@ -60,10 +60,26 @@ binds its guest layer digest and has no renderer source qualification.
    before guest verification and poweroff. The VM log is checked again after
    shutdown. Raw logs and credentials stay out of the export.
 4. The transport requests poweroff through the master, reaps the tracked
-   process groups and removes the private directory. The Mac checks the
+   process groups and removes the private directory. The transport tracks
+   group membership and leader start times so an expired SSH retry cannot
+   turn a reused group ID into a teardown target. A failed guest command
+   returns a bounded error category. Camera failures identify the mismatched
+   field. A phase mismatch may include the numeric gameplay group and the
+   CRC32 of the observed subphase. Location strings, raw subphases and
+   paths stay inside the guest. Managed FX travel allows up to 90 seconds
+   per jump for cold loads. It never resubmits a jump. A simultaneous
+   teardown failure preserves that category and blocks export. The Mac checks the
    original guest receipt against its ID, confirms the exact guest arguments
    and build stages, and maps guest artifact hashes to local copies. Only then
    does it issue a controller receipt in the Mac evidence store.
+
+Use [`fx sweep --profile-only --cpu-slices`](cpu-profiling.md#live-check)
+for a guarded stock CPU diagnostic. Only this mode accepts `result/cpu.csv`.
+The guest combines the recorded segments into one bounded CSV. Use
+`--cpu-segment-rows 128` for a short rollover check. The controller checks
+the original segment hashes, combined CSV, row and stop counts, and timer
+coverage against the guest receipt and recording status. No FPS windows
+are collected.
 
 The export contains `result/summary.json`, any captures, `guest/<id>.json`
 and `guest/<id>.out`, `host-telemetry.json` and `vm.json`. Keep the absolute

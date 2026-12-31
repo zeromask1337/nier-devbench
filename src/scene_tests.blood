@@ -151,6 +151,20 @@ test "scene dry run distinguishes catalog risk from unknown and enforces strict 
     } }
 }
 
+test "pin rejection diagnoses arrival without changing other failures" {
+    let (spec, _, _) = scene_quality_fixture()?
+    let state = std.json.Value.parse(SCENE_STATE)?
+    let pending = runtime_err("stabilize: arrival pending")
+    let other = timeout_err("Timed out waiting for stabilize")
+    assert pin_failure(other.clone(), spec, state) == other
+    assert pin_failure(pending.clone(), spec, .Null).message.ends_with("without phase data at a_2")
+    assert pin_failure(pending.clone(), spec, state).message.ends_with("after phase match at a_2")
+    spec.subphase = .Some("different")
+    assert pin_failure(pending.clone(), spec, state).message.ends_with("after phase mismatch at a_2 observed 1 3904355907")
+    spec.transporter_id = .Str("ft_CC")
+    assert pin_failure(move pending, spec, state).message.ends_with("after travel at a_2")
+}
+
 test "scene preparation retains the actual IPC pin reply and explicit legacy rejection" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
@@ -160,12 +174,15 @@ test "scene preparation retains the actual IPC pin reply and explicit legacy rej
         for reply in [r#"{"ok":true,"stabilized":true,"enemy_ai_frozen":false}"#,
                       r#"{"ok":false,"error":"unknown command"}"#] {
             scope {
-                let server = fork { serve_companion(listener, 0, 0, "", reply)? }
+                let server = fork { serve_companion(listener, 0, 0, "", reply, .Some(spec.clone()))? }
                 let result = {
                     provide { std.sys.Clock.Test } { try prepare_sample(client, spec, true) }
                 }
                 let seen = std.tasks.Task.join(move server)?
                 let pin = result?
+                // First state, teleport, camera_set, two stale views, 12
+                // matching frames and finally one stabilization request.
+                assert seen.len() == 18
                 let request = seen[seen.len() - 1]
                 assert request.get("pin_player")?.as_bool() == .Some(true)
                 assert request.get("freeze_enemies")?.as_bool() == .Some(true)
@@ -272,4 +289,33 @@ test "scene strict ABBA keeps flagged rows and cleanup but withholds a compariso
             }
         }
     }
+}
+
+test "arrival waits for the exact phase and a committed camera view" {
+    let (spec, _, _) = scene_quality_fixture()?
+    let ready = std.json.Value.parse(SCENE_STATE)?
+    assert destination_ready(ready, spec.phase_group, spec.subphase)
+    assert !destination_ready(ready, .Some(1), .Some("other"))
+    assert !destination_ready(ready, .Some(2), spec.subphase)
+    let missing = std.json.Value.parse(r#"{"in_gameplay":true,"phase_group":1}"#)?
+    assert !destination_ready(missing, spec.phase_group, spec.subphase)
+    let pending = std.json.Value.parse(SCENE_STATE.replace("\"frame\":17", "\"frame\":17,\"phase_pending\":1"))?
+    assert destination_ready(pending, spec.phase_group, spec.subphase)
+    assert scene_snapshot(pending).phase_pending == .Some(1)
+    assert camera_wait_reason(ready, spec).is_empty()
+    assert !camera_wait_reason(missing, spec).is_empty()
+    for stale in [SCENE_STATE.replace("[0,1,-2]", "[0,2,-2]"),
+                  SCENE_STATE.replace("\"camera_locked\":true", "\"camera_locked\":false"),
+                  SCENE_STATE.replace("\"still\"", "\"pan_lr\""),
+                  SCENE_STATE.replace("\"camera_fov_deg\":60", "\"camera_fov_deg\":59")] {
+        assert !camera_wait_reason(std.json.Value.parse(stale)?, spec).is_empty()
+    }
+}
+
+test "long FX travel keeps native deadlines and mismatch diagnostics bounded" {
+    assert travel_timeout("fx-steamos") == 90.0
+    assert travel_timeout("linux-nvidia") == 35.0
+    let phase = std.json.Value.parse(r#"{"phase_group":256,"subphase":"52_AB_Danchi_Haikyo"}"#)?
+    assert observed_phase(phase) == " observed 256 3575822199"
+    assert observed_phase(.Null).is_empty()
 }

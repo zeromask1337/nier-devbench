@@ -458,14 +458,7 @@ priv fn nvr_workspace(src: str, target: Option<str>, rebuild_dxvk: bool, paths: 
             env.insert("NVR_TEST_SPIRV_REPLAY_SHA256", std.text.join(selection.hashes, ","))
         }
         let result = nvr_suite(src, work, mut env, paths)?
-        if replay is .Some(selection) {
-            let lines = result.split("\n")
-            for hash in selection.hashes {
-                if !lines.contains("PASS SPIR-V replay $hash") {
-                    fail runtime_err("Missing SPIR-V replay evidence for $hash")
-                }
-            }
-        }
+        if replay is .Some(selection) { check_replay_output(selection, result)? }
         if gpu {
             result.push(checked_run(runner_command(["./tests/gpu.sh"], work, env))?)
             result.push("\nPASS synthetic Vulkan GPU tests")
@@ -521,4 +514,89 @@ pub fn test_nvr_cached(src_dir: str, paths: RunnerPaths, options: TestOptions, c
 priv fn runner_has(values: [str], value: str) -> bool {
     for s in values { if s == value { return true } }
     false
+}
+
+// A passing software Vulkan run is useful coverage, but cannot certify
+// NVIDIA hardware. Require NVML, then match the devices actually selected
+// by the independent renderer tests. No driver environment overrides.
+priv const NVIDIA_TEST_PREFIX: str = "DevBench NVML GPU 0: "
+priv const NVIDIA_PCI_PREFIX: str = "DevBench PCI GPU 0: "
+
+// nvidia-smi prints the device ID followed by the four-digit PCI vendor.
+priv fn check_nvidia_pci(value: str) fails { DevError } {
+    let bad = runtime_err("Expected an NVIDIA PCI device on GPU 0")
+    if value.len() != 10 || !value.starts_with("0x") || !to_lower_ascii(value).ends_with("10de") { fail bad }
+    for i in 2..6u64 { if !is_ascii_hex(value.byte(i)) { fail bad } }
+}
+
+priv fn nvidia_device_report(output: str) -> str fails { DevError } {
+    let fields = output.trim().split(",")
+    if fields.len() != 2 { fail runtime_err("Expected one GPU 0 PCI ID and model") }
+    let id = fields[0].trim()
+    check_nvidia_pci(id)?
+    let name = fields[1].trim()
+    if name.is_empty() || name.contains("\n") || name.contains("\r") { fail runtime_err("Expected a single NVIDIA GPU name") }
+    "$NVIDIA_TEST_PREFIX$name\n$NVIDIA_PCI_PREFIX$id"
+}
+
+priv fn nvidia_test_device() -> str needs { NvmlWorker, std.sys.Process } fails { DevError } {
+    if !std.os.linux() { fail runtime_err("NVIDIA hardware testing requires Linux and NVML") }
+    let sampler = NvmlSampler.open()?
+    defer sampler.close()
+    let _ = sampler.read()?
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["-i", "0", "--query-gpu=pci.device_id,name", "--format=csv,noheader"]
+    cmd.timeout_ns = 8000000000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail runtime_err("Could not identify NVIDIA GPU 0"),
+        e => fail io_to_dev(e),
+    }
+    nvidia_device_report(result.stdout)?
+}
+
+priv fn check_nvidia_output(output: str) fails { DevError } {
+    let bad = runtime_err("Incomplete or mismatched NVIDIA GPU tests")
+    let lines = output.split("\n")
+    let name = lines[0].strip_prefix(NVIDIA_TEST_PREFIX) ?? fail bad
+    let alternate = name.clone()
+    if lines.len() > 1 && lines[1].starts_with(NVIDIA_PCI_PREFIX) {
+        check_nvidia_pci(lines[1][NVIDIA_PCI_PREFIX.len()..])?
+        // SMI and Vulkan can differ by the optional manufacturer prefix.
+        // Only accept that difference with independent PCI vendor evidence.
+        let model = name.strip_prefix("NVIDIA ") ?? name.clone()
+        let lower = to_lower_ascii(model)
+        if model.is_empty() || model.trim() != model || lower.contains("llvmpipe") ||
+           lower.contains("lavapipe") || lower.contains("swiftshader") { fail bad }
+        alternate = if name == model { "NVIDIA $name" } else { model.clone() }
+    } else if !name.starts_with("NVIDIA ") || name.len() <= 7 { fail bad }
+    let particle = false
+    let sprite = false
+    let sizes = Set.new<str>()
+    for i in 0..lines.len() {
+        let line: view str = lines[i]
+        if (i != 1 && line.starts_with(NVIDIA_PCI_PREFIX)) || (i != 0 && line.starts_with(NVIDIA_TEST_PREFIX)) { fail bad }
+        if line.starts_with("SKIP ") { fail bad }
+        if line.starts_with("Particle composite GPU ") {
+            if particle || (line != "Particle composite GPU $name" && line != "Particle composite GPU $alternate") { fail bad }
+            particle = true
+        } else if line.starts_with("Sprite GPU ") {
+            if sprite || (line != "Sprite GPU $name" && line != "Sprite GPU $alternate") { fail bad }
+            sprite = true
+        } else if line.starts_with("GPU ") {
+            let dimensions = line.strip_prefix("GPU $name, input ") ?? line.strip_prefix("GPU $alternate, input ") ?? fail bad
+            let end = dimensions.find(", phases ") ?? fail bad
+            let size = dimensions[..end].clone()
+            if !sizes.insert(move size) { fail bad }
+        }
+    }
+    if !particle || !sprite || !lines.contains("PASS synthetic Vulkan GPU tests") ||
+       !lines.contains("PASS motion gating, reset, history parity, bounds, disabled path") { fail bad }
+    for size in ["1504x848, display 2560x1440", "2560x1440, display 2560x1440",
+                 "1280x720, display 1920x1080", "1280x720, display 2560x1440",
+                 "848x480, display 2560x1440", "1136x640, display 1920x1080"] {
+        if !sizes.contains(size) { fail bad }
+    }
+    for marker in ["PASS particle GPU ", "PASS sprite GPU 1x,", "PASS sprite GPU 8x,"] {
+        if !output.contains("\n$marker") { fail bad }
+    }
 }

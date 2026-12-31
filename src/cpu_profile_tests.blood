@@ -1,0 +1,556 @@
+namespace devbench
+
+priv const CPU_FIRST: str = "1,9000000,42,6000,4000,0,500,0.125,100,200,300,400,500,600,700,100,200,300,40,4,0,0"
+priv const CPU_SECOND: str = "3,9010000,42,10000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,60,8,2,7"
+
+test "CPU CLI and session flags are opt in on both backends" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert parse_command(["cpu-status"])? is .CpuStatus
+        assert parse_command(["cpu-start"])? is .CpuStart
+        assert parse_command(["cpu-stop"])? is .CpuStop
+        assert parse_command(["session", "start", "--cpu-profile"])? is .Session { cpu_profile: true, .. }
+        assert parse_command(["session", "start", "--cpu-log"])? is .Session { cpu_log: true, cpu_profile: false, .. }
+        assert parse_command(["session", "start", "--cpu-slices"])? is .Session { cpu_slices: true, .. }
+        let sweep = "sweep --build stock --locations flooded_city --cpu-slices"
+        let missing_mode: Option<DevCommand> = try parse_command(sweep.split(" "))
+        assert missing_mode.is_none()
+        assert parse_command("$sweep --profile-only".split(" "))? is .Sweep { cpu_slices: true, profile_only: true, .. }
+        assert parse_command("$sweep --profile-only --cpu-segment-rows 128".split(" "))? is
+            .Sweep { cpu_segment_rows: .Some(128), .. }
+        assert parse_command("session start --cpu-log --cpu-segment-rows=80000".split(" "))? is
+            .Session { cpu_segment_rows: .Some(80000), .. }
+        for args in ["session start", "session stop --cpu-log", "sweep --build stock --locations flooded_city --profile-only"] {
+            let bad: Option<DevCommand> = try parse_command("$args --cpu-segment-rows 128".split(" "))
+            assert bad.is_none()
+        }
+        for size in ["0", "127", "80001", "xyz", "-1"] {
+            let bad: Option<DevCommand> = try parse_command("$sweep --profile-only --cpu-segment-rows $size".split(" "))
+            assert bad.is_none()
+        }
+        let stop: Option<DevCommand> = try parse_command(["session", "stop", "--cpu-log"])
+        let missing: Option<DevCommand> = try parse_command(["analyze", "cpu"])
+        assert stop.is_none() && missing.is_none()
+        for bad in ["0", "-1", "inf", "NaN", "1e999"] {
+            let parsed: Option<DevCommand> = try parse_command(["analyze", "cpu", "test.csv", "--budget-ms=$bad"])
+            assert parsed.is_none()
+        }
+        std.sys.Env.Test.set("HOME", "/test/home")
+        std.sys.Env.Test.set("DEVBENCH_CPU_PROFILE", "1")
+        std.sys.Env.Test.set("DEVBENCH_CPU_SLICES", "1")
+        std.sys.Env.Test.set("DEVBENCH_CPU_LOG", "untrusted")
+        std.sys.Env.Test.set("DEVBENCH_CPU_SEGMENT_ROWS", "256")
+        let opts = GameOptions { proxy: .Some("xinput1_4.dll") }
+        let paths = runner_paths()
+        let session = runner_fixture("/test")
+        for mode in 0..4u64 {
+            opts.cpu_slices = mode == 3
+            opts.cpu_log = mode == 1
+            opts.cpu_segment_rows = if mode == 3 { .Some(128) } else { .None }
+            opts.cpu_profile = mode == 2
+            let linux = game_command(session, opts, paths)?
+            let fx = fx_command(session, opts, paths)?
+            let args = std.text.join(fx_service(session, fx)?, " ")
+            for key in ["DEVBENCH_CPU_LOG", "DEVBENCH_CPU_PROFILE", "DEVBENCH_CPU_SLICES", "DEVBENCH_CPU_SEGMENT_ROWS"] {
+                let unset = args.find("-u $key ")?
+                assert unset < args.find(" DISPLAY=:1 ")?
+                if fx.env.get_view(key) is .Some(value) { assert unset < args.find(" $key=$value ")? }
+                else { assert !args.contains(" $key=") }
+            }
+            for launch in [linux, fx] {
+                assert launch.env.contains("DEVBENCH_CPU_PROFILE") == (mode >= 2)
+                assert launch.env.contains("DEVBENCH_CPU_SLICES") == (mode == 3)
+                if mode == 3 { assert launch.env.get("DEVBENCH_CPU_SEGMENT_ROWS")? == "128" }
+                else { assert !launch.env.contains("DEVBENCH_CPU_SEGMENT_ROWS") }
+                if mode == 0 { assert !launch.env.contains("DEVBENCH_CPU_LOG") }
+                else { assert launch.env.get("DEVBENCH_CPU_LOG")? == "Z:/test/prof/cpu.csv" }
+                if mode >= 2 { assert launch.env.get("DEVBENCH_CPU_PROFILE")? == "1" }
+            }
+        }
+    }
+}
+
+test "CPU analyzer reports inclusive shares, skipped calls, strict budget and actual QPC trace anchors" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        let csv = "$CPU_HEADER\r\n$CPU_FIRST\r\n$CPU_SECOND"
+        std.sys.write_text("/cpu.csv", csv)?
+        let args: Vec<str> = ["analyze", "cpu", "/cpu.csv", "--budget-ms", "6", "--trace", "/cpu.json"]
+        let output = dispatch(parse_command(args)?)?
+        let doc = std.json.Cursor.new(output)
+        assert !output.contains("enemy_stop")
+        assert doc.field("csv_sha256")?.as_str()? == text_digest(csv)
+        assert doc.field("ticks")?.as_u64()? == 2 && doc.field("missing_ticks")?.as_u64()? == 1
+        assert doc.field("over_budget_ticks")?.as_u64()? == 1 && doc.field("vetoed_ticks")?.as_u64()? == 1
+        let stats = doc.field("subsystems")?
+        let scene = stats.field("scene_tick")?.decode<CpuDistribution>()?
+        assert scene.calls == 2 && scene.mean_ms == 8.0 && scene.p50_ms == 8.0
+        assert scene.p95_ms == 9.8 && scene.p99_ms == 9.96 && scene.max_ms == 10.0 && scene.scene_pct == 100.0
+        let game = stats.field("gameplay_tick")?.decode<CpuDistribution>()?
+        assert game.calls == 1 && game.mean_ms == 4.0 && game.scene_pct == 25.0
+        assert stats.field("layout_stream")?.field("calls")?.as_u64()? == 0
+        assert stats.field("pre_callbacks_hap")?.field("p95_ms")?.as_f64()? == 0.5
+        assert stats.field("combat_hit")?.field("max_ms")?.as_f64()? == 0.1
+        assert stats.field("vfx_update")?.field("max_ms")?.as_f64()? == 0.3
+        let counts = doc.field("entities")?.decode<CpuRange>()?
+        assert counts.min == 40 && counts.mean == 50.0 && counts.max == 60
+        assert doc.field("enemies")?.field("mean")?.as_f64()? == 6.0 && doc.field("npcs")?.field("min")?.as_u64()? == 0
+        let trace = std.sys.Fs.read_text("/cpu.json")?
+        let events = std.json.Cursor.new(trace).field("traceEvents")?
+        let slices = 0u64
+        let counters = 0u64
+        while events.next_elem()? is .Some(event) {
+            let ph = event.field("ph")?.as_str()?
+            if ph == "X" {
+                assert event.field("name")?.as_str()? == "scene_tick" && event.field("tid")?.as_u64()? == 42
+                assert event.field("ts")?.as_f64()? == slices.to_f64() * 10000.0
+                assert event.field("dur")?.as_f64()? == 6000.0 + slices.to_f64() * 4000.0
+                assert event.field("args")?.field("tick")?.as_u64()? == 1 + 2 * slices
+                slices += 1
+            } else if ph == "C" {
+                assert event.field("args")?.field("gameplay_tick")?.as_u64()? == (if counters == 0 { 4000u64 } else { 0u64 })
+                counters += 1
+            }
+        }
+        assert slices == 2 && counters == 2
+        assert (try dispatch(parse_command(args)?)).is_err()
+        assert std.sys.Fs.read_text("/cpu.json")? == trace
+        let default_output = dispatch(parse_command(["analyze", "cpu", "/cpu.csv"])?)?
+        assert std.json.Cursor.new(default_output).field("budget_ms")?.as_f64()? == 8.333
+    } } }
+}
+
+test "CPU CSV rejects malformed, nonmonotone, out-of-range and oversized data before export" {
+    provide { std.sys.MemFs } {
+        for text in ["", CPU_HEADER.clone(), "bad\n$CPU_FIRST", "$CPU_HEADER\n1,2", "$CPU_HEADER\n$CPU_FIRST,5",
+            "$CPU_HEADER\n$CPU_FIRST\n$CPU_FIRST", "$CPU_HEADER\n$CPU_FIRST\n${CPU_SECOND.replace("9010000", "8000000")}",
+            "$CPU_HEADER\n${"1".repeat(16385)}"] {
+            assert (try cpu_rows(text)).is_err()
+        }
+        for bad in [CPU_FIRST.replace("0.125", "NaN"), CPU_FIRST.replace("0.125", "-1"),
+            CPU_FIRST.replace("0.125", ""), CPU_FIRST.replace("4000", "6001"),
+            CPU_FIRST.replace("4000", "-1"), CPU_FIRST.replace("6000", "18446744073709551616"),
+            CPU_FIRST.replace("40,4,0,0", "40,257,0,0"), CPU_FIRST.replace("40,4,0,0", "40,4,257,0")] {
+            assert (try cpu_tick(bad)).is_err()
+        }
+        std.sys.Fs.write("/bad.csv", [255u8])?
+        assert (try analyze_cpu("/bad.csv", 8.333, .Some("/trace"))).is_err()
+        assert !std.sys.Fs.exists("/trace")?
+    }
+}
+
+test "CPU trace streams past the old 4096 tick boundary with full digest" {
+    provide { std.sys.MemFs } {
+        let csv = "$CPU_HEADER\n"
+        for i in 1..=4097u64 {
+            csv.push("$i,$i,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1\n")
+        }
+        std.sys.write_text("/cpu.csv", csv)?
+        let output = analyze_cpu("/cpu.csv", 8.333, .Some("/trace"))?
+        let doc = std.json.Cursor.new(output)
+        assert !doc.field("trace_truncated")?.as_bool()? && doc.field("trace_ticks")?.as_u64()? == 4097
+        let text = std.sys.Fs.read_text("/trace")?
+        assert doc.field("trace_sha256")?.as_str()? == text_digest(text)
+        let events = std.json.Cursor.new(text).field("traceEvents")?
+        let n = 0u64
+        while events.next_elem()? is .Some(_) { n += 1 }
+        assert n == 1 + 2 * 4097
+        assert doc.field("vetoed_ticks")?.as_u64()? == 4097u64
+    }
+}
+
+test "CPU evidence binds command, parsed CSV bytes, output and trace" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let file = "$root/cpu.csv"
+        let trace = "$root/trace.json"
+        let csv = "$CPU_HEADER\n$CPU_FIRST\n"
+        std.sys.write_text(file, csv)?
+        let args: Vec<str> = ["analyze", "cpu", file.clone(), "--trace", trace.clone()]
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let output = analyze_cpu(file, 8.333, .Some(trace.clone()))?
+        record_result(cmd, mut record, output)?
+        record.output_sha256 = text_digest(output)
+        let id = save_record(record, output, paths)?
+        assert verify_evidence(id, "analyze", .None, .None, paths)?.contains("cpu.csv")
+        assert (try verify_evidence(id, "report", .None, .None, paths)).is_err()
+        std.sys.write_text(file, "$csv$CPU_SECOND")?
+        assert (try verify_evidence(id, "analyze", .None, .None, paths)).is_err()
+        assert (try record_result(cmd, mut record, output)).is_err()
+        std.sys.write_text(file, csv)?
+        std.sys.write_text(trace, "{}")?
+        assert (try verify_evidence(id, "analyze", .None, .None, paths)).is_err()
+    }
+}
+
+test "CPU trace is removed on failed evidence publication without deleting an existing or modified file" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer t.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let file = "$root/cpu.csv"
+        let trace = "$root/trace.json"
+        let csv = "$CPU_HEADER\n$CPU_FIRST\n"
+        let args: Vec<str> = ["analyze", "cpu", file.clone(), "--trace", trace.clone()]
+        let cmd = parse_command(args)?
+        for edit in [false, true] {
+            std.sys.write_text(file, csv)?
+            let record = begin_record(cmd, args, paths)?
+            let output = analyze_cpu(file, 8.333, .Some(trace.clone()))?
+            std.sys.write_text(file, "$csv$CPU_SECOND")?
+            if edit { std.sys.write_text(trace, "user edit")? }
+            let failed = try finish_record(cmd, move record, .Ok(output), paths)
+            assert failed.is_err() && std.sys.Fs.exists(trace)? == edit
+        }
+        assert (try analyze_cpu(file, 8.333, .Some(trace.clone()))).is_err()
+        assert std.sys.Fs.read_text(trace)? == "user edit"
+    }
+}
+
+test "Extended CPU logs render measured offsets and retain repeated calls as totals" {
+    provide { std.sys.MemFs } {
+        let intervals = "1,50,0,100,,700,900,1200,1600,2100,2700,3400,3500,3700"
+        let line = "$CPU_FIRST,$intervals"
+        let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n$line\n$CPU_SECOND,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
+        std.sys.write_text("/in", csv)?
+        let result = analyze_cpu("/in", 8.333, .Some("/out"))?
+        assert std.json.Cursor.new(result).field("enemy_stop_ticks")?.as_u64()? == 1
+        let context = std.json.Cursor.new(result).field("enemy_stop_observations")?.field("context")?.decode<EnemyStopContext>()?
+        assert context.changes_across_tick_gaps == 1 && context.first_cycle.is_none()
+        assert context.set_edges.total == 0 && context.clear_edges.total == 0
+        let text = std.sys.Fs.read_text("/out")?
+        let events = std.json.Cursor.new(text).field("traceEvents")?
+        let slices = 0u64
+        let counters = 0u64
+        while events.next_elem()? is .Some(event) {
+            let ph = event.field("ph")?.as_str()?
+            if ph == "X" {
+                slices += 1
+                let name = event.field("name")?.as_str()?
+                assert name != "layout_stream" && name != "combat_hit"
+                if name == "gameplay_tick" {
+                    assert event.field("ts")?.as_f64()? == 50.0 && event.field("dur")?.as_f64()? == 4000.0
+                }
+                if name == "vfx_update" { assert event.field("ts")?.as_f64()? == 3700.0 }
+                if name == "scene_tick" { assert event.field("args")?.field("enemy_stop_flag")?.as_bool()? == (slices == 1) }
+            } else if ph == "C" {
+                counters += 1
+                assert event.field("args")?.field("combat_hit")?.as_u64()? == 100
+            }
+        }
+        assert slices == 13 && counters == 1
+        for bad in ["2,50,0", "1,5000,0", "1,50,1", "1,-1,0", "1,18446744073709551615,0"] {
+            assert (try cpu_tick(line.replace("1,50,0", bad), true)).is_err()
+        }
+        assert (try cpu_tick(line)).is_err()
+        assert (try cpu_tick(CPU_FIRST, true)).is_err()
+    }
+}
+
+test "CPU trace keeps adjacent rounded calls inside gameplay and preserves raw timings" {
+    let offsets = "0,50,0,100,,700,900,1200,1600,2100,2700,3400,3499,3751"
+    let row = cpu_tick("$CPU_FIRST,$offsets", true)?
+    assert cpu_slice_duration(row, 11, 6000) == .Some(99.0)
+    assert cpu_slice_duration(row, 13, 6000) == .Some(299.0)
+    let text = cpu_events([row.clone()], row.data.qpc_us, 0)
+    let events = std.json.Cursor.new(text)
+    let seen = false
+    while events.next_elem()? is .Some(event) {
+        if event.field("name")?.as_str()? == "camera" {
+            assert event.field("args")?.field("measured_us")?.as_u64()? == 100
+            assert event.field("dur")?.as_f64()? == 99.0 && event.field("ts")?.as_f64()? == 3400.0
+            seen = true
+        }
+    }
+    assert seen && row.us[11] == 100
+    row.offsets[11] = 3400
+    assert cpu_slice_duration(row, 11, 6000).is_none()
+    assert cpu_slice_duration(row, 12, 6000) == .Some(200.0)
+    assert cpu_events([row.clone()], row.data.qpc_us, 0).contains("\"ph\":\"I\"")
+}
+
+test "CPU trace uses the next scene start at both batch and segment boundaries" {
+    provide { std.sys.MemFs } {
+        let first = "$CPU_HEADER\n"
+        for i in 1..=128u64 {
+            first.push("$i,${i * 10},5,11,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0\n")
+        }
+        let last = "129,1290,5,11,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0\n"
+        std.sys.write_text("/part", first)?
+        std.sys.write_text("/part.1", "$CPU_HEADER\n$last")?
+        std.sys.write_text("/all", "$first$last")?
+        let _ = analyze_cpu("/part", 8.333, .Some("/multi"), 2)?
+        let _ = analyze_cpu("/all", 8.333, .Some("/single"))?
+        let text = std.sys.Fs.read_text("/single")?
+        assert text == std.sys.Fs.read_text("/multi")?
+        let events = std.json.Cursor.new(text).field("traceEvents")?
+        let count = 0u64
+        while events.next_elem()? is .Some(event) {
+            if event.field("ph")?.as_str()? != "X" { continue }
+            count += 1
+            assert event.field("args")?.field("scene_us")?.as_u64()? == 11
+            assert event.field("dur")?.as_f64()? == (if count == 129 { 11.0 } else { 10.0 })
+        }
+        assert count == 129
+    }
+}
+
+priv fn fixture_cpu_segment(start: u64, count: u64) -> str {
+    let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n"
+    for i in start..(start + count) {
+        csv.push("$i,$i,5,50,45,1,1,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,2,3,4,5,6,7,8,9,10,11,12,13\n")
+    }
+    csv
+}
+
+test "CPU sweeps preserve segment boundaries and reject incomplete or reordered exports" {
+    provide { std.sys.MemFs } {
+        let json = fixture_cpu_status().replace("\"written\":1", "\"written\":129,\"segment_rows\":128")
+            .replace("\"segment\":0", "\"segment\":1")
+        let status = std.json.Value.parse(json)?
+        let first = fixture_cpu_segment(1, 128)
+        let last = fixture_cpu_segment(129, 1)
+        let hashes = Vec.new<str>()
+        std.sys.write_text("/cpu.csv", first)?
+        let missing = Vec.new<str>()
+        assert (try collect_cpu_segments("/cpu.csv", status, .Some(128), mut missing)).is_err()
+        std.sys.write_text("/cpu.csv.1", last)?
+        std.sys.write_text("/cpu.csv.2", "stale")?
+        let combined = collect_cpu_segments("/cpu.csv", status, .Some(128), mut hashes)?
+        assert combined == fixture_cpu_segment(1, 129)
+        assert hashes.len() == 2 && hashes[0] == text_digest(first) && hashes[1] == text_digest(last)
+        std.sys.write_text("/export", combined)?
+        assert checked_cpu_log("/export", status, .Some(128), hashes)? == combined
+        assert (try checked_cpu_log("/export", status, .Some(128))).is_err()
+        assert (try checked_cpu_log("/export", status, .Some(256), hashes)).is_err()
+        assert (try checked_cpu_log("/export", status, .Some(128), [hashes[1].clone(), hashes[0].clone()])).is_err()
+        for bad in [json.replace("\"segment\":1", "\"segment\":0"), json.replace(":129", ":250001"),
+                    json.replace(":129", ":0"), json.replace(":128", ":127"), json.replace(":128", ":80001")] {
+            let invalid = std.json.Value.parse(bad)?
+            assert (try cpu_recorded_rows(invalid)).is_err()
+        }
+        for bad in [fixture_cpu_segment(128, 1), fixture_cpu_segment(129, 2), "bad\n", last.trim()] {
+            std.sys.write_text("/cpu.csv.1", bad)?
+            let scratch = Vec.new<str>()
+            assert (try collect_cpu_segments("/cpu.csv", status, .Some(128), mut scratch)).is_err()
+        }
+        std.sys.write_text("/cpu.csv", fixture_cpu_segment(1, 127))?
+        std.sys.write_text("/cpu.csv.1", fixture_cpu_segment(128, 2))?
+        let scratch = Vec.new<str>()
+        assert (try collect_cpu_segments("/cpu.csv", status, .Some(128), mut scratch)).is_err()
+    }
+}
+
+test "Enemy stop cycles need continuous gameplay with a stable registered population" {
+    let rows = cpu_rows(fixture_cpu_segment(1, 5))?
+    for i in 0..rows.len() {
+        rows[i].data.enemies = 3
+        rows[i].data.enemy_stop_flag = .Some(i == 1 || i == 2 || i == 4)
+    }
+    let result = enemy_stop_observations(rows)
+    assert result.gameplay_ticks_with_enemies == 5 && result.flagged_gameplay_ticks_with_enemies == 3
+    assert result.set_edges == 2 && result.clear_edges == 1 && result.complete_cycles == 1
+    let cycle = result.context.first_cycle ?? fail runtime_err("Expected a complete flag cycle")
+    assert cycle.set_tick == 2 && cycle.clear_tick == 4
+    assert cycle.tid == 5 && cycle.enemies_at_set == 3 && cycle.set_qpc_us == 2 && cycle.elapsed_us == 2
+    assert !cycle.registration_changed && !cycle.vetoed && !cycle.gameplay_skipped && !cycle.no_enemies
+    for i in 0..6u64 {
+        let changed = rows.clone()
+        match i {
+            0 => changed[2].data.enemies = 0,
+            1 => changed[2].data.sim_veto = 1,
+            2 => changed[2].data.tid = 6,
+            3 => changed[2].data.enemies = 4,
+            4 => changed[2].us[1] = 0,
+            _ => changed[0].data.tick = 0,
+        }
+        let partial = enemy_stop_observations(changed)
+        assert partial.complete_cycles == 0 && partial.first_cycle.is_none()
+    }
+}
+
+test "Enemy stop context records registration changes and overlapping conditions without qualifying them" {
+    let rows = cpu_rows(fixture_cpu_segment(100, 8))?
+    // Both edges of the first cycle coincide with a registration change.
+    // The veto and skipped gameplay call occur strictly between the edges.
+    for i in 0..rows.len() {
+        rows[i].data.enemies = if i == 0 || i == 2 || i == 4 { 0u64 } else { 3u64 }
+        rows[i].data.enemy_stop_flag = .Some((i >= 1 && i <= 3) || i == 6)
+    }
+    rows[2].data.sim_veto = 1
+    rows[2].us[1] = 0
+    let result = enemy_stop_observations(rows)
+    assert result.gameplay_ticks_with_enemies == 5 && result.flagged_gameplay_ticks_with_enemies == 3
+    assert result.set_edges == 1 && result.clear_edges == 1 && result.complete_cycles == 1
+    let c = result.context
+    assert c.flagged_vetoed_ticks == 1 && c.flagged_skipped_gameplay_ticks == 1 && c.flagged_no_enemies_ticks == 1
+    assert c.set_edges.total == 2 && c.set_edges.registration_changed == 1 && c.set_edges.no_enemies == 1
+    assert c.clear_edges.total == 2 && c.clear_edges.registration_changed == 1 && c.clear_edges.no_enemies == 1
+    assert c.set_edges.vetoed == 0 && c.clear_edges.gameplay_skipped == 0
+    assert c.complete_cycles == 2
+    let cycle = c.first_cycle ?? fail runtime_err("Expected the first observed cycle")
+    assert cycle.set_tick == 101 && cycle.clear_tick == 104
+    assert cycle.registration_changed && cycle.vetoed && cycle.gameplay_skipped && cycle.no_enemies
+    let clean = result.first_cycle ?? fail runtime_err("Expected the later eligible cycle")
+    assert clean.set_tick == 106 && clean.clear_tick == 107 && clean.enemies_at_set == 3
+
+    rows[0].data.sim_veto = 1
+    rows[4].us[1] = 0
+    let endpoint = enemy_stop_observations(rows)
+    assert endpoint.context.set_edges.vetoed == 1 && endpoint.context.clear_edges.gameplay_skipped == 1
+    assert endpoint.context.flagged_vetoed_ticks == 1 && endpoint.context.flagged_skipped_gameplay_ticks == 1
+}
+
+test "Enemy stop context separates gaps and thread changes from witnessed edges" {
+    for mode in 0..3u64 {
+        let rows = cpu_rows(fixture_cpu_segment(0, 5))?
+        for i in 0..rows.len() {
+            rows[i].data.enemy_stop_flag = .Some(i % 2 == 0)
+            rows[i].data.enemies = 1
+            if i >= 3 {
+                if mode != 1 { rows[i].data.tick += 1 }
+                if mode != 0 { rows[i].data.tid = 6 }
+            }
+        }
+        let result = enemy_stop_observations(rows)
+        assert result.set_edges == 2 && result.clear_edges == 1 && result.complete_cycles == 0
+        let c = result.context
+        assert c.changes_across_tick_gaps == (if mode == 1 { 0u64 } else { 1u64 })
+        assert c.changes_across_threads == (if mode == 0 { 0u64 } else { 1u64 })
+        assert c.set_edges.total == 2 && c.clear_edges.total == 1
+        assert c.complete_cycles == 0 && c.first_cycle.is_none()
+    }
+}
+
+test "CPU sweep verification checks source counts and segment contents on the native runner" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer t.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let args = "sweep --build stock --locations flooded_city --profile-only --cpu-slices --cpu-segment-rows 128".split(" ")
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let output = "$root/summary.json"
+        let source = fixture_cpu_status().replace("\"written\":1", "\"written\":129,\"segment_rows\":128")
+            .replace("\"segment\":0", "\"segment\":1")
+        let counts = "{\"neither\":0,\"simulation_only\":26,\"camera_only\":103,\"both\":0}"
+        let status = source.replace("\"written\":", "\"enemy_stop_sources\":$counts,\"written\":")
+        let digests: Vec<str> = [text_digest(fixture_cpu_segment(1, 128)), text_digest(fixture_cpu_segment(129, 1))]
+        let hashes = std.json.encode(digests)
+        let summary = "{\"results\":[],\"profile_only\":true,\"fps_comparable\":false,\"cpu_recording\":$status,\"cpu_segment_sha256\":$hashes}"
+        fixture_file("$root/cpu.csv", fixture_cpu_segment(1, 129))?
+        fixture_file(output, summary)?
+        record_result(cmd, mut record, output)?
+        record.output_sha256 = text_digest(output)
+        let id = save_record(record, output, paths)?
+        assert verify_evidence(id, "sweep", .None, .Some("stock"), paths)?.contains("--cpu-segment-rows")
+        let changed_args = record.clone()
+        changed_args.argv = "sweep --build stock --locations flooded_city --profile-only".split(" ")
+        let unexpected = save_record(changed_args, output, paths)?
+        assert (try verify_evidence(unexpected, "sweep", .None, .Some("stock"), paths)).is_err()
+        let _ = changed_args.artifacts.remove(host_realpath("$root/cpu.csv")?)
+        let unbound = save_record(changed_args, output, paths)?
+        assert (try verify_evidence(unbound, "sweep", .None, .Some("stock"), paths)).is_err()
+        changed_args.argv = "sweep --build stock --locations flooded_city --cpu-slices".split(" ")
+        let invalid = save_record(changed_args, output, paths)?
+        assert (try verify_evidence(invalid, "sweep", .None, .Some("stock"), paths)).is_err()
+        for changed in [summary.replace("\"neither\":0", "\"neither\":1"),
+                        summary.replace("\"both\":0", "\"both\":18446744073709551615"),
+                        summary.replace("camera_only", "missing"), summary.replace(hashes, "[]"),
+                        summary.replace("segment_rows\":128", "segment_rows\":129")] {
+            fixture_file(output, changed)?
+            record_artifact(mut record, output)?
+            let bad = save_record(record, output, paths)?
+            assert (try verify_evidence(bad, "sweep", .None, .Some("stock"), paths)).is_err()
+        }
+    }
+}
+
+priv fn enemy_stop_observations(rows: [CpuTick]) -> EnemyStopObservations {
+    let series = CpuSeries{}
+    observe_cpu_stops(mut series, rows)
+    series.stops
+}
+
+test "CPU series preserves exact statistics and a stop cycle across two rotation boundaries" {
+    provide { std.Unsafe } { provide { DevbenchRuntime } { provide { std.sys.MemFs } {
+        let header = "$CPU_HEADER$CPU_SLICE_SUFFIX\n"
+        let body = "45,1,1,0,1,1,1,1,1,1,1,1,1,1,1,3,0,0"
+        let offsets = "1,2,3,4,5,6,7,8,9,10,11,12,13"
+        let one = "${header}1,1,5,50,$body,0,$offsets\n"
+        let two = "${header}2,101,5,100,$body,1,$offsets\n"
+        let three = "${header}3,201,5,100,$body,0,$offsets\n"
+        let full = "$one${two[header.len()..]}${three[header.len()..]}"
+        std.sys.write_text("/part", one)?
+        std.sys.write_text("/part.1", two)?
+        std.sys.write_text("/part.2", three)?
+        std.sys.write_text("/all", full)?
+        let arg = "analyze cpu /part --segments 3 --budget-ms 0.05 --trace /series"
+        let output = dispatch(parse_command(arg.split(" "))?)?
+        let doc = std.json.Cursor.new(output)
+        assert doc.field("cpu_segment_sha256")?.decode<Vec<str>>()? == [text_digest(one), text_digest(two), text_digest(three)].to_vec()
+        assert doc.field("csv_sha256")?.as_str()? == text_digest(one)
+        assert doc.field("ticks")?.as_u64()? == 3 && doc.field("trace_ticks")?.as_u64()? == 3
+        assert doc.field("over_budget_ticks")?.as_u64()? == 2 && doc.field("enemy_stop_ticks")?.as_u64()? == 1
+        let cycle = doc.field("enemy_stop_observations")?.field("first_cycle")?
+        assert cycle.field("set_tick")?.as_u64()? == 2 && cycle.field("clear_tick")?.as_u64()? == 3
+        assert cycle.field("elapsed_us")?.as_u64()? == 100
+        let scene = doc.field("subsystems")?.field("scene_tick")?.decode<CpuDistribution>()?
+        assert scene.calls == 3 && scene.p50_ms == 0.1 && scene.p95_ms == 0.1 && scene.p99_ms == 0.1
+        let single = analyze_cpu("/all", 0.05, .Some("/single"))?
+        assert !single.contains("cpu_segment_sha256")
+        assert std.sys.Fs.read_text("/single")? == std.sys.Fs.read_text("/series")?
+        let first = analyze_cpu("/part", 0.05, .None)?
+        assert std.json.Cursor.new(first).field("ticks")?.as_u64()? == 1
+        assert (try analyze_cpu("/part", 0.05, .Some("/series"), 3)).is_err()
+        assert std.sys.Fs.read_text("/single")? == std.sys.Fs.read_text("/series")?
+    } } }
+}
+
+test "CPU segment counts, missing files, format switches and reordered samples fail without partial traces" {
+    provide { std.sys.MemFs } {
+        for count in ["0", "4097", "-1", "unknown"] {
+            let cmd: Option<DevCommand> = try parse_command(["analyze", "cpu", "/part", "--segments", count.clone()])
+            assert cmd.is_none()
+        }
+        let first = fixture_cpu_segment(10, 2)
+        std.sys.write_text("/part", first)?
+        assert (try analyze_cpu("/part", 8.333, .Some("/trace"), 2)).is_err()
+        assert !std.sys.Fs.exists("/trace")?
+        for bad in [first.clone(), fixture_cpu_segment(12, 1).replace("12,12,5,", "12,11,5,"),
+            fixture_cpu_segment(12, 1).replace("12,12,5,", "11,12,5,"), "$CPU_HEADER\n$CPU_SECOND", "", "invalid"] {
+            std.sys.write_text("/part.1", bad)?
+            assert (try analyze_cpu("/part", 8.333, .Some("/trace"), 2)).is_err()
+            assert !std.sys.Fs.exists("/trace")?
+        }
+    }
+}
+
+test "CPU series verification checks the bytes of every segment including an intermediate file" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        defer tmp.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let file = "$root/cpu.csv"
+        std.sys.write_text(file, fixture_cpu_segment(1, 1))?
+        std.sys.write_text("$file.1", fixture_cpu_segment(2, 1))?
+        std.sys.write_text("$file.2", fixture_cpu_segment(3, 1))?
+        let args: Vec<str> = ["analyze", "cpu", file.clone(), "--segments", "3"]
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let output = analyze_cpu(file, 8.333, .None, 3)?
+        record_result(cmd, mut record, output)?
+        record.output_sha256 = text_digest(output)
+        let id = save_record(record, output, paths)?
+        assert record.artifacts.len() == 3
+        assert verify_evidence(id, "analyze", .None, .None, paths)?.contains("cpu.csv.2")
+        std.sys.write_text("$file.1", fixture_cpu_segment(2, 1).replace(",50,", ",60,"))?
+        assert (try verify_evidence(id, "analyze", .None, .None, paths)).is_err()
+        assert (try record_result(cmd, mut record, output)).is_err()
+    }
+}

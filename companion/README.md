@@ -45,8 +45,15 @@ To check the Windows callbacks and DLL, supply MinGW `g++` and set
 DEVBENCH_TEST_WINE="/path/to/bin/wine" ./companion/build.sh --check
 ```
 
-The Windows check uses a temporary home and prefix without a display or
-inherited game flags. It loads the DLL under a distinct filename, checks
+The Windows check uses a temporary home, private runtime directory and
+prefix without a display or inherited game flags. On a Linux Steam host,
+`DEVBENCH_TEST_WINE="$HOME/.local/share/Steam/steamapps/common/Proton 11.0/files/bin/wine"`
+selects the Proton Wine binary. The Windows test client feeds 250,001
+synthetic ticks through the real CPU queue, writer thread and stop/start
+commands. The test checks all four CSV headers, row order and rollover
+every 80,000 rows. The fixture entry point is excluded from the shipping DLL.
+
+The client loads the DLL under a distinct filename, checks
 lazy XInput lookup and confirms that the enabled proxy rejects the synthetic
 test host before opening a listener. These tests run without Steam or the
 game. The separate [FX SteamOS smoke test](../docs/fx-steamos-smoke.md)
@@ -73,8 +80,10 @@ again before changing compilers.
 The default path forwards XInput only. An explicit IPC port or
 `DEVBENCH_ENABLE=1` starts the worker. [guard.blood](core/src/guard.blood)
 validates the image against [offsets.blood](core/src/offsets.blood) and checks
-the signatures again before installing the paired calls. It resumes paused
-threads before writing diagnostics.
+the signatures again before installing the selected calls. The default pair
+measures inclusive scene time and controls the camera. [CPU profiling](../docs/cpu-profiling.md)
+can add 13 gameplay calls at startup. The installer resumes paused threads
+before writing diagnostics.
 
 The single socket worker accepts one newline-terminated request per loopback
 connection, up to 8192 bytes including the newline. It decodes escapes in

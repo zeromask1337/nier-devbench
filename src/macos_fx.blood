@@ -131,7 +131,7 @@ priv fn fx_request(argv: Vec<str>) -> (Vec<str>, Option<str>, Vec<str>) fails { 
     }
     let cmd = parse_command(args) catch { _ => fail bad }
     let builds: Vec<str> = match cmd {
-        .Sweep { build, run, .. } if run.out.is_none() => [build.clone()],
+        .Sweep { build, run, proton_amd_contrib: false, .. } if run.out.is_none() => [build.clone()],
         .Abba { a, b, run, .. } if run.out.is_none() => [a.clone(), b.clone()],
         _ => fail bad,
     }
@@ -180,10 +180,11 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
             (stage.name == "fx-msaa" && !is_hex64(stage.layer_sha256)) { fail bad }
     }
     let base = std.path.parent(output) ?? fail bad
+    let cpu = cmd is .Sweep { cpu_slices: true, profile_only: true, .. }
     for path in guest.artifacts.keys_view() {
         if path == FX_TELEMETRY { continue }
         let name = std.path.file_name(path) ?? fail bad
-        if path != "$base/$name" || (name != "summary.json" && !name.ends_with(".png")) ||
+        if path != "$base/$name" || (name != "summary.json" && !name.ends_with(".png") && !(cpu && name == "cpu.csv")) ||
             guest.artifacts.get_view(path) != record.artifacts.get_view("$dir/result/$name") { fail bad }
     }
     let summary = fx_bound(record, "$dir/result/summary.json")?
@@ -206,6 +207,10 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
             }
         }
     }
+    if cpu {
+        verify_cpu_sweep(cmd, doc, "$dir/result/cpu.csv", guest.artifacts.get("$base/cpu.csv") ?? "")?
+        let _ = captures.insert("cpu.csv")
+    } else { check_no_cpu_recording(doc)? }
     if rows_seen == 0 || captures.len() + 2 != guest.artifacts.len() { fail bad }
 }
 

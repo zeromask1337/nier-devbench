@@ -6,6 +6,17 @@ Forest Kingdom's restart can trigger a scripted ambush. Keep it in a
 separate **stress run** with its own output directory and report its results
 separately from quiet views. Keep slow visits as well as fast ones.
 
+## Preparing a sample
+
+Before teleporting or pinning, DevBench checks the requested phase group,
+subphase, gameplay status and fade. A camera lock may be acknowledged a
+few ticks before the new pose reaches the main camera. Preparation waits
+for the still view to match the requested eye, target and up vector within
+0.01 and the requested vertical field of view within 0.05 degrees. Loading
+or a stale pose restarts the consecutive frame count. Timed snapshots
+include the raw `phase_pending` word when available. It can stay set in
+normal gameplay.
+
 ## Choosing a policy
 
 By default, DevBench keeps every measured row accepted by the GPU guard.

@@ -1,0 +1,177 @@
+namespace companion
+
+// Slots 0 and 1 are inclusive. The other slots follow the gameplay calls.
+@repr(C) @derive(Copy)
+priv struct CpuTimer {
+    calls: u64 = 0
+    total_us: u64 = 0
+    max_us: u64 = 0
+    last_us: u64 = 0
+}
+
+priv fn CpuTimer.merge(mut t: CpuTimer, sample: CpuTimer) {
+    if sample.calls == 0 { return }
+    t.calls += sample.calls
+    t.total_us += sample.total_us
+    t.max_us = std.num.max(t.max_us, sample.max_us)
+    t.last_us = sample.last_us
+}
+
+@repr(C) @derive(Copy)
+priv struct CpuTimings { timers: [CpuTimer; 14] = [CpuTimer{}; 14] }
+
+// Sum QPC differences before rounding. Applying the one-microsecond minimum
+// to each call separately can make a repeated site exceed its whole scene.
+@repr(C) @derive(Copy)
+priv struct CpuCalls {
+    count: u64 = 0
+    start: i64 = 0
+    total: i64 = 0
+    longest: i64 = 0
+    last: i64 = 0
+}
+
+priv fn cpu_call(mut calls: CpuCalls, start: i64, end: i64) {
+    calls.count += 1
+    calls.start = start
+    calls.last = std.num.max(0i64, end - start)
+    calls.longest = std.num.max(calls.longest, calls.last)
+    calls.total += calls.last
+}
+
+priv fn cpu_timer(calls: CpuCalls, frequency: i64) -> CpuTimer {
+    if calls.count == 0 { return CpuTimer{} }
+    let sample = cpu_sample(0, calls.total, frequency)
+    if calls.count > 1 {
+        sample.calls = calls.count
+        sample.max_us = std.num.max(1u64, cpu_us(calls.longest, frequency))
+        sample.last_us = std.num.max(1u64, cpu_us(calls.last, frequency))
+    }
+    sample
+}
+
+@repr(C) @derive(Copy)
+priv struct CpuTickCalls { sites: [CpuCalls; 13] = [CpuCalls{}; 13] }
+
+@repr(C) @derive(Copy)
+priv struct CpuRow {
+    tick: u64 = 0
+    qpc_us: u64 = 0
+    tid: u32 = 0
+    us: [u64; 14] = [0u64; 14]
+    hap_ms: f32 = 0.0
+    entities: u32 = 0
+    enemies: u32 = 0
+    npcs: u32 = 0
+    sim_veto: u32 = 0
+    enemy_stop_mask: u32 = 0
+    offsets: [u64; 13] = [0u64; 13]
+}
+
+@repr(C) @derive(Copy)
+priv struct CpuStats {
+    totals: CpuTimings = CpuTimings{}
+    last: CpuRow = CpuRow{}
+    profile: u8 = 0
+}
+
+priv fn cpu_observe(mut stats: CpuStats, timings: CpuTimings, row: CpuRow) {
+    stats.last = row
+    for i in 0..timings.timers.len() {
+        stats.totals.timers[i].merge(timings.timers[i])
+        stats.last.us[i] = timings.timers[i].total_us
+    }
+}
+
+// Convert the difference first. Zero in a duration column means skipped.
+priv fn cpu_us(ticks: i64, frequency: i64) -> u64 {
+    if ticks <= 0 || frequency <= 0 { return 0 }
+    (ticks.to_f64() * 1000000.0 / frequency.to_f64() + 0.5).to_u64()
+}
+
+priv fn cpu_sample(start: i64, end: i64, frequency: i64) -> CpuTimer {
+    let us = std.num.max(1u64, cpu_us(end - start, frequency))
+    CpuTimer { calls: 1, total_us: us, last_us: us, max_us: us }
+}
+
+// The caller ignores the return at all 13 sites. Only the pre-callback
+// site passes a float. Keep it in Win64's second argument slot (XMM1).
+@c_fn("ndb_subsystem")
+priv fn subsystem(obj: u64, dt: f32, flags: u32, index: u8) {
+    provide { std.Unsafe } { provide { Win, Engine } {
+        let i = index.to_u64()
+        let target = base() + CPU_SITES[i].target
+        let start = now()
+        match i {
+            0 | 1 | 7 | 10 | 12 => Engine.update(target),
+            2 => Engine.update_callbacks(target, obj, dt, flags),
+            _ => Engine.update_object(target, obj),
+        }
+        let end = now()
+        if Win.tls_get(load<u32>(slot(TLS_INDEX))) == 1 {
+            let addr = slot(CPU_TIMINGS) + i * std.mem.size_of<CpuCalls>()
+            let calls = load<CpuCalls>(addr)
+            cpu_call(mut calls, start, end)
+            store(addr, calls)
+        }
+    } }
+}
+
+priv fn manager_readable(ptr: u64, mem: Region) -> bool {
+    ptr >= 65536 && ptr % 8 == 0 && ptr <= std.u64.MAX - 32 &&
+        mem.state == 0x1000 && (mem.access & 0x100) == 0 && (mem.access & 0xee) != 0 &&
+        ptr >= mem.address && mem.size >= 32 && ptr - mem.address <= mem.size - 32
+}
+
+priv fn manager_count(count: u64) -> u32 {
+    if count <= 256 { count.to_u32() } else { 0 }
+}
+
+priv fn registered(image: u64, rva: u64, vtable: u64) -> u32 needs { Win, std.Unsafe } {
+    let ptr = load<u64>(image + rva)
+    let mem = Region{}
+    if ptr == 0 || Win.query(ptr, mut mem, 48) != 48 || !manager_readable(ptr, mem) ||
+       load<u64>(ptr) != image + vtable { return 0 }
+    manager_count(load<u64>(ptr + 0x18))
+}
+
+// Keep the two native inputs separate. Only their OR is part of the CSV.
+priv fn enemy_stop_mask(sim: u32, camera_flags: u32) -> u32 {
+    ((sim >> RVA_ENEMY_STOP_FLAG_BIT) & 1) | (((camera_flags >> RVA_ENEMY_STOP_FLAG_BIT) & 1) << 1)
+}
+
+priv fn publish_cpu(image: u64, tick: i64, tid: u32, start: i64, end: i64) needs { Win, std.Unsafe } {
+    let frequency = hz()
+    let timings = CpuTimings{}
+    timings.timers[0] = cpu_sample(start, end, frequency)
+    let entities = load<u32>(image + RVA_ENTITY_LIVE_COUNT)
+    let row = CpuRow {
+        tick: tick.to_u64(), tid, qpc_us: cpu_us(start, frequency),
+        hap_ms: load<f32>(image + RVA_HAP_TIMER_MS),
+        entities: if entities <= load<u32>(image + RVA_ENTITY_CAPACITY) { entities } else { 0 },
+        enemies: registered(image, RVA_EMBASE_MANAGER, RVA_EMBASE_VTABLE),
+        npcs: registered(image, RVA_NPC_MANAGER, RVA_NPC_VTABLE),
+        sim_veto: load<u32>(image + RVA_SIMULATION_VETO),
+        enemy_stop_mask: enemy_stop_mask(load<u32>(image + RVA_SIMULATION_FLAGS), load<u32>(image + RVA_CAMERA_FLAGS)),
+    }
+    // A repeated site has a total but no single interval. Leave its
+    // offset unavailable so the reader can render it as a counter.
+    for i in 0..row.offsets.len() {
+        let calls = load<CpuCalls>(slot(CPU_TIMINGS) + i * std.mem.size_of<CpuCalls>())
+        timings.timers[i + 1] = cpu_timer(calls, frequency)
+        if calls.count == 1 { row.offsets[i] = cpu_us(calls.start - start, frequency) }
+        if calls.count > 1 { row.offsets[i] = std.u64.MAX }
+    }
+    Win.lock(slot(CPU_LOCK))
+    let stats = load<CpuStats>(slot(CPU_STATS))
+    cpu_observe(mut stats, timings, row)
+    store(slot(CPU_STATS), stats)
+    let queue = load<CpuQueue>(slot(CPU_QUEUE))
+    let wake = false
+    if queue.recording != 0 {
+        if cpu_push(mut queue, mut wake) is .Some(i) { store(queue.rows + i * std.mem.size_of<CpuRow>(), stats.last) }
+        store(slot(CPU_QUEUE), queue)
+    }
+    Win.unlock(slot(CPU_LOCK))
+    if wake { Win.wake(slot(CPU_READY)) }
+}

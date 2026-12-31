@@ -122,6 +122,22 @@ priv fn check_record_files(id: str, record: CommandRecord, paths: RunnerPaths)
     verify_artifacts(record)?
 }
 
+priv fn verify_proton_sweep(doc: std.json.Value, requested: bool, backend: str) fails { DevError } {
+    let bad = runtime_err("Inconsistent supplemental Proton component evidence")
+    let digest = doc.get_view("proton_amd_sha256")
+    let plan = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
+    let staged = plan.get_view("proton_amd_contrib")
+    if !requested {
+        if digest.is_some() || staged.is_some() { fail bad }
+        return
+    }
+    if backend != "linux-nvidia" || (staged ?? fail bad).as_bool() != .Some(true) ||
+        !is_hex64((digest ?? fail bad).as_str() ?? "") ||
+        (doc.get_view("profile_only") ?? fail bad).as_bool() != .Some(true) ||
+        (doc.get_view("fps_comparable") ?? fail bad).as_bool() != .Some(false) ||
+        (doc.get_view("results") ?? fail bad).len() != 0 { fail bad }
+}
+
 priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     let record = read_record(id, paths)?
@@ -135,15 +151,48 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         fail runtime_err("Evidence $id does not show a successful $command")
     }
     check_record_files(id, record, paths)?
+    if command == "test-nvr" {
+        let bad = runtime_err("Invalid renderer test receipt")
+        let cmd = parse_command(record.argv) catch { _ => fail bad }
+        let .TestNvr { require_nvidia, spirv_replay, .. } = cmd else { fail bad }
+        if require_nvidia || spirv_replay.is_some() {
+            let output = read_evidence_text("${receipt_dir(paths)?}/$id.out")?
+            if text_digest(output) != record.output_sha256 { fail bad }
+            if require_nvidia { check_nvidia_output(output)? }
+            if spirv_replay is .Some(spec) {
+                let replay = parse_spirv_replay(spec, paths.state_root)?
+                if record.artifacts.len() != replay.hashes.len() { fail bad }
+                for hash in replay.hashes {
+                    if record.artifacts.get_view("${replay.dir}/$hash.spv") != .Some(hash) { fail bad }
+                }
+                check_replay_output(replay, output)?
+            }
+        }
+    }
     if runner_has(["sweep", "abba", "discover", "vvl"], command) {
+        let sweep: Option<DevCommand> = if command == "sweep" {
+            .Some(parse_command(record.argv) catch { _ => fail value_err("Invalid sweep arguments") })
+        } else { .None }
+        let cpu = sweep is .Some(.Sweep { cpu_slices: true, .. })
+        let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
+        let verified_summary = false
         for file in record.artifacts.keys_view() {
+            if !cpu && file.ends_with("/cpu.csv") { fail value_err("Unexpected CPU artifact") }
             if file.ends_with("/summary.json") {
                 let json = read_evidence_text(file)?
                 if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
                 let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary_platform(doc)?, record.identity)?
+                verify_proton_sweep(doc, supplemental, record.identity.backend)?
+                if cpu {
+                    let dir = std.path.parent(file) ?? fail value_err("Expected a CPU sweep directory")
+                    let csv = "$dir/cpu.csv"
+                    verify_cpu_sweep(sweep ?? fail value_err("Expected CPU sweep"), doc, csv, record.artifacts.get(csv) ?? "")?
+                } else { check_no_cpu_recording(doc)? }
+                verified_summary = true
             }
         }
+        if (cpu || supplemental) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
     }
     if command == "build-nvr" {
         let path = record.stage_path
@@ -272,6 +321,10 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
         },
         .Sweep { .. } | .Abba { .. } | .Discover { .. } | .Vvl { .. } | .Report { .. } => {
             record_artifact(mut record, output)?
+            if cmd is .Sweep { cpu_slices: true, .. } {
+                let dir = std.path.parent(output) ?? "."
+                record_artifact(mut record, "$dir/cpu.csv")?
+            }
             if record.identity.backend == "fx-steamos" && (cmd is .Sweep { .. } || cmd is .Abba { .. }) {
                 let json = profile_text(output)?
                 let summary = std.json.decode<RunSummary>(json) catch { e => fail json_to_dev(e) }
@@ -286,6 +339,25 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
             }
         },
         .Analyze(.Capture { .. }) => record_artifact(mut record, output)?,
+        .Analyze(.Cpu { path, trace, segments, .. }) => {
+            // Bind the bytes actually parsed. Reject a recording which grew
+            // while we were summarizing it.
+            let doc = std.json.Cursor.new(output)
+            let hash = doc.str_or("csv_sha256", "") catch { e => fail json_to_dev(e) }
+            record.artifacts.insert(host_realpath(path)?, hash.clone())
+            if segments > 1 {
+                let hashes = doc.field("cpu_segment_sha256")?.decode<Vec<str>>() catch { e => fail json_to_dev(e) }
+                if hashes.len() != segments || hashes[0] != hash { fail value_err("Invalid CPU segment digests") }
+                for i in 1..segments {
+                    record.artifacts.insert(host_realpath("$path.$i")?, hashes[i].clone())
+                }
+            }
+            if trace is .Some(file) {
+                let digest = doc.str_or("trace_sha256", "") catch { e => fail json_to_dev(e) }
+                record.artifacts.insert(host_realpath(file)?, digest.clone())
+            }
+            verify_artifacts(record)?
+        },
         .Analyze(.Spirv { path, sha256 }) => {
             record.artifacts.insert(expand_home(path, home), to_lower_ascii(sha256))
             verify_artifacts(record)?
@@ -341,8 +413,29 @@ priv fn telemetry_path(path: Option<str>) -> Option<str> fails { DevError } {
     .None
 }
 
+// A successful CPU dispatch created its trace exclusively. Keep the cleanup
+// guard alive through input revalidation and receipt storage. Leave an
+// edited or replaced destination alone, including symlinks.
+priv fn discard_cpu_trace(path: str, created: HostStat, output: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let expected = std.json.Cursor.new(output).str_or("trace_sha256", "") catch { e => fail json_to_dev(e) }
+    if !is_hex64(expected) || host_stat(path)?.is_file == 0 || digest_file(path)? != expected { return }
+    let current = host_stat(path)?
+    if current.is_file != 0 && current.dev == created.dev && current.ino == created.ino {
+        profiler_unlink(path)?
+    }
+}
+
 priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Result<str, DevError>, paths: RunnerPaths)
     -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, HostBridge, std.sys.Stdio } fails { DevError } {
+    let created = if result.is_ok() && cmd is .Analyze(.Cpu { trace: .Some(file), .. }) {
+        host_stat(file)?
+    } else { HostStat{} }
+    errdefer {
+        if created.is_file != 0 && cmd is .Analyze(.Cpu { trace: .Some(file), .. }) && result is .Ok(output) {
+            let _ = try discard_cpu_trace(file, created, output)
+        }
+    }
     if result.is_ok() && paths.backend == .Fx {
         if (cmd is .Sweep { .. } || cmd is .Abba { .. })
             && telemetry_path(std.sys.Env.var("DEVBENCH_HOST_TELEMETRY"))? is .Some(path) {

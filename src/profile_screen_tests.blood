@@ -90,9 +90,9 @@ test "profile only requires a complete matching presentation range and requested
 
 // Serve both protocols from one synthetic worker. A second motion or a
 // timing-window readback would fail, even if the plan advertised zero FPS.
-priv fn serve_screen(listener: std.os.Fd, dir: str) -> Vec<std.json.Value>
+priv fn serve_screen(listener: std.os.Fd, dir: str, spec: LocationSpec) -> Vec<std.json.Value>
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { DevError } {
-    let seen = serve_companion(listener, 1, 0, "camera_motion")?
+    let seen = serve_companion(listener, 1, 0, "camera_motion", "", .Some(spec.clone()))?
     let path = "$dir/request"
     let end = ipc_deadline(3.0)?
     while !(std.sys.Fs.exists(path) ?? false) { ipc_pause(end, "profile request", 5000000)? }
@@ -122,7 +122,7 @@ test "profile only executes a guarded burst and never publishes an FPS or activa
         let path = provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("NVR_BENCH_LOCK", lock)
             scope {
-                let worker = fork { serve_screen(listener, dir)? }
+                let worker = fork { serve_screen(listener, dir, spec)? }
                 let collected = try run_benchmark(plan, catalog, RunnerPaths {},
                     { => assert !can_bench(lock, true); .Ok(()) },
                     { mut _m, _build, opts =>
