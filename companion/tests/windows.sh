@@ -49,20 +49,71 @@ assert doc["totals"]["targets"]["factory_failures"] == doc["totals"]["dds"]["fac
 assert len(doc["dds"]) == 16 and {r["sample_quality"]: r["count"] for r in doc["dds"]}[7] == 2
 assert doc["totals"]["dds"]["known_logical_mib"] == 1.125 and doc["totals"]["dds"]["detail_dropped"] == 1
 assert Path("rt.json").stat().st_size <= 2 * 1024 * 1024
-depth = doc["depth_copy"]
-assert doc["schema"] == 2 and depth["copy_calls"] == 259 and depth["same_resource"] == 1
-assert depth["nonnull_source"] == depth["nonnull_destination"] == 257
-assert depth["inferred_get_resource_calls"] == 518 and depth["inferred_unreleased_in_function"] == 514
-assert depth["net_leak"] is None and depth["static_release_calls_in_function"] == 0
-refs = depth["observed_refcounts"]
-assert refs["stride"] == 64 and refs["scope"] == "per_role_diagnostic_returns"
-assert refs["same_object_across_samples"] is None
-for role in (refs["source"], refs["destination"]):
-    assert role["samples"] == 4 and role["skipped"] == 1 and role["pending"] == 0
-assert refs["source"]["inconsistent_pairs"] == 0 and refs["destination"]["inconsistent_pairs"] == 1
-assert refs["source"]["add_ref"] == dict(first=8, last=7, min=5, max=10)
-assert refs["source"]["release"] == dict(first=7, last=6, min=4, max=9)
-assert refs["destination"]["add_ref"] == dict(first=4, last=7, min=0, max=7)
-assert refs["destination"]["release"] == dict(first=3, last=6, min=0, max=6)
+
+
+def check_depth(snapshot, calls):
+    assert snapshot["schema"] == 3
+    d = snapshot["depth_copy"]
+    assert d["copy_calls"] == calls and d["same_resource"] == 1
+    assert d["inferred_get_resource_calls"] == 2 * calls
+    assert d["inferred_unreleased_in_function"] == d["nonnull_source"] + d["nonnull_destination"]
+    assert d["net_leak"] is None and d["static_release_calls_in_function"] == 0
+    refs, life = d["observed_refcounts"], d["object_lifetimes"]
+    assert refs["stride"] == 1 and refs["scope"] == "per_role_diagnostic_returns"
+    assert life["identity"] == "d3d11_private_data" and life["capacity"] == 64
+    objects = {o["object_id"]: o for o in life["objects"]}
+    assert len(objects) == len(life["objects"]) <= life["tags_issued"] <= 64
+    for role in ("source", "destination"):
+        r = refs[role]
+        assert r["samples"] + r["skipped"] + r["pending"] == d["nonnull_" + role]
+        assert sum(o[role] for o in objects.values()) + life["unidentified_" + role] == r["samples"] + r["skipped"]
+    for o in objects.values():
+        assert o["get_resource_results"] == o["source"] + o["destination"]
+        assert o["samples"] + o["skipped"] + o["both_roles"] == o["get_resource_results"]
+    return refs, life, objects
+
+
+def snapshot(name, calls):
+    return check_depth(json.loads(Path("rt-" + name + ".json").read_text()), calls)
+
+
+refs, life, objects = snapshot("clean", 131)
+assert refs["source"]["same_object_across_samples"] is True
+assert refs["destination"]["same_object_across_samples"] is False
+assert life["tags_issued"] == 2
+assert objects[1]["source"] == 130 and objects[1]["destination"] == objects[1]["both_roles"] == 1
+assert objects[1]["release"] == dict(first=2, last=132, min=2, max=132)
+assert objects[2]["add_ref"] == dict(first=3, last=131, min=3, max=131)
+for o, delta in [(objects[1], 130), (objects[2], 128)]:
+    assert o["matches_get_resource_growth"] is True and o["strictly_increasing"] is True
+    assert o["release_delta"] == o["results_after_first_copy"] == delta
+    assert o["exact_steps"] == o["samples"] - 1
+_, life, objects = snapshot("reused", 135)
+assert life["tags_issued"] == 3 and objects[2]["last_copy"] == 129
+assert objects[1]["release_delta"] == 131 and objects[1]["matches_get_resource_growth"] is True
+o = objects[3]
+assert o["first_copy"] == 132 and o["last_copy"] == 134 and o["release_delta"] == -2
+assert o["decreases"] == o["unchanged"] == 1
+assert o["strictly_increasing"] is False and o["matches_get_resource_growth"] is False
+refs, _, objects = snapshot("opaque", 139)
+assert objects[4]["inconsistent_pairs"] == 1 and objects[4]["release"]["first"] == 0
+assert objects[5]["samples"] == 0 and objects[5]["skipped"] == 2 and objects[5]["release"] is None
+assert all(objects[i]["strictly_increasing"] is None for i in (4, 5))
+refs, _, objects = snapshot("pending", 140)
+assert refs["source"]["pending"] == refs["destination"]["pending"] == 1
+assert objects[1]["matches_get_resource_growth"] is None
+refs, life, objects = check_depth(doc, 206)
+assert refs["source"]["skipped"] == 3 and refs["destination"]["inconsistent_pairs"] == 1
+assert refs["source"]["pending"] == refs["destination"]["pending"] == 0
+assert refs["source"]["same_object_across_samples"] is None
+assert life["unidentified_source"] == life["unidentified_destination"] == 4
+assert life["contended_results"] == life["capacity_dropped"] == 1 and life["tag_errors"] == 6
+assert life["tags_issued"] == 64 and set(objects) == set(range(1, 65)) - {6, 7}
+assert objects[1]["last_copy"] == 206 and objects[1]["matches_get_resource_growth"] is None
 print("Windows RT and DDS callbacks, depth copy and repeated snapshots verified")
 PY
+# Let the host test validate the DLL's exact output with the receipt reader.
+if [[ -n ${DEVBENCH_TEST_RT_EXPORT:-} ]]; then
+    mkdir -m 700 -- "$DEVBENCH_TEST_RT_EXPORT"
+    cp rt{,-clean,-reused,-opaque,-pending}.json "$DEVBENCH_TEST_RT_EXPORT/"
+fi

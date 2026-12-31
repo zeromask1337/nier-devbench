@@ -90,13 +90,7 @@ test "RT logical totals flag unknown layouts and overflow without wrapping" {
     assert depth.calls == 3 && depth.source == 3 && depth.destination == 2 && depth.same == 1
 }
 
-test "depth-copy probes publish raw ULONGs on the first and then each 64th non-null occurrence" {
-    let seen = 0u64
-    for i in 0..260u64 {
-        if ref_due(i) { seen += 1 }
-        assert ref_due(i) == (i == 1 || i == 65 || i == 129 || i == 193 || i == 257)
-        assert seen == ref_scheduled(i)
-    }
+test "depth-copy probes preserve raw ULONGs and use disjoint storage" {
     let s = RefSamples{}
     observe_refs(mut s, std.u32.MAX, std.u32.MAX - 1)
     observe_refs(mut s, 0, std.u32.MAX)
@@ -106,5 +100,58 @@ test "depth-copy probes publish raw ULONGs on the first and then each 64th non-n
     assert s.add_ref.first == std.u32.MAX && s.add_ref.last == 5 && s.add_ref.minimum == 0
     assert s.release.first == std.u32.MAX - 1 && s.release.last == 4 && s.release.maximum == std.u32.MAX
     assert ref_addr(0, 0) >= std.mem.size_of<RtHeader>()
-    assert ref_addr(0, 1) + std.mem.size_of<RefSamples>() <= target_addr(0, 0)
+    assert ref_addr(0, 1) + std.mem.size_of<RefSamples>() <= object_addr(0, 0)
+    assert object_addr(0, 2 * DEPTH_OBJECTS) <= target_addr(0, 0)
+}
+
+test "depth identities require a verified private tag and never reuse a failed slot" {
+    let tags = DepthTags { issued: 64, verified: 1 | (1u64 << 63) }
+    assert known_tag(tags, 4, DEPTH_TOKEN + 1) == 1
+    assert known_tag(tags, 4, DEPTH_TOKEN + 64) == 64
+    for value in [0u32, DEPTH_TOKEN, DEPTH_TOKEN + 2, DEPTH_TOKEN + 65, std.u32.MAX] {
+        assert known_tag(tags, 4, value) == 0
+    }
+    assert known_tag(tags, 8, DEPTH_TOKEN + 1) == 0
+    assert known_tag(DepthTags{}, 4, DEPTH_TOKEN + 1) == 0
+}
+
+priv fn check_depth_row(o: DepthObject, complete: bool) -> str fails { std.Malformed } {
+    let w = Message{}
+    write_depth_object(mut w, 1, o, complete)
+    assert w.used < 2048
+    std.text.from_utf8_slice(w.data[..w.used])?
+}
+
+test "shared depth resources contribute both results once and growth is per object across gaps" {
+    let o = DepthObject{}
+    observe_object(mut o, 1, true, true, RefProbe { available: true, added: 5, released: 4 })
+    let single = check_depth_row(o, true)?
+    assert single.contains("\"release_delta\":null") && single.contains("\"strictly_increasing\":null")
+    observe_object(mut o, 3, false, true, RefProbe { available: true, added: 6, released: 5 })
+    observe_object(mut o, 7, true, true, RefProbe { available: true, added: 8, released: 7 })
+    assert o.source == 2 && o.destination == 3 && o.both == 2 && o.refs.samples == 3
+    let clean = check_depth_row(o, true)?
+    assert clean.contains("\"get_resource_results\":5") && clean.contains("\"results_after_first_copy\":3")
+    assert clean.contains("\"release_delta\":3") && clean.contains("\"matches_get_resource_growth\":true")
+    assert check_depth_row(o, false)?.contains("\"matches_get_resource_growth\":null")
+    observe_object(mut o, 8, true, false, RefProbe { available: true, added: 11, released: 10 })
+    let excess = check_depth_row(o, true)?
+    assert excess.contains("\"strictly_increasing\":true") && excess.contains("\"matches_get_resource_growth\":false")
+    observe_object(mut o, 9, true, false, RefProbe { available: true, added: 4, released: 3 })
+    observe_object(mut o, 10, true, false, RefProbe { available: true, added: 4, released: 3 })
+    assert o.decreases == 1 && o.unchanged == 1 && o.exact_steps == 2
+    let falling = check_depth_row(o, true)?
+    assert falling.contains("\"release_delta\":-1") && falling.contains("\"strictly_increasing\":false")
+}
+
+test "zero, inconsistent or unavailable probe results cannot establish growth" {
+    for probe in [RefProbe{}, RefProbe { available: true, added: 1, released: 0 },
+                  RefProbe { available: true, added: 20, released: 5 }] {
+        let o = DepthObject{}
+        observe_object(mut o, 1, true, false, RefProbe { available: true, added: 5, released: 4 })
+        observe_object(mut o, 2, true, false, probe)
+        observe_object(mut o, 3, true, false, RefProbe { available: true, added: 7, released: 6 })
+        let json = check_depth_row(o, true)?
+        assert json.contains("\"strictly_increasing\":null") && json.contains("\"matches_get_resource_growth\":null")
+    }
 }

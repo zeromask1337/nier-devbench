@@ -1,12 +1,11 @@
 namespace companion
 
 // Fixed lifetime storage. No COM pointer escapes a callback. Only the socket
-// worker reads the append-only prefix and the frozen copy of the DDS table.
+// worker reads the append-only prefix and frozen DDS and depth tables.
 priv const RT_LOCK: u64 = 4080
 priv const RT_BASE: u64 = 4088
 priv const RT_ROWS: u64 = 1024
 priv const DDS_ROWS: u64 = 1024
-priv const DEPTH_REF_STRIDE: u64 = 64
 
 @repr(C) @derive(Copy, Eq)
 priv struct Texture {
@@ -103,6 +102,12 @@ priv struct DepthCopies {
     source: u64 = 0
     destination: u64 = 0
     same: u64 = 0
+    busy: u64 = 0
+    tags: DepthTags = DepthTags{}
+    unknown_source: u64 = 0
+    unknown_destination: u64 = 0
+    contended_results: u64 = 0
+    capacity_dropped: u64 = 0
 }
 
 priv fn observe_depth(mut d: DepthCopies, src: u64, dst: u64) {
@@ -113,7 +118,7 @@ priv fn observe_depth(mut d: DepthCopies, src: u64, dst: u64) {
 }
 
 // COM returns ULONG even on Win64. Keep both diagnostic values verbatim,
-// including zero, without retaining an object or assuming a stable identity.
+// including zero. Only verified resource tags establish identity.
 @repr(C) @derive(Copy)
 priv struct RefRange {
     first: u32 = 0
@@ -145,12 +150,6 @@ priv fn observe_refs(mut s: RefSamples, added: u32, released: u32) {
     s.samples += 1
 }
 
-priv fn ref_due(nonnull: u64) -> bool { nonnull % DEPTH_REF_STRIDE == 1 }
-
-priv fn ref_scheduled(nonnull: u64) -> u64 {
-    if nonnull == 0 { 0 } else { 1 + (nonnull - 1) / DEPTH_REF_STRIDE }
-}
-
 @repr(C) @derive(Copy)
 priv struct RtHeader {
     depth: DepthCopies = DepthCopies{}
@@ -179,8 +178,12 @@ priv fn ref_addr(p: u64, i: u64) -> u64 {
     p + std.mem.size_of<RtHeader>() + std.mem.size_of<RefSamples>() * i
 }
 
+priv fn object_addr(p: u64, i: u64) -> u64 {
+    ref_addr(p, 2) + std.mem.size_of<DepthObject>() * i
+}
+
 priv fn target_addr(p: u64, i: u64) -> u64 {
-    ref_addr(p, 2) + std.mem.size_of<RtRow>() * i
+    object_addr(p, 2 * DEPTH_OBJECTS) + std.mem.size_of<RtRow>() * i
 }
 
 priv fn dds_addr(p: u64, i: u64) -> u64 {
@@ -220,6 +223,8 @@ priv extern service D3D {
     @indirect fn dds(fp: u64, device: u64, resource: u64, srv: u64, spec: u64) -> i32
     @indirect fn get_desc(fp: u64, resource: u64, @ptr mut out: [u32])
     @indirect fn copy(fp: u64, ctx: u64, dst: u64, sub: u32, x: u32, y: u32, z: u32, src: u64, index: u32, box: u64)
+    @indirect fn get_private(fp: u64, resource: u64, @ptr guid: [u32], mut size: u32, mut value: u32) -> u32
+    @indirect fn set_private(fp: u64, resource: u64, @ptr guid: [u32], size: u32, @ptr value: [u32]) -> u32
     @indirect fn add_ref(fp: u64, resource: u64) -> u32
     @indirect fn release(fp: u64, resource: u64) -> u32
     fn restore_error(value: u32) = "SetLastError"
@@ -331,43 +336,13 @@ priv fn rt_dds(device: u64, out: u64, srv: u64, spec: u64) -> i32 {
     } }
 }
 
-// The game's GetResource outputs are still owned by the caller here. Check
-// both slots before taking a temporary reference. Balance it immediately
-// regardless of the diagnostic AddRef return. No COM call under RT_LOCK.
-priv fn sample_refs(addr: u64, resource: u64, nonnull: u64) needs { D3D, Win, std.Unsafe } {
-    if resource == 0 || !ref_due(nonnull) { return }
-    let table = load<u64>(resource)
-    let add = if table != 0 { load<u64>(table + 8) } else { 0u64 }
-    let release = if table != 0 { load<u64>(table + 16) } else { 0u64 }
-    let available = add != 0 && release != 0
-    let added = 0u32
-    let released = 0u32
-    if available {
-        added = D3D.add_ref(add, resource)
-        released = D3D.release(release, resource)
-    }
-    Win.lock(slot(RT_LOCK))
-    let s = load<RefSamples>(addr)
-    if available { observe_refs(mut s, added, released) } else { s.skipped += 1 }
-    store(addr, s)
-    Win.unlock(slot(RT_LOCK))
-}
-
-// Only installed for CPU profiles. Number non-null occurrences under the
-// lock, then sample each role independently even when the resources alias.
+// Only installed for CPU profiles. No game reference is consumed here.
 @c_fn("ndb_rt_copy")
 priv fn rt_copy(ctx: u64, dst: u64, sub: u32, x: u32, y: u32, z: u32, src: u64, index: u32, box: u64) {
     provide { std.Unsafe } { provide { Win, D3D } {
         D3D.copy(load<u64>(load<u64>(ctx) + 0x170), ctx, dst, sub, x, y, z, src, index, box)
         let error = Win.last_error()
-        let p = load<u64>(slot(RT_BASE))
-        Win.lock(slot(RT_LOCK))
-        let d = load<DepthCopies>(p)
-        observe_depth(mut d, src, dst)
-        store(p, d)
-        Win.unlock(slot(RT_LOCK))
-        sample_refs(ref_addr(p, 0), src, d.source)
-        sample_refs(ref_addr(p, 1), dst, d.destination)
+        track_depth(load<u64>(slot(RT_BASE)), src, dst)
         D3D.restore_error(error)
     } }
 }

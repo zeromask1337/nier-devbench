@@ -109,22 +109,58 @@ priv fn Message.ref_range(mut w: Message, key: [u8], r: RefRange, samples: u64) 
     w.byte('}')
 }
 
-priv fn Message.ref_role(mut w: Message, key: [u8], s: RefSamples, nonnull: u64) {
-    w.key(key)
-    w.text(b"{\"samples\":")
-    w.unsigned(s.samples)
+priv fn Message.ref_counts(mut w: Message, s: RefSamples) {
+    w.count(b"samples", s.samples)
     w.count(b"inconsistent_pairs", s.inconsistent)
     w.count(b"skipped", s.skipped)
-    // A snapshot can race a live probe. Never wait for a COM call.
-    w.count(b"pending", ref_scheduled(nonnull) - s.samples - s.skipped)
     w.ref_range(b"add_ref", s.add_ref, s.samples)
     w.ref_range(b"release", s.release, s.samples)
+}
+
+priv fn Message.ref_role(mut w: Message, key: [u8], s: RefSamples, nonnull: u64, unknown: u64, objects: u64) {
+    w.key(key)
+    // A snapshot can race a live probe. Never wait for a COM call.
+    w.text(b"{\"pending\":")
+    w.unsigned(nonnull - s.samples - s.skipped)
+    w.ref_counts(s)
+    if unknown != 0 || s.samples != nonnull || nonnull < 2 {
+        w.text(b",\"same_object_across_samples\":null")
+    } else { w.flag(b"same_object_across_samples", objects == 1) }
     w.byte('}')
 }
 
-priv fn Message.rt_header(mut w: Message, h: RtHeader, src: RefSamples, dst: RefSamples) {
+priv fn write_depth_object(mut w: Message, id: u64, o: DepthObject, complete: bool) {
+    w.text(b"{\"object_id\":")
+    w.unsigned(id)
+    w.count(b"first_copy", o.first_copy)
+    w.count(b"last_copy", o.last_copy)
+    w.count(b"source", o.source)
+    w.count(b"destination", o.destination)
+    w.count(b"both_roles", o.both)
+    w.count(b"get_resource_results", o.source + o.destination)
+    w.count(b"results_after_first_copy", o.source + o.destination - o.first_results)
+    let s = o.refs
+    w.ref_counts(s)
+    w.count(b"decreases", o.decreases)
+    w.count(b"unchanged", o.unchanged)
+    w.count(b"exact_steps", o.exact_steps)
+    w.key(b"release_delta")
+    let delta = s.release.last.to_i64() - s.release.first.to_i64()
+    if s.samples < 2 { w.text(b"null") }
+    else if delta < 0 { w.byte('-'); w.unsigned((-delta).to_u64()) }
+    else { w.unsigned(delta.to_u64()) }
+    if !complete || s.samples < 2 || s.skipped != 0 || s.inconsistent != 0 || s.release.minimum == 0 {
+        w.text(b",\"strictly_increasing\":null,\"matches_get_resource_growth\":null")
+    } else {
+        w.flag(b"strictly_increasing", o.decreases == 0 && o.unchanged == 0)
+        w.flag(b"matches_get_resource_growth", o.exact_steps == s.samples - 1)
+    }
+    w.byte('}')
+}
+
+priv fn Message.rt_header(mut w: Message, h: RtHeader, src: RefSamples, dst: RefSamples, sources: u64, destinations: u64) {
     w.used = 0
-    w.text(b"{\"schema\":2,\"scope\":\"successful_factories_since_install\"")
+    w.text(b"{\"schema\":3,\"scope\":\"successful_factories_since_install\"")
     w.count(b"setup_calls", h.setup_calls)
     w.count(b"setup_success", h.setup_success)
     w.count(b"target_count", h.target_id)
@@ -139,12 +175,20 @@ priv fn Message.rt_header(mut w: Message, h: RtHeader, src: RefSamples, dst: Ref
     w.count(b"same_resource", h.depth.same)
     w.count(b"inferred_get_resource_calls", h.depth.calls * 2)
     w.count(b"inferred_unreleased_in_function", h.depth.source + h.depth.destination)
-    w.text(b",\"static_release_calls_in_function\":0,\"observed_refcounts\":{\"stride\":")
-    w.unsigned(DEPTH_REF_STRIDE)
-    w.text(b",\"scope\":\"per_role_diagnostic_returns\",\"same_object_across_samples\":null")
-    w.ref_role(b"source", src, h.depth.source)
-    w.ref_role(b"destination", dst, h.depth.destination)
-    w.text(b"},\"net_leak\":null},\"targets\":[")
+    w.text(b",\"static_release_calls_in_function\":0,\"observed_refcounts\":{\"stride\":1")
+    w.text(b",\"scope\":\"per_role_diagnostic_returns\"")
+    let d = h.depth
+    w.ref_role(b"source", src, d.source, d.unknown_source, sources)
+    w.ref_role(b"destination", dst, d.destination, d.unknown_destination, destinations)
+    w.text(b"},\"net_leak\":null,\"object_lifetimes\":{\"identity\":\"d3d11_private_data\"")
+    w.count(b"capacity", DEPTH_OBJECTS)
+    w.count(b"tags_issued", d.tags.issued)
+    w.count(b"unidentified_source", d.unknown_source)
+    w.count(b"unidentified_destination", d.unknown_destination)
+    w.count(b"contended_results", d.contended_results)
+    w.count(b"capacity_dropped", d.capacity_dropped)
+    w.count(b"tag_errors", d.unknown_source + d.unknown_destination - d.contended_results - d.capacity_dropped)
+    w.text(b",\"objects\":[")
 }
 
 priv fn Message.rt_flush(mut w: Message, file: u64) -> bool needs { Win } {
@@ -160,8 +204,16 @@ priv fn rt_snapshot(log: CpuLog, mut w: Message) -> bool needs { Win, std.Unsafe
     let h = load<RtHeader>(p)
     let src = load<RefSamples>(ref_addr(p, 0))
     let dst = load<RefSamples>(ref_addr(p, 1))
-    // Target rows are immutable once published. DDS counts can still
-    // change, so freeze just that table. No formatting or I/O under lock.
+    // Target rows are immutable once published. Freeze both mutable
+    // tables with their totals. No COM, formatting or I/O under lock.
+    let sources = 0u64
+    let destinations = 0u64
+    for i in 0..h.depth.tags.issued {
+        let o = load<DepthObject>(object_addr(p, i))
+        if o.source != 0 { sources += 1 }
+        if o.destination != 0 { destinations += 1 }
+        store(object_addr(p, DEPTH_OBJECTS + i), o)
+    }
     for i in 0..DDS_ROWS {
         store(dds_addr(p, DDS_ROWS + i), load<DdsBucket>(dds_addr(p, i)))
     }
@@ -180,7 +232,18 @@ priv fn rt_snapshot(log: CpuLog, mut w: Message) -> bool needs { Win, std.Unsafe
         // Truncate only the file we created, through the same retained handle.
         if Win.seek(file, 0, 0, 0) == 0 || Win.truncate(file) == 0 { return false }
     }
-    w.rt_header(h, src, dst)
+    w.rt_header(h, src, dst, sources, destinations)
+    let complete = h.depth.busy == 0 && h.depth.unknown_source == 0 && h.depth.unknown_destination == 0
+    let emitted = false
+    for i in 0..h.depth.tags.issued {
+        let o = load<DepthObject>(object_addr(p, DEPTH_OBJECTS + i))
+        if o.first_copy == 0 { continue }
+        if emitted { w.byte(',') }
+        emitted = true
+        write_depth_object(mut w, i + 1, o, complete)
+        if w.used > 6144 && !w.rt_flush(file) { return false }
+    }
+    w.text(b"]}},\"targets\":[")
     for i in 0..std.num.min(h.targets.created, RT_ROWS) {
         if i > 0 { w.byte(',') }
         w.target_row(load<RtRow>(target_addr(p, i)))

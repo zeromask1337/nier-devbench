@@ -16,6 +16,10 @@ static_assert(offsetof(ID3D11Texture1DVtbl, GetDesc) == 0x50 &&
               offsetof(ID3D11Texture2DVtbl, GetDesc) == 0x50 &&
               offsetof(ID3D11Texture3DVtbl, GetDesc) == 0x50);
 static_assert(offsetof(ID3D11ViewVtbl, GetResource) == 0x38);
+static_assert(offsetof(ID3D11DeviceVtbl, CreateDepthStencilView) == 0x50);
+static_assert(offsetof(ID3D11DeviceContextVtbl, OMSetRenderTargets) == 0x108);
+static_assert(offsetof(ID3D11ResourceVtbl, GetPrivateData) == 0x20 &&
+              offsetof(ID3D11ResourceVtbl, SetPrivateData) == 0x28 && sizeof(GUID) == 16);
 using RefCall = ULONG (STDMETHODCALLTYPE *)(ID3D11Resource*);
 static_assert(sizeof(ULONG) == 4 && offsetof(ID3D11ResourceVtbl, AddRef) == 0x08 &&
               offsetof(ID3D11ResourceVtbl, Release) == 0x10);
@@ -31,6 +35,8 @@ static_assert(D3D11_RESOURCE_DIMENSION_TEXTURE1D == 2 && D3D11_RESOURCE_DIMENSIO
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
+#include <new>
 
 extern "C" {
 extern uint8_t ndb_variables[4096];
@@ -87,9 +93,11 @@ int dds(uintptr_t device, uintptr_t out, uintptr_t srv, uintptr_t spec) {
 
 struct Resource {
     ID3D11Resource api{};
-    ULONG refs = 0;
-    unsigned adds = 0, releases = 0;
-    bool opaque = false;
+    ULONG refs = 1;
+    unsigned adds = 0, releases = 0, gets = 0, sets = 0;
+    UINT token = 0, bytes = 4;
+    bool opaque = false, failWrite = false, badReadback = false, reenter = false;
+    explicit Resource(ID3D11ResourceVtbl& table) { api.lpVtbl = &table; }
 };
 static_assert(std::is_standard_layout_v<Resource> && offsetof(Resource, api) == 0);
 uintptr_t expectedSrc, expectedDst;
@@ -141,35 +149,146 @@ void exercise_copy(Resource* dst, Resource* src) {
     assert(!dst || (dst->refs == dstRefs && dst->adds == dst->releases));
 }
 
-void test_depth_refs() {
-    ID3D11ResourceVtbl srcTable{}, dstTable{};
-    srcTable.AddRef = dstTable.AddRef = add_ref;
-    srcTable.Release = dstTable.Release = release_ref;
-    Resource src, dst;
-    src.api.lpVtbl = &srcTable;
-    dst.api.lpVtbl = &dstTable;
-    for (unsigned i = 1; i <= 257; ++i) {
-        src.refs = i < 65 ? 7 : i < 129 ? 4 : i < 193 ? 9 : 6;
-        dst.refs = i < 65 ? 3 : i < 129 ? 10 : 1;
-        dst.opaque = i == 65; // Zero diagnostic returns still require one matching Release.
-        if (i == 1) {
-            exercise_copy(&dst, nullptr);
-            exercise_copy(nullptr, &src);
-            exercise_copy(nullptr, nullptr);
-        } else if (i == 193) {
-            exercise_copy(&src, &src); // Two roles, two independently balanced probes.
-        } else {
-            if (i == 257) {
-                // Never acquire without a matching Release, or release without acquiring.
-                srcTable.Release = nullptr;
-                dstTable.AddRef = nullptr;
-            }
-            exercise_copy(&dst, &src);
-        }
-        unsigned ordinary = 1 + (i >= 65) + (i >= 129);
-        assert(src.adds == ordinary + 2 * (i >= 193) && dst.adds == ordinary);
+void save_snapshot(const char* path) {
+    assert(ndb_test_rt_snapshot());
+    HANDLE file = CreateFileA("rt.json", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(file != INVALID_HANDLE_VALUE);
+    FILE* out = std::fopen(path, "wb");
+    assert(out);
+    char buf[4096];
+    DWORD n;
+    do {
+        assert(ReadFile(file, buf, sizeof(buf), &n, nullptr));
+        assert(std::fwrite(buf, 1, n, out) == n);
+    } while (n);
+    assert(CloseHandle(file) && !std::fclose(out));
+}
+
+constexpr GUID depthKey{0x81d0f323, 0x9103, 0x410c, {0x98, 0x72, 0x99, 0xab, 0xb3, 0xbf, 0x88, 0x23}};
+
+HRESULT STDMETHODCALLTYPE get_private(ID3D11Resource* handle, REFGUID guid, UINT* size, void* data) {
+    check_unlocked();
+    assert(copied && guid == depthKey && size && *size == 4 && data);
+    auto& r = *reinterpret_cast<Resource*>(handle);
+    ++r.gets;
+    if (r.reenter) {
+        r.reenter = false;
+        save_snapshot("rt-pending.json");
+        auto src = expectedSrc, dst = expectedDst;
+        const unsigned adds = r.adds, gets = r.gets;
+        exercise_copy(nullptr, &r);
+        assert(r.adds == adds && r.gets == gets);
+        expectedSrc = src;
+        expectedDst = dst;
     }
-    assert(copies == 259);
+    SetLastError(999);
+    if (!r.token) { *size = 0; return DXGI_ERROR_NOT_FOUND; }
+    *size = r.bytes;
+    if (*size > 4) return DXGI_ERROR_MORE_DATA;
+    std::memcpy(data, &r.token, *size);
+    return r.badReadback ? E_FAIL : S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE set_private(ID3D11Resource* handle, REFGUID guid, UINT size, const void* data) {
+    check_unlocked();
+    auto& r = *reinterpret_cast<Resource*>(handle);
+    assert(copied && guid == depthKey && !r.token && size == 4 && data);
+    ++r.sets;
+    SetLastError(998);
+    if (r.failWrite) return E_FAIL;
+    std::memcpy(&r.token, data, size);
+    return S_OK;
+}
+
+void test_depth_refs() {
+    ID3D11ResourceVtbl table{};
+    table.AddRef = add_ref;
+    table.Release = release_ref;
+    table.GetPrivateData = get_private;
+    table.SetPrivateData = set_private;
+    Resource src(table), dst(table);
+    for (unsigned i = 1; i <= 129; ++i) {
+        // Model the two game GetResource references before the copy.
+        ++src.refs;
+        ++dst.refs;
+        exercise_copy(&dst, &src);
+    }
+    src.refs += 2;
+    exercise_copy(&src, &src);
+    exercise_copy(nullptr, nullptr);
+    assert(src.adds == 130 && dst.adds == 129 && src.sets == 1 && dst.sets == 1);
+    assert(src.token && dst.token && src.token != dst.token);
+    save_snapshot("rt-clean.json");
+
+    // A replacement resource at the identical interface address must
+    // start a new row. The original source survives repeated CPU stops.
+    const auto old = dst.token;
+    dst.~Resource();
+    new (&dst) Resource(table);
+    dst.refs = 21;
+    exercise_copy(&dst, nullptr);
+    assert(dst.token && dst.token != old);
+    dst.refs = 19;
+    exercise_copy(&dst, nullptr);
+    exercise_copy(&dst, nullptr);
+    ++src.refs;
+    exercise_copy(nullptr, &src);
+    assert(src.sets == 1);
+    save_snapshot("rt-reused.json");
+
+    Resource opaque(table);
+    opaque.opaque = true;
+    exercise_copy(&opaque, nullptr);
+    opaque.opaque = false;
+    exercise_copy(&opaque, nullptr);
+    assert(opaque.adds == 2);
+    ID3D11ResourceVtbl thin = table;
+    Resource missing(thin);
+    thin.Release = nullptr;
+    exercise_copy(nullptr, &missing);
+    thin.Release = release_ref;
+    thin.AddRef = nullptr;
+    exercise_copy(nullptr, &missing);
+    assert(!missing.adds && !missing.releases);
+    save_snapshot("rt-opaque.json");
+
+    src.reenter = true;
+    ++src.refs;
+    ++dst.refs;
+    exercise_copy(&dst, &src);
+    assert(!src.reenter);
+
+    Resource foreign(table), failed(table), stale(table);
+    foreign.token = 123;
+    exercise_copy(nullptr, &foreign);
+    foreign.bytes = 8; // Existing interface-sized data must never be fetched or replaced.
+    exercise_copy(nullptr, &foreign);
+    assert(!foreign.sets && foreign.token == 123);
+    failed.failWrite = true;
+    exercise_copy(&failed, nullptr);
+    assert(failed.sets == 1 && !failed.token);
+    stale.badReadback = true;
+    exercise_copy(&stale, nullptr);
+    stale.badReadback = false;
+    exercise_copy(&stale, nullptr); // Unverified token stays unusable.
+    assert(stale.sets == 1 && stale.token);
+    thin = table;
+    thin.GetPrivateData = nullptr;
+    Resource unavailable(thin);
+    exercise_copy(&unavailable, nullptr);
+    assert(!unavailable.sets && unavailable.adds == 1);
+
+    // Seven slots issued, including two burned IDs. Reuse this address
+    // on every iteration. Known tags still work when the table is full.
+    for (unsigned i = 0; i < 58; ++i) {
+        Resource replacement(table);
+        exercise_copy(nullptr, &replacement);
+        assert(replacement.sets == (i < 57 ? 1u : 0u));
+    }
+    ++src.refs;
+    exercise_copy(nullptr, &src);
+    assert(src.sets == 1 && copies == 206);
 }
 }
 

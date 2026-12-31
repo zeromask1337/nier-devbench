@@ -65,18 +65,23 @@ priv fn rt_ref_range(doc: std.json.Value, samples: u64) -> [u64; 4] fails { DevE
     [first, last, low, high]
 }
 
-priv fn validate_rt_refs(role: std.json.Value, nonnull: u64) fails { DevError } {
+priv fn validate_rt_refs(role: std.json.Value, nonnull: u64, stride: u64 = 64) fails { DevError } {
     let bad = value_err("Invalid depth-copy COM observations")
-    let scheduled = if nonnull == 0 { 0u64 } else { 1 + (nonnull - 1) / 64 }
+    let scheduled = if nonnull == 0 { 0u64 } else { 1 + (nonnull - 1) / stride }
+    let pending = rt_number(role, "pending")?
+    if pending > scheduled || (stride == 1 && pending > 1) { fail bad }
+    let _ = validate_rt_probes(role, scheduled - pending)?
+}
+
+priv fn validate_rt_probes(role: std.json.Value, count: u64) -> [u64; 4] fails { DevError } {
+    let bad = value_err("Invalid depth-copy COM observations")
     let samples = rt_number(role, "samples")?
     let skipped = rt_number(role, "skipped")?
-    let pending = rt_number(role, "pending")?
     let inconsistent = rt_number(role, "inconsistent_pairs")?
-    if samples > scheduled || skipped > scheduled - samples || pending != scheduled - samples - skipped ||
-        inconsistent > samples { fail bad }
+    if samples > count || skipped != count - samples || inconsistent > samples { fail bad }
     let added = rt_ref_range(role.get_view("add_ref") ?? fail bad, samples)?
     let released = rt_ref_range(role.get_view("release") ?? fail bad, samples)?
-    if samples == 0 { return }
+    if samples == 0 { return released }
     // The first and last values are paired. The extrema may be from
     // different calls, but must also differ by one if all pairs matched.
     let endpoints = std.num.min(samples, 2u64)
@@ -86,6 +91,7 @@ priv fn validate_rt_refs(role: std.json.Value, nonnull: u64) fails { DevError } 
     }
     if inconsistent < mismatches || inconsistent - mismatches > samples - endpoints ||
         (inconsistent == 0 && (added[2] != released[2] + 1 || added[3] != released[3] + 1)) { fail bad }
+    released
 }
 
 // Validate counts independently of the companion, including bounded losses.
@@ -94,7 +100,7 @@ priv fn validate_rt_snapshot(text: str) fails { DevError } {
     let doc = std.json.Value.parse(text) catch { e => fail json_to_dev(e) }
     let bad = value_err("Invalid RT creation snapshot")
     let schema = rt_number(doc, "schema")?
-    if (schema != 1 && schema != 2) || rt_number(doc, "setup_success")? > rt_number(doc, "setup_calls")? ||
+    if (schema < 1 || schema > 3) || rt_number(doc, "setup_success")? > rt_number(doc, "setup_calls")? ||
         (doc.get_view("scope") ?? fail bad).as_str() != .Some("successful_factories_since_install") { fail bad }
     let totals = doc.get_view("totals") ?? fail bad
     for key in ["targets", "dds"] {
@@ -146,13 +152,21 @@ priv fn validate_rt_snapshot(text: str) fails { DevError } {
         rt_number(depth, "static_release_calls_in_function")? != 0 ||
         !(depth.get_view("net_leak") ?? fail bad).is_null() { fail bad }
     let refs = depth.get_view("observed_refcounts") ?? fail bad
+    if schema < 3 && depth.get_view("object_lifetimes").is_some() { fail bad }
     if schema == 1 {
         if !refs.is_null() { fail bad }
     } else {
-        if rt_number(refs, "stride")? != 64 || !(refs.get_view("same_object_across_samples") ?? fail bad).is_null() ||
+        let stride = if schema == 2 { 64u64 } else { 1u64 }
+        if rt_number(refs, "stride")? != stride ||
             (refs.get_view("scope") ?? fail bad).as_str() != .Some("per_role_diagnostic_returns") { fail bad }
-        validate_rt_refs(refs.get_view("source") ?? fail bad, src)?
-        validate_rt_refs(refs.get_view("destination") ?? fail bad, dst)?
+        validate_rt_refs(refs.get_view("source") ?? fail bad, src, stride)?
+        validate_rt_refs(refs.get_view("destination") ?? fail bad, dst, stride)?
+        if schema == 2 {
+            if !(refs.get_view("same_object_across_samples") ?? fail bad).is_null() { fail bad }
+        } else {
+            if refs.get_view("same_object_across_samples").is_some() { fail bad }
+            validate_rt_lifetimes(depth, refs, calls, src, dst)?
+        }
     }
 }
 
