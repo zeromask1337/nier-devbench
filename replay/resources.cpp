@@ -264,6 +264,10 @@ struct Resources::Impl {
 
     template<class T, class D, auto create>
     void track(T* obj, D desc, bool missing) {
+        // The stream only supports an initial clamp of zero. It can change
+        // later without modifying any texels, even on an immutable texture.
+        if (desc.MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP)
+            resets.push_back([this, obj] { context->SetResourceMinLOD(obj, 0.0f); });
         if (desc.Usage == D3D11_USAGE_IMMUTABLE) return;
         auto& use = uses.back();
         use.missing = missing;
@@ -276,8 +280,15 @@ struct Resources::Impl {
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
-            desc.BindFlags = 0;
-            if constexpr (std::is_same_v<T, ID3D11Buffer>) desc.StructureByteStride = 0;
+            if constexpr (std::is_same_v<T, ID3D11Buffer>) {
+                // Use a plain buffer of the same size, with a valid default
+                // bind type that imposes no constant-buffer size limit.
+                desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                desc.StructureByteStride = 0;
+            } else {
+                // Keep depth/stencil aspects for typed depth resources.
+                desc.BindFlags &= D3D11_BIND_DEPTH_STENCIL;
+            }
             ComPtr<T> saved;
             check((device.Get()->*create)(&desc, nullptr, saved.GetAddressOf()), "create frame restore source");
             require(saved.Get() && saved.Get() != obj, "invalid frame restore source");
@@ -319,6 +330,8 @@ struct Resources::Impl {
     template<class T, class D, auto create>
     void saveData(Record& record, T* obj, D desc) {
         require(device && context, "missing D3D11 readback context");
+        if (desc.MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP)
+            require(context->GetResourceMinLOD(obj) == 0.0f, "nonzero initial resource LOD clamp");
         Shape shape(desc);
         account(shape);
         auto& bytes = record.bytes;

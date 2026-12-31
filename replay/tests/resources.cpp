@@ -105,6 +105,25 @@ void runDataTests(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
     std::fclose(file);
 }
 
+void runBackupTests(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Buffer* live,
+                    ID3D11Texture2D* depth) {
+    Resources capture(device, context, nullptr);
+    assert(capture.id(live) == 1 && capture.id(depth) == 2);
+    auto file = std::tmpfile();
+    assert(file);
+    capture.write(file);
+    std::rewind(file);
+    Resources replay(device, context, nullptr);
+    replay.read(file);
+    std::fclose(file);
+    replay.use(1, Resources::Access::Read);
+    replay.use(1, Resources::Access::Discard);
+    replay.use(2, Resources::Access::Modify);
+    replay.prepareReplay();
+    replay.restart();
+    replay.restart();
+}
+
 void runReadFailureTests(ID3D11Device* device, ID3D11DeviceContext* context,
                          ID3D11Texture2D* back, ID3D11Buffer* buffer) {
     Resources capture(device, context, back);

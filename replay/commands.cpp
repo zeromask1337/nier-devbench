@@ -700,7 +700,8 @@ struct Reader {
             resources.use(id, output ? Access::Modify : Access::Read);
         } else if constexpr (std::is_same_v<T, Resource*>) {
             // Copy and resolve destinations precede their sources.
-            resources.use(id, resourceSlot++ == 0 ? Access::Modify : Access::Read);
+            const bool output = operation != Op::SetResourceMinLOD && resourceSlot++ == 0;
+            resources.use(id, output ? Access::Modify : Access::Read);
         }
     }
 
