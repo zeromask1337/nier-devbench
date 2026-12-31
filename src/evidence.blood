@@ -318,11 +318,11 @@ priv fn record_artifact(mut record: CommandRecord, path: str) needs { std.sys.Fs
 
 priv fn record_benchmark_capture(mut record: CommandRecord, dir: str, tag: str, image: str)
     needs { std.sys.Fs, HostBridge } fails { DevError } {
-    if image != "$tag.png" || image.contains("/") || image.contains("\0") {
+    if tag.is_empty() || image != "$tag.png" || image.contains("/") || image.contains("\0") {
         fail value_err("Unexpected benchmark capture for $tag")
     }
     let file = std.path.join(host_realpath(dir)?, image)
-    if host_realpath(file)? != file { fail value_err("Unexpected benchmark capture path") }
+    if host_realpath(file)? != file || host_stat(file)?.is_file == 0 { fail value_err("Unexpected benchmark capture path") }
     record_artifact(mut record, file)?
 }
 

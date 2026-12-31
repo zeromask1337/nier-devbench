@@ -121,3 +121,24 @@ test "source fingerprints use the isolated copy exclusions" {
         assert (try tree_digest(src, true)).is_err()
     }
 }
+
+test "capture receipts reject non-files, redirects and names outside the expected tag" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let root = t.path()
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let argv = "sweep --build stock --capture-once --locations park".split(" ")
+        let record = begin_record(parse_command(argv)?, argv, paths)?
+        fixture_file("$root/still.png", "still")?
+        host_symlink("$root/still.png", "$root/alias.png")?
+        std.sys.Fs.make_dir_all("$root/dir.png")?
+        for tag in ["", "alias", "dir", "../still", "nested/still"] {
+            assert (try record_benchmark_capture(mut record, root, tag, "$tag.png")).is_err()
+        }
+        assert (try record_benchmark_capture(mut record, root, "turn", "still.png")).is_err()
+        assert record.artifacts.is_empty()
+        record_benchmark_capture(mut record, root, "still", "still.png")?
+        assert record.artifacts.len() == 1
+    }
+}

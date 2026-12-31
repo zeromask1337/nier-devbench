@@ -85,7 +85,11 @@ tracks `vkCmdSetRasterizationSamplesEXT` on each command buffer, including
 commands recorded before a burst. DXVK can leave a zero in both fragment
 libraries when the state is dynamic. The layer carries the declaration
 through [graphics pipeline library links](https://docs.vulkan.org/refpages/latest/refpages/source/VkGraphicsPipelineLibraryCreateInfoEXT.html)
-and ignores the placeholder, even when it is nonzero.
+and ignores the placeholder, even when it is nonzero. On an executable
+link the [Vulkan subset rules](https://docs.vulkan.org/refpages/latest/refpages/source/VkGraphicsPipelineLibraryCreateInfoEXT.html)
+distinguish an explicit inline fragment subset from a link with no
+inline state. With a nonempty library list and no subset declaration,
+the layer ignores both inline sample pointers.
 
 The setter can precede or follow a dynamic bind. A static sample-count
 bind, secondary command execution, a reset or a new recording invalidates

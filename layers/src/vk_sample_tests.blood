@@ -216,3 +216,32 @@ test "pass counts and timed child draws snapshot effective samples without borro
         }
     } }
 }
+
+test "executable links read explicit inline subsets only and static inline samples clear a prior setter" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        let ms = [24u64, 0, vk_pair(0, 8), 0, 0, 0]
+        let vertex = [1000320002u64, 0, 3]
+        let fragment = [1000320002u64, 0, 12]
+        sample_pipeline(mut v, 61, address(mut vertex), 0, 0, 0, 0x800)
+        sample_pipeline(mut v, 62, address(mut fragment), address(mut ms), 0, 0, 0x800)
+        let handles = [61u64, 62]
+        let link = [1000290000u64, 0, 2, address(mut handles)]
+        // No inline subset. A different inline value must not override a library.
+        ms[2] = vk_pair(0, 4)
+        sample_pipeline(mut v, 63, address(mut link), address(mut ms), 0)
+        assert v.res.programs.get(63)?.samples == 8
+        // Explicit inline subsets apply even without CREATE_LIBRARY_BIT_KHR.
+        link[2] = 1
+        fragment[1] = address(mut link)
+        sample_pipeline(mut v, 64, address(mut fragment), address(mut ms), 0)
+        assert v.res.programs.get(64)?.samples == 4
+        let cmd = [7u64]
+        let allocate = [40u64, 0, 33, vk_pair(0, 1)]
+        record_after(mut v, OP_AllocateCommandBuffers, [1u64, address(mut allocate), address(mut cmd)], 0, 0)
+        let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, [7u64, 2])
+        assert v.rec.commands.get(7)?.sample_variant != 0
+        record_bind(mut v, 7, 0, 64)
+        assert v.rec.commands.get(7)?.sample_variant == 0
+    } }
+}

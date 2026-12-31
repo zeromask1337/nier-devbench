@@ -146,7 +146,9 @@ priv fn pipeline_stage(res: Resources, stage: u64) -> Shader needs { std.Unsafe,
 }
 
 // Only the fragment shader and fragment output subsets own multisample
-// state. Without explicit subsets, a library or a pure link adds no state.
+// state. VkGraphicsPipelineLibraryCreateInfoEXT specifies inline subsets
+// on executable links too. If absent, libraryCount > 0 or the library
+// flag implies zero inline subsets. The ignored pointers need not be valid.
 priv fn defines_fragment_state(info: u64, linked: bool) -> bool needs { std.Unsafe } {
     let chain = rd64(info, 8)
     let gpl = resource_extension(chain, 1000320002) // VkGraphicsPipelineLibraryCreateInfoEXT
