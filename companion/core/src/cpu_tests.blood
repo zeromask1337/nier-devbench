@@ -38,9 +38,9 @@ test "stock CPU call edges and near stubs preserve the two default slots" {
 test "CPU slots and manager range checks" {
     assert SIMULATION + std.mem.size_of<Simulation>() <= CPU_LOCK
     assert CPU_BUSY + 8 <= CPU_TIMINGS
-    assert CPU_TIMINGS + std.mem.size_of<CpuTimings>() <= CPU_STATS
+    assert CPU_TIMINGS + std.mem.size_of<CpuTickCalls>() <= CPU_STATS
     assert CPU_STATS + std.mem.size_of<CpuStats>() <= CPU_QUEUE
-    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= CPU_STARTS && CPU_STARTS + 13 * 8 <= 4096
+    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= 4096
     assert RVA_HAP_TIMER_MS == 0x100d3c0 && RVA_ENTITY_LIVE_COUNT == RVA_ENTITY_CAPACITY + 4
     assert RVA_EMBASE_MANAGER == 0x1017b28 && RVA_EMBASE_VTABLE == 0xc9d8b8
     assert RVA_NPC_MANAGER == 0x101f4b0 && RVA_NPC_VTABLE == 0xca6558
@@ -97,6 +97,21 @@ test "CPU stats retain last call across skipped ticks and encode the exact CSV a
     assert scene.field("calls")?.as_u64()? == 2 && scene.field("total_us")?.as_u64()? == 2500
     assert scene.field("max_us")?.as_u64()? == 2000 && scene.field("last_us")?.as_u64()? == 500
     assert stats.field("vfx_update")?.field("calls")?.as_u64()? == 0
+}
+
+test "Repeated CPU calls sum raw QPC ticks once and keep individual maxima" {
+    let calls = CpuCalls{}
+    assert cpu_timer(calls, 10000000).total_us == 0
+    cpu_call(mut calls, 1, 5)
+    cpu_call(mut calls, 6, 10)
+    let timer = cpu_timer(calls, 10000000)
+    assert timer.calls == 2 && timer.total_us == 1
+    assert timer.total_us <= cpu_sample(0, 12, 10000000).total_us
+    assert timer.max_us == 1 && timer.last_us == 1
+    cpu_call(mut calls, 11, 37)
+    cpu_call(mut calls, 38, 51)
+    let final = cpu_timer(calls, 10000000)
+    assert final.calls == 4 && final.total_us == 5 && final.max_us == 3 && final.last_us == 1
 }
 
 test "CPU commands use distinct wire IDs without changing the camera command range" {

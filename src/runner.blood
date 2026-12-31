@@ -312,11 +312,13 @@ pub struct GameOptions {
     pub options: Map<str, str> = Map.new()
 }
 
+priv fn GameOptions.records_cpu(opts: GameOptions) -> bool { opts.cpu_log || opts.cpu_profile || opts.cpu_slices }
+
 priv fn cpu_environment(mut env: Map<str, str>, session: SessionInfo, opts: GameOptions) {
     if opts.cpu_segment_rows is .Some(rows) { env.insert("DEVBENCH_CPU_SEGMENT_ROWS", "$rows") }
     if opts.cpu_slices { env.insert("DEVBENCH_CPU_SLICES", "1") }
     if opts.cpu_profile || opts.cpu_slices { env.insert("DEVBENCH_CPU_PROFILE", "1") }
-    if opts.cpu_log || opts.cpu_profile || opts.cpu_slices { env.insert("DEVBENCH_CPU_LOG", "Z:${session.prof_dir}/cpu.csv") }
+    if opts.records_cpu() { env.insert("DEVBENCH_CPU_LOG", "Z:${session.prof_dir}/cpu.csv") }
 }
 
 priv fn proxy_name(path: str) -> str fails { DevError } {
@@ -985,6 +987,7 @@ pub service SessionRuntime {
     fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError }
     fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError }
     fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError }
+    fn cpu_status(port: u16) -> std.json.Value fails { DevError }
     fn stop(session: SessionInfo, unit: str, child: u64) fails { DevError }
 }
 
@@ -1176,6 +1179,10 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
             title_delay_ms: opts.title_delay_ms }
         if !manager.phase_out.is_empty() { manager.phases.checkpoint(manager.phase_out, "navigation ${session.id}")? }
         manager.phases.during("boot_and_navigation") { => SessionRuntime.navigate_game(mut session, nav)? }?
+    }
+    if game_opts.records_cpu() {
+        let status = SessionRuntime.cpu_status(session.ipc_port.to_u16())?
+        check_cpu_start(status, game_opts)?
     }
     save_session(session, paths)?
 }

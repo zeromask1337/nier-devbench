@@ -74,7 +74,7 @@ priv fn prepare_nvidia(mut session: SessionInfo, opts: StartOptions, source: Opt
 // Wire the live session under the root runtime together with the private display bindings.
 pub layer LiveSessionRuntime: SessionRuntime needs {
     std.sys.ProcSys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
-    HostBridge, X11Api, WindowIO, CompanionReader
+    HostBridge, X11Api, WindowIO, CompanionReader, std.os.Libc
 } {
     fn backend() -> Backend { .Nvidia }
     fn preflight() fails { DevError } { check_benchmark_load()? }
@@ -91,6 +91,7 @@ pub layer LiveSessionRuntime: SessionRuntime needs {
     fn gamescope(mut session: SessionInfo, paths: RunnerPaths) fails { DevError } { start_gamescope(mut session, paths)? }
     fn game(session: SessionInfo, launch: RunnerCommand) -> u64 fails { DevError } { spawn_scope(session, "game", launch)? }
     fn navigate_game(mut session: SessionInfo, opts: BootstrapOptions) fails { DevError } { bootstrap(mut session, opts)? }
+    fn cpu_status(port: u16) -> std.json.Value fails { DevError } { CompanionClient { port }.cpu_status()? }
     fn stop(_session: SessionInfo, unit: str, child: u64) fails { DevError } {
         if !scope_members(unit)?.is_empty() { stop_active_scope(unit)? }
         reap_scope(child)?

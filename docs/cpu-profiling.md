@@ -34,7 +34,8 @@ The following modes work independently of Vulkan `--profile`.
 | `--cpu-profile` | 15 | Scene time, 13 additional timings and counters in CSV |
 | `--cpu-slices` | 15 | The same durations plus start offsets and the enemy-stop bit |
 
-Both session backends clear inherited profiling settings. They pass
+Both session backends clear inherited profiling settings, including
+settings in the FX systemd user manager. They pass
 `DEVBENCH_CPU_LOG=Z:<prof_dir>/cpu.csv` for recording,
 `DEVBENCH_CPU_PROFILE=1` for the extra calls and
 `DEVBENCH_CPU_SLICES=1` for the extended CSV. The companion reads these once
@@ -42,6 +43,11 @@ during normal IPC initialization. Only the exact value `1` enables the extra
 calls. With a custom launcher, supply a new Windows path for the log in an
 existing directory. The file is created exclusively. Setting just the profile
 variable provides live timings without file output.
+
+After navigation, a recording session checks `cpu_status` on its own IPC
+port. A stopped or failed recorder, a different hook or CSV mode, or a
+segment size mismatch fails startup and triggers normal session cleanup.
+An ordinary session sends no extra IPC request.
 
 The loopback commands `cpu_status` (alias `cpu_stats`), `cpu_stop` and
 `cpu_start` correspond to `devbench cpu-status`, `cpu-stop` and `cpu-start`.
@@ -155,7 +161,8 @@ enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offs
   enemy AI stopped. See the [native flag checks](re-offsets.md#cpu-telemetry-and-optional-calls).
 - `qpc_us` is the scene start in QPC microseconds. Timing columns use
   integer microseconds rounded to nearest, with a minimum of one for a
-  measured call. Zero means skipped or uninstrumented. The native HAP
+  measured site. Repeated calls accumulate raw QPC ticks before rounding
+  the per-tick total. Zero means skipped or uninstrumented. The native HAP
   accumulator is a float in milliseconds, separate from `pre_cb_us`.
 - Offline `calls` counts nonzero tick samples per site. The companion sums
   repeated calls in one tick. Only live aggregates retain individual calls.
@@ -176,10 +183,16 @@ enemy_stop_flag,gameplay_offset_us,layout_offset_us,pre_cb_offset_us,combat_offs
 - Open the optional Chrome JSON trace in [Perfetto](https://ui.perfetto.dev/).
   It places the first scene start at zero and keeps the original QPC and
   engine counters in slice arguments. With `--cpu-slices`, single calls
-  appear on the simulation thread at their measured offsets. Legacy rows
+  appear on the simulation thread at their measured offsets. The exporter
+  shortens displayed spans at parent and sibling boundaries, including
+  across rotated files. A call with no whole microsecond left is an
+  instant event. The original `scene_us` and subsystem `measured_us` stay
+  in the event arguments. This does not change the distributions. Legacy rows
   and repeated calls use duration counters. Export streams all ticks in
   128-row batches and hashes the bytes as written. Check `trace_ticks` and
-  `trace_truncated`. Existing trace paths are refused.
+  `trace_truncated`. Existing trace paths are refused. If the CSV changes
+  before verification or the receipt cannot be saved, DevBench removes the
+  trace it just created when that file is still unchanged.
 
 ## Live check
 

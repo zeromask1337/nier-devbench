@@ -150,13 +150,19 @@ priv fn fx_service(session: SessionInfo, launch: RunnerCommand) -> Vec<str> fail
         "--working-directory=${session.work_dir}", "--property=TimeoutStopSec=5s", "--property=Type=exec",
         "--property=StandardOutput=null", "--property=StandardError=null", "--expand-environment=no",
         "--", "/usr/bin/env", "-u", "WAYLAND_DISPLAY", "-u", "WAYLAND_SOCKET", "-u", "DEVBENCH_PROF_ANY_PROCESS"]
+    // The user service manager has its own environment. Strip its defaults
+    // before applying only the recording options selected for this launch.
+    for key in ["DEVBENCH_CPU_LOG", "DEVBENCH_CPU_PROFILE", "DEVBENCH_CPU_SLICES", "DEVBENCH_CPU_SEGMENT_ROWS"] {
+        argv.push("-u")
+        argv.push(key.clone())
+    }
     launch.env.for_each { key, value => argv.push("$key=$value") }
     argv.append_cloned(launch.argv)
     argv
 }
 
 priv layer FxSessionRuntime: SessionRuntime needs {
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, HostBridge, X11Api, std.Unsafe, WindowIO, CompanionReader
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, HostBridge, X11Api, std.Unsafe, WindowIO, CompanionReader, std.os.Libc
 } {
     fn backend() -> Backend { .Fx }
     fn preflight() fails { DevError } {
@@ -192,6 +198,7 @@ priv layer FxSessionRuntime: SessionRuntime needs {
         std.num.parse_u64(pid) ?? fail runtime_err("Missing transient game service PID")
     }
     fn navigate_game(mut session: SessionInfo, _opts: BootstrapOptions) fails { DevError } { fx_navigate(mut session)? }
+    fn cpu_status(port: u16) -> std.json.Value fails { DevError } { CompanionClient { port }.cpu_status()? }
     fn stop(session: SessionInfo, unit: str, _child: u64) fails { DevError } {
         if unit != fx_unit(session.id)? { fail value_err("Unexpected FX service") }
         stop_active_scope(unit)?

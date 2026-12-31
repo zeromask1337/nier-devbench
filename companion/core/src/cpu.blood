@@ -20,6 +20,39 @@ priv fn CpuTimer.merge(mut t: CpuTimer, sample: CpuTimer) {
 @repr(C) @derive(Copy)
 priv struct CpuTimings { timers: [CpuTimer; 14] = [CpuTimer{}; 14] }
 
+// Sum QPC differences before rounding. Applying the one-microsecond minimum
+// to each call separately can make a repeated site exceed its whole scene.
+@repr(C) @derive(Copy)
+priv struct CpuCalls {
+    count: u64 = 0
+    start: i64 = 0
+    total: i64 = 0
+    longest: i64 = 0
+    last: i64 = 0
+}
+
+priv fn cpu_call(mut calls: CpuCalls, start: i64, end: i64) {
+    calls.count += 1
+    calls.start = start
+    calls.last = std.num.max(0i64, end - start)
+    calls.longest = std.num.max(calls.longest, calls.last)
+    calls.total += calls.last
+}
+
+priv fn cpu_timer(calls: CpuCalls, frequency: i64) -> CpuTimer {
+    if calls.count == 0 { return CpuTimer{} }
+    let sample = cpu_sample(0, calls.total, frequency)
+    if calls.count > 1 {
+        sample.calls = calls.count
+        sample.max_us = std.num.max(1u64, cpu_us(calls.longest, frequency))
+        sample.last_us = std.num.max(1u64, cpu_us(calls.last, frequency))
+    }
+    sample
+}
+
+@repr(C) @derive(Copy)
+priv struct CpuTickCalls { sites: [CpuCalls; 13] = [CpuCalls{}; 13] }
+
 @repr(C) @derive(Copy)
 priv struct CpuRow {
     tick: u64 = 0
@@ -76,11 +109,10 @@ priv fn subsystem(obj: u64, dt: f32, flags: u32, index: u8) {
         }
         let end = now()
         if Win.tls_get(load<u32>(slot(TLS_INDEX))) == 1 {
-            let addr = slot(CPU_TIMINGS) + (i + 1) * std.mem.size_of<CpuTimer>()
-            let timer = load<CpuTimer>(addr)
-            store(slot(CPU_STARTS) + i * 8, start)
-            timer.merge(cpu_sample(start, end, hz()))
-            store(addr, timer)
+            let addr = slot(CPU_TIMINGS) + i * std.mem.size_of<CpuCalls>()
+            let calls = load<CpuCalls>(addr)
+            cpu_call(mut calls, start, end)
+            store(addr, calls)
         }
     } }
 }
@@ -109,11 +141,12 @@ priv fn enemy_stop_mask(sim: u32, camera_flags: u32) -> u32 {
 }
 
 priv fn publish_cpu(image: u64, tick: i64, tid: u32, start: i64, end: i64) needs { Win, std.Unsafe } {
-    let timings = load<CpuTimings>(slot(CPU_TIMINGS))
-    timings.timers[0] = cpu_sample(start, end, hz())
+    let frequency = hz()
+    let timings = CpuTimings{}
+    timings.timers[0] = cpu_sample(start, end, frequency)
     let entities = load<u32>(image + RVA_ENTITY_LIVE_COUNT)
     let row = CpuRow {
-        tick: tick.to_u64(), tid, qpc_us: cpu_us(start, hz()),
+        tick: tick.to_u64(), tid, qpc_us: cpu_us(start, frequency),
         hap_ms: load<f32>(image + RVA_HAP_TIMER_MS),
         entities: if entities <= load<u32>(image + RVA_ENTITY_CAPACITY) { entities } else { 0 },
         enemies: registered(image, RVA_EMBASE_MANAGER, RVA_EMBASE_VTABLE),
@@ -124,9 +157,10 @@ priv fn publish_cpu(image: u64, tick: i64, tid: u32, start: i64, end: i64) needs
     // A repeated site has a total but no single interval. Leave its
     // offset unavailable so the reader can render it as a counter.
     for i in 0..row.offsets.len() {
-        let calls = timings.timers[i + 1].calls
-        if calls == 1 { row.offsets[i] = cpu_us(load<i64>(slot(CPU_STARTS) + i * 8) - start, hz()) }
-        if calls > 1 { row.offsets[i] = std.u64.MAX }
+        let calls = load<CpuCalls>(slot(CPU_TIMINGS) + i * std.mem.size_of<CpuCalls>())
+        timings.timers[i + 1] = cpu_timer(calls, frequency)
+        if calls.count == 1 { row.offsets[i] = cpu_us(calls.start - start, frequency) }
+        if calls.count > 1 { row.offsets[i] = std.u64.MAX }
     }
     Win.lock(slot(CPU_LOCK))
     let stats = load<CpuStats>(slot(CPU_STATS))

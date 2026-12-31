@@ -176,7 +176,7 @@ class HostTest(unittest.TestCase):
         machine = fx.Machine(self.root)
         machine.vm = Mock(pid=40)
         machine.vm.poll.return_value = None
-        ps.return_value = controller + "40 1 40 1 old\n41 40 41 1 old\n42 40 42 1 old"
+        ps.return_value = controller + "40 1 40 1 old\n41 40 41 1 old\n42 40 42 1 old\n43 40 40 1 old"
         machine.capture_groups()
         self.assertEqual(machine.groups, {40, 41, 42})
         machine.vm.poll.return_value = 0
@@ -231,16 +231,37 @@ class HostTest(unittest.TestCase):
 
     @patch.object(fx, "alive", return_value=False)
     @patch.object(fx.os, "killpg")
-    def test_snapshot_failure_still_reaps_known_groups(self, kill, _):
+    def test_snapshot_failure_only_signals_owned_child(self, kill, _):
         machine = fx.Machine(self.root)
         machine.groups.add(40)
         machine.vm = Mock(pid=40)
+        machine.vm.poll.return_value = None
         machine.capture_groups = Mock(side_effect=OSError())
         with self.assertRaises(RuntimeError):
             machine.close()
-        kill.assert_any_call(40, signal.SIGTERM)
-        kill.assert_any_call(40, signal.SIGKILL)
+        kill.assert_not_called()
+        machine.vm.send_signal.assert_any_call(signal.SIGTERM)
+        machine.vm.send_signal.assert_any_call(signal.SIGKILL)
         machine.vm.wait.assert_called_with(timeout=3)
+
+    @patch.object(fx, "output")
+    @patch.object(fx.os, "killpg")
+    def test_failed_refresh_then_reused_group_never_gets_a_signal(self, kill, ps):
+        controller = f"{fx.os.getpid()} 1 20 1 now\n"
+        machine = fx.Machine(self.root)
+        machine.vm = Mock(pid=40)
+        machine.vm.poll.return_value = None
+        ps.return_value = controller + "40 1 40 1 old\n41 40 41 1 old"
+        machine.capture_groups()
+        machine.vm.poll.return_value = 0
+        # A different group now has a leader at 41. Another has reused
+        # group 40 and already lost its leader.
+        replaced = controller + "41 1 41 1 new\n43 1 40 1 new"
+        ps.side_effect = [OSError(), "", replaced, replaced]
+        with self.assertRaisesRegex(RuntimeError, "teardown incomplete"):
+            machine.close()
+        kill.assert_not_called()
+        self.assertFalse(machine.groups)
 
     @patch.object(fx.time, "sleep")
     @patch.object(fx, "alive", return_value=True)

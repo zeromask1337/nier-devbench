@@ -625,14 +625,26 @@ pub fn ProfilerControl.request_capture_ppm(p: ProfilerControl, timeout_s: f64 = 
     (ppm, done)
 }
 
+priv fn cpu_mode_matches(status: std.json.Value, recording: bool, profile: bool, slices: bool) -> bool {
+    (status.get_view("profile") ?? return false).as_bool() == .Some(profile) &&
+        (status.get_view("slices") ?? return false).as_bool() == .Some(slices) &&
+        (status.get_view("recording") ?? return false).as_bool() == .Some(recording) &&
+        (status.get_view("log_error") ?? return false).as_bool() == .Some(false) &&
+        (status.get_view("log_full") ?? return false).as_bool() == .Some(false)
+}
+
+priv fn check_cpu_start(status: std.json.Value, opts: GameOptions) fails { DevError } {
+    if !cpu_mode_matches(status, true, opts.cpu_profile || opts.cpu_slices, opts.cpu_slices) ||
+       cpu_segment_limit(status)? != (opts.cpu_segment_rows ?? CPU_DEFAULT_SEGMENT) {
+        fail runtime_err("Companion did not start the requested CPU recording. Check companion.log and the log directory.")
+    }
+}
+
 // A diagnostic sweep must export one complete recording. A stale companion,
 // incomplete drain or missing segment cannot silently produce a partial export.
 priv fn cpu_recorded_rows(status: std.json.Value) -> u64 fails { DevError } {
     let bad = runtime_err("Missing or incomplete CPU recording")
-    for key in ["profile", "slices", "recording", "log_error", "log_full"] {
-        let on = (status.get_view(key) ?? fail bad).as_bool() ?? fail bad
-        if on != (key == "profile" || key == "slices") { fail bad }
-    }
+    if !cpu_mode_matches(status, false, true, true) { fail bad }
     for key in ["dropped", "pending"] {
         if (status.get_view(key) ?? fail bad).as_u64() != .Some(0) { fail bad }
     }

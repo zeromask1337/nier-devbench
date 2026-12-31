@@ -148,33 +148,35 @@ class Machine:
         self.ssh = [*SSH, "-S", self.control, "-o", "BatchMode=yes", "-o", "ProxyCommand=false"]
         self.vm = self.master = self.remote = None
         self.groups = set()
-        self.leaders = {}
+        self.members = {}
 
     def capture_groups(self):
         # sshpass creates a separate session for SSH. Authentication retries
         # can leave short-lived leaders whose numeric PGIDs are later reused.
-        # Retain leaderless groups while any member survives, but never send
-        # a teardown signal to a replacement leader.
+        # A leaderless group is ours only while a known member survives.
         parents = {child.pid for child in (self.vm, self.master) if child and child.poll() is None}
-        present, children, leaders = set(), set(), {}
+        members, children, leaders = {}, set(), {}
         saw_controller = False
         for line in output("/bin/ps", "-axo", "pid=,ppid=,pgid=,uid=,lstart=").splitlines():
             pid, parent, group, uid, started = line.split(None, 4)
             pid, parent, group = int(pid), int(parent), int(group)
             saw_controller |= pid == os.getpid()
-            present.add(group)
+            identity = (pid, uid, started.strip())
+            members.setdefault(group, set()).add(identity)
             if pid == group:
-                leaders[group] = (uid, started.strip())
+                leaders[group] = identity
                 if parent in parents or (pid == self.vm.pid and pid in parents):
                     children.add(group)
         if not saw_controller:
             raise ValueError("Incomplete process snapshot")
-        groups = self.groups.intersection(present)
-        for group in self.leaders.keys() & leaders.keys():
-            if self.leaders[group] != leaders[group]:
-                groups.discard(group)
-        self.groups = groups | children
-        self.leaders = {g: leaders.get(g, self.leaders.get(g)) for g in self.groups}
+        for group, known in self.members.items():
+            if group in leaders:
+                if leaders[group] in known:
+                    children.add(group)
+            elif group in members and not known.isdisjoint(members[group]):
+                children.add(group)
+        self.groups = children
+        self.members = {g: members[g] for g in children}
 
     def start(self, disk):
         with socket.socket() as tunnel, socket.socket() as ssh:
@@ -193,7 +195,6 @@ class Machine:
         self.vm = sp.Popen([VM, "--disk", disk, "--disk", f"{LAYER}:ro", *FLAGS,
                             "--ssh-port", port, "--share", self.share, "--log", self.log],
                            start_new_session=True, stdin=NULL, stdout=NULL, stderr=NULL)
-        self.groups.add(self.vm.pid)
         deadline = time.monotonic() + 100
         while time.monotonic() < deadline:
             check_running()
@@ -256,15 +257,17 @@ class Machine:
     def close(self):
         if self.vm is None:
             return
-        # A failed process snapshot or SSH shutdown must not skip the
-        # remaining signals, waits or clone removal. Fail the run afterwards.
+        # Keep reaping owned children after an error, but never use a stale
+        # process-group snapshot to send a signal.
         errors = []
 
         def attempt(operation, *args):
             try:
                 operation(*args)
+                return True
             except (OSError, sp.SubprocessError, ValueError) as error:
                 errors.append(type(error).__name__)
+                return False
 
         def wait_vm():
             try:
@@ -281,8 +284,10 @@ class Machine:
         attempt(stop_child, self.master)
         denied = set()
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            attempt(self.capture_groups)
-            for group in self.groups:
+            verified = self.groups if attempt(self.capture_groups) else set()
+            if self.vm.pid not in verified and self.vm.poll() is None:
+                attempt(self.vm.send_signal, sig)
+            for group in verified:
                 try:
                     os.killpg(group, sig)
                 except ProcessLookupError:

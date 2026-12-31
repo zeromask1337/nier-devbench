@@ -49,6 +49,13 @@ test "CPU CLI and session flags are opt in on both backends" {
             opts.cpu_profile = mode == 2
             let linux = game_command(session, opts, paths)?
             let fx = fx_command(session, opts, paths)?
+            let args = std.text.join(fx_service(session, fx)?, " ")
+            for key in ["DEVBENCH_CPU_LOG", "DEVBENCH_CPU_PROFILE", "DEVBENCH_CPU_SLICES", "DEVBENCH_CPU_SEGMENT_ROWS"] {
+                let unset = args.find("-u $key ")?
+                assert unset < args.find(" DISPLAY=:1 ")?
+                if fx.env.get_view(key) is .Some(value) { assert unset < args.find(" $key=$value ")? }
+                else { assert !args.contains(" $key=") }
+            }
             for launch in [linux, fx] {
                 assert launch.env.contains("DEVBENCH_CPU_PROFILE") == (mode >= 2)
                 assert launch.env.contains("DEVBENCH_CPU_SLICES") == (mode == 3)
@@ -178,9 +185,34 @@ test "CPU evidence binds command, parsed CSV bytes, output and trace" {
     }
 }
 
+test "CPU trace is removed on failed evidence publication without deleting an existing or modified file" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer t.close()?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let file = "$root/cpu.csv"
+        let trace = "$root/trace.json"
+        let csv = "$CPU_HEADER\n$CPU_FIRST\n"
+        let args: Vec<str> = ["analyze", "cpu", file.clone(), "--trace", trace.clone()]
+        let cmd = parse_command(args)?
+        for edit in [false, true] {
+            std.sys.write_text(file, csv)?
+            let record = begin_record(cmd, args, paths)?
+            let output = analyze_cpu(file, 8.333, .Some(trace.clone()))?
+            std.sys.write_text(file, "$csv$CPU_SECOND")?
+            if edit { std.sys.write_text(trace, "user edit")? }
+            let failed = try finish_record(cmd, move record, .Ok(output), paths)
+            assert failed.is_err() && std.sys.Fs.exists(trace)? == edit
+        }
+        assert (try analyze_cpu(file, 8.333, .Some(trace.clone()))).is_err()
+        assert std.sys.Fs.read_text(trace)? == "user edit"
+    }
+}
+
 test "Extended CPU logs render measured offsets and retain repeated calls as totals" {
     provide { std.sys.MemFs } {
-        let intervals = "1,50,0,100,,900,1200,1550,2000,2550,3200,3950,4150,4400"
+        let intervals = "1,50,0,100,,700,900,1200,1600,2100,2700,3400,3500,3700"
         let line = "$CPU_FIRST,$intervals"
         let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n$line\n$CPU_SECOND,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
         std.sys.write_text("/in", csv)?
@@ -202,7 +234,7 @@ test "Extended CPU logs render measured offsets and retain repeated calls as tot
                 if name == "gameplay_tick" {
                     assert event.field("ts")?.as_f64()? == 50.0 && event.field("dur")?.as_f64()? == 4000.0
                 }
-                if name == "vfx_update" { assert event.field("ts")?.as_f64()? == 4400.0 }
+                if name == "vfx_update" { assert event.field("ts")?.as_f64()? == 3700.0 }
                 if name == "scene_tick" { assert event.field("args")?.field("enemy_stop_flag")?.as_bool()? == (slices == 1) }
             } else if ph == "C" {
                 counters += 1
@@ -215,6 +247,54 @@ test "Extended CPU logs render measured offsets and retain repeated calls as tot
         }
         assert (try cpu_tick(line)).is_err()
         assert (try cpu_tick(CPU_FIRST, true)).is_err()
+    }
+}
+
+test "CPU trace keeps adjacent rounded calls inside gameplay and preserves raw timings" {
+    let offsets = "0,50,0,100,,700,900,1200,1600,2100,2700,3400,3499,3751"
+    let row = cpu_tick("$CPU_FIRST,$offsets", true)?
+    assert cpu_slice_duration(row, 11, 6000) == .Some(99.0)
+    assert cpu_slice_duration(row, 13, 6000) == .Some(299.0)
+    let text = cpu_events([row.clone()], row.data.qpc_us, 0)
+    let events = std.json.Cursor.new(text)
+    let seen = false
+    while events.next_elem()? is .Some(event) {
+        if event.field("name")?.as_str()? == "camera" {
+            assert event.field("args")?.field("measured_us")?.as_u64()? == 100
+            assert event.field("dur")?.as_f64()? == 99.0 && event.field("ts")?.as_f64()? == 3400.0
+            seen = true
+        }
+    }
+    assert seen && row.us[11] == 100
+    row.offsets[11] = 3400
+    assert cpu_slice_duration(row, 11, 6000).is_none()
+    assert cpu_slice_duration(row, 12, 6000) == .Some(200.0)
+    assert cpu_events([row.clone()], row.data.qpc_us, 0).contains("\"ph\":\"I\"")
+}
+
+test "CPU trace uses the next scene start at both batch and segment boundaries" {
+    provide { std.sys.MemFs } {
+        let first = "$CPU_HEADER\n"
+        for i in 1..=128u64 {
+            first.push("$i,${i * 10},5,11,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0\n")
+        }
+        let last = "129,1290,5,11,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0\n"
+        std.sys.write_text("/part", first)?
+        std.sys.write_text("/part.1", "$CPU_HEADER\n$last")?
+        std.sys.write_text("/all", "$first$last")?
+        let _ = analyze_cpu("/part", 8.333, .Some("/multi"), 2)?
+        let _ = analyze_cpu("/all", 8.333, .Some("/single"))?
+        let text = std.sys.Fs.read_text("/single")?
+        assert text == std.sys.Fs.read_text("/multi")?
+        let events = std.json.Cursor.new(text).field("traceEvents")?
+        let count = 0u64
+        while events.next_elem()? is .Some(event) {
+            if event.field("ph")?.as_str()? != "X" { continue }
+            count += 1
+            assert event.field("args")?.field("scene_us")?.as_u64()? == 11
+            assert event.field("dur")?.as_f64()? == (if count == 129 { 11.0 } else { 10.0 })
+        }
+        assert count == 129
     }
 }
 
@@ -368,6 +448,16 @@ test "CPU sweep verification checks source counts and segment contents on the na
         record.output_sha256 = text_digest(output)
         let id = save_record(record, output, paths)?
         assert verify_evidence(id, "sweep", .None, .Some("stock"), paths)?.contains("--cpu-segment-rows")
+        let changed_args = record.clone()
+        changed_args.argv = "sweep --build stock --locations flooded_city --profile-only".split(" ")
+        let unexpected = save_record(changed_args, output, paths)?
+        assert (try verify_evidence(unexpected, "sweep", .None, .Some("stock"), paths)).is_err()
+        let _ = changed_args.artifacts.remove(host_realpath("$root/cpu.csv")?)
+        let unbound = save_record(changed_args, output, paths)?
+        assert (try verify_evidence(unbound, "sweep", .None, .Some("stock"), paths)).is_err()
+        changed_args.argv = "sweep --build stock --locations flooded_city --cpu-slices".split(" ")
+        let invalid = save_record(changed_args, output, paths)?
+        assert (try verify_evidence(invalid, "sweep", .None, .Some("stock"), paths)).is_err()
         for changed in [summary.replace("\"neither\":0", "\"neither\":1"),
                         summary.replace("\"both\":0", "\"both\":18446744073709551615"),
                         summary.replace("camera_only", "missing"), summary.replace(hashes, "[]"),

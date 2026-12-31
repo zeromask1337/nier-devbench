@@ -426,8 +426,10 @@ files. Builds and tests compare the isolated copy against that digest.
 - `test-nvr` runs the standard renderer suite. Add `--gpu` for the synthetic GPU tests or
   `--dxvk` to rebuild the patched DXVK source tree and run its optional checks. Both can be combined.
   For hardware coverage, use `--gpu --require-nvidia` on Linux. DevBench
-  samples GPU 0 through NVML and checks the model from `nvidia-smi` against
-  the particle, sprite and six resolution tests. A software device, mixed
+  samples GPU 0 through NVML and checks the PCI vendor and model from
+  `nvidia-smi` against the particle, sprite and six resolution tests. With
+  NVIDIA PCI vendor `10de`, the model names may differ by a leading
+  `NVIDIA `. Older receipts retain exact matching. A software device, mixed
   models, skips or missing test results fail the command. Verification
   repeats the output checks from the receipt without using a GPU.
   DevBench includes [two recorded routes](tests/fixtures/routes) for the renderer's

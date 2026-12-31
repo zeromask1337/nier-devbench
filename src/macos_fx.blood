@@ -210,7 +210,7 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
     if cpu {
         verify_cpu_sweep(cmd, doc, "$dir/result/cpu.csv", guest.artifacts.get("$base/cpu.csv") ?? "")?
         let _ = captures.insert("cpu.csv")
-    }
+    } else { check_no_cpu_recording(doc)? }
     if rows_seen == 0 || captures.len() + 2 != guest.artifacts.len() { fail bad }
 }
 

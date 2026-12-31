@@ -1438,7 +1438,7 @@ priv fn dispatch_with_cache(cmd: DevCommand, expected_source: str, mut cache: Nv
             let output = test_nvr_cached(src, paths, TestOptions { gpu, dxvk, spirv_replay: spirv_replay.clone() },
                 NvrCacheOptions { dxvk_cache: dxvk_cache.clone(), no_ccache }, mut cache)?
             if require_nvidia {
-                let proof = "$NVIDIA_TEST_PREFIX$device\n$output"
+                let proof = "$device\n$output"
                 check_nvidia_output(proof)?
                 return proof
             }

@@ -353,7 +353,7 @@ priv fn scene_tick(scene: u64) -> i32 {
             let _ = Win.tls_set(tls, 0)
             return Engine.scene(image + CODE_SCENE_TICK, scene)
         }
-        store(slot(CPU_TIMINGS), CpuTimings{})
+        store(slot(CPU_TIMINGS), CpuTickCalls{})
         let start = now()
         let result = Engine.scene(image + CODE_SCENE_TICK, scene)
         let end = now()

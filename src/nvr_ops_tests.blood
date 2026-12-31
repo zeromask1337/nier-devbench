@@ -458,6 +458,26 @@ test "Hardware coverage requires agreeing device names and the whole GPU suite" 
     }
 }
 
+test "NVIDIA model matching accepts an optional manufacturer only with a validated PCI ID" {
+    for name in ["Tesla P100", "Quadro P4000", "GeForce GTX 980 Ti"] {
+        let proof = nvidia_device_report("0x17C810DE, $name\n")?
+        let body = "${nvidia_gpu_fixture(name)}PASS synthetic Vulkan GPU tests"
+        let result = "$proof\n$body"
+        check_nvidia_output(result)?
+        check_nvidia_output("$proof\n${body.replace(name, "NVIDIA $name")}")?
+        check_nvidia_output("${nvidia_device_report("0x17c810de, NVIDIA $name")?}\n$body")?
+        for invalid in [result.replace("10DE", "1002"), result.replace("17C8", "17XX"),
+                        result.replace("Sprite GPU $name", "Sprite GPU NVIDIA Other"),
+                        "$result\n${NVIDIA_PCI_PREFIX}0x17C810DE", result.replace(name, "llvmpipe"),
+                        "$NVIDIA_TEST_PREFIX$name\n$body"] {
+            assert (try check_nvidia_output(invalid)).is_err()
+        }
+    }
+    for bad in ["0x17C810DE,", "0x17C810DE, A\n0x23B010DE, B", "0x17C810DE, A\nB", "N/A, Quadro"] {
+        assert (try nvidia_device_report(bad)).is_err()
+    }
+}
+
 test "NVIDIA evidence verifies the bound device and tests even with a matching output hash" {
     provide { std.sys.Host, HostBridge } {
         let t = std.r#test.TempDir.new()?

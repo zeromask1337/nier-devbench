@@ -422,17 +422,21 @@ priv struct SessionTrace {
     audio_stops: u64 = 0
     steam_stops: u64 = 0
     fail_stop: bool = false
+    recorder: std.json.Value = .Null
+    checked_port: u16 = 0
 }
 
 priv service SessionControl {
     fn trace() -> SessionTrace
     fn block_stop()
+    fn recorder(status: std.json.Value)
 }
 
 priv layer ScriptedSession: SessionRuntime, SessionControl needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, HostBridge } {
     let calls: std.sync.Shared<std.sync.Mutex<SessionTrace>> = std.sync.Shared.new_mutex<SessionTrace>(SessionTrace {})
     fn trace() -> SessionTrace { calls.with_mutex { mut c => c.clone() } }
     fn block_stop() { calls.with_mutex { mut c => c.fail_stop = true } }
+    fn recorder(status: std.json.Value) { calls.with_mutex { mut c => c.recorder = status.clone() } }
     fn backend() -> Backend { .Nvidia }
     fn preflight() {}
     fn workspace(mut session: SessionInfo, opts: StartOptions, source: Option<str>, paths: RunnerPaths) fails { DevError } {
@@ -456,6 +460,9 @@ priv layer ScriptedSession: SessionRuntime, SessionControl needs { std.sys.Fs, s
     fn game(_session: SessionInfo, _launch: RunnerCommand) -> u64 { calls.with_mutex { mut c => c.games += 1 }; 71 }
     fn navigate_game(mut _session: SessionInfo, _opts: BootstrapOptions) fails { DevError } {
         if calls.with_mutex({ mut c => c.games }) == 1 { fail timeout_err("First bootstrap timed out") }
+    }
+    fn cpu_status(port: u16) -> std.json.Value {
+        calls.with_mutex { mut c => c.checked_port = port; c.recorder.clone() }
     }
     fn stop(_session: SessionInfo, unit: str, _child: u64) fails { DevError } {
         calls.with_mutex { mut c =>
@@ -557,6 +564,7 @@ test "runner complete stock session retries bootstrap then stops from saved JSON
         let opts = StartOptions { profile: false, high: false, companion: .Disabled }
         let session = manager.start("stock", opts)?
         assert SessionControl.trace().games == 2
+        assert SessionControl.trace().checked_port == 0
         assert SessionControl.trace().steam_stops == 0
         assert SessionControl.trace().audio_stops == 1
         let loaded = load_active_session(paths)? ?? runner_fixture("")
@@ -590,6 +598,34 @@ test "runner complete stock session retries bootstrap then stops from saved JSON
     }
 }
 
+test "runner checks the requested CPU recorder on the session port and cleans up a failed launch" {
+    provide { std.sys.Host, HostBridge, ScriptedSession } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer std.r#test.TempDir.close(move t)?
+        let paths = fixture_paths(root)?
+        let manager = SessionManager { paths: paths.clone() }
+        let dll = "$root/xinput1_4.dll"
+        fixture_file(dll, "companion")?
+        let opts = StartOptions { profile: false, high: false, companion: .Dll(dll), cpu_slices: true,
+            cpu_segment_rows: .Some(128), ipc_port: 18923 }
+        let good = r#"{"recording":true,"profile":true,"slices":true,"log_error":false,"log_full":false,"segment_rows":128}"#
+        for bad in ["{}", good.replace("128", "256"), good.replace("false", "true"), good.replace("true", "false"),
+                    good.replace("slices\":true", "slices\":false"), good.replace("profile\":true", "profile\":false")] {
+            SessionControl.recorder(std.json.Value.parse(bad)?)
+            let e = (try manager.start("stock", opts)).err() ?? runtime_err("")
+            assert e.message.contains("CPU recording")
+            assert SessionControl.trace().checked_port == 18923
+            assert load_active_session(paths)?.is_none()
+        }
+        SessionControl.recorder(std.json.Value.parse(good)?)
+        let _ = manager.start("stock", opts)?
+        let _ = manager.stop()?
+        let log = std.json.Value.parse(good.replace("slices\":true", "slices\":false").replace("profile\":true", "profile\":false"))?
+        check_cpu_start(log, GameOptions { cpu_log: true, cpu_segment_rows: .Some(128) })?
+    }
+}
+
 test "runner verifies protected files on stop and rejects invalid settings" {
     provide { std.sys.Host, HostBridge, ScriptedSession } {
         let t = std.r#test.TempDir.new()?
@@ -610,7 +646,7 @@ test "runner verifies protected files on stop and rejects invalid settings" {
 }
 
 test "runner production services can stop an empty session and validate input offline" {
-    provide { std.Unsafe } { provide { std.sys.Host, HostBridge, std.sys.ProcSys, X11Api,
+    provide { std.Unsafe } { provide { std.sys.Host, HostBridge, std.sys.ProcSys, std.os.Libc, X11Api,
                                      LiveWindowIO, NoCompanionReader, LiveSessionRuntime } {
         let t = std.r#test.TempDir.new()?
         let root = t.path()

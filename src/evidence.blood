@@ -170,23 +170,25 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         }
     }
     if runner_has(["sweep", "abba", "discover", "vvl"], command) {
-        let cpu = command == "sweep" && record.argv.contains("--cpu-slices")
-        let supplemental = command == "sweep" && record.argv.contains("--proton-amd-contrib")
+        let sweep: Option<DevCommand> = if command == "sweep" {
+            .Some(parse_command(record.argv) catch { _ => fail value_err("Invalid sweep arguments") })
+        } else { .None }
+        let cpu = sweep is .Some(.Sweep { cpu_slices: true, .. })
+        let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
         let verified_summary = false
         for file in record.artifacts.keys_view() {
+            if !cpu && file.ends_with("/cpu.csv") { fail value_err("Unexpected CPU artifact") }
             if file.ends_with("/summary.json") {
                 let json = read_evidence_text(file)?
                 if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
                 let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary_platform(doc)?, record.identity)?
                 verify_proton_sweep(doc, supplemental, record.identity.backend)?
-                if supplemental && !record.argv.contains("--profile-only") { fail value_err("Expected diagnostic Proton sweep") }
                 if cpu {
-                    let cmd = parse_command(record.argv) catch { _ => fail value_err("Invalid CPU sweep arguments") }
                     let dir = std.path.parent(file) ?? fail value_err("Expected a CPU sweep directory")
                     let csv = "$dir/cpu.csv"
-                    verify_cpu_sweep(cmd, doc, csv, record.artifacts.get(csv) ?? "")?
-                }
+                    verify_cpu_sweep(sweep ?? fail value_err("Expected CPU sweep"), doc, csv, record.artifacts.get(csv) ?? "")?
+                } else { check_no_cpu_recording(doc)? }
                 verified_summary = true
             }
         }
@@ -411,8 +413,29 @@ priv fn telemetry_path(path: Option<str>) -> Option<str> fails { DevError } {
     .None
 }
 
+// A successful CPU dispatch created its trace exclusively. Keep the cleanup
+// guard alive through input revalidation and receipt storage. Leave an
+// edited or replaced destination alone, including symlinks.
+priv fn discard_cpu_trace(path: str, created: HostStat, output: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let expected = std.json.Cursor.new(output).str_or("trace_sha256", "") catch { e => fail json_to_dev(e) }
+    if !is_hex64(expected) || host_stat(path)?.is_file == 0 || digest_file(path)? != expected { return }
+    let current = host_stat(path)?
+    if current.is_file != 0 && current.dev == created.dev && current.ino == created.ino {
+        profiler_unlink(path)?
+    }
+}
+
 priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Result<str, DevError>, paths: RunnerPaths)
     -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, HostBridge, std.sys.Stdio } fails { DevError } {
+    let created = if result.is_ok() && cmd is .Analyze(.Cpu { trace: .Some(file), .. }) {
+        host_stat(file)?
+    } else { HostStat{} }
+    errdefer {
+        if created.is_file != 0 && cmd is .Analyze(.Cpu { trace: .Some(file), .. }) && result is .Ok(output) {
+            let _ = try discard_cpu_trace(file, created, output)
+        }
+    }
     if result.is_ok() && paths.backend == .Fx {
         if (cmd is .Sweep { .. } || cmd is .Abba { .. })
             && telemetry_path(std.sys.Env.var("DEVBENCH_HOST_TELEMETRY"))? is .Some(path) {
