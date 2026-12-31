@@ -1,0 +1,245 @@
+# Phase 0 live measurements
+
+[DevBench PR #15](https://github.com/zeromask1337/nier-devbench/pull/15)
+recorded the new CPU and allocation counters on Oasis. The
+[PR #14 baseline](phase0-baseline.md) has the six-zone stock delta,
+pass timings, VRAM and [Phase 1 instruction map](phase0-baseline.md#phase-1-instruction-map).
+The timed runs here use distinct FPS windows. Enemy AI remained active,
+so the comparisons are [exploratory](scene-quality.md). Forest Kingdom
+is a stress case.
+
+## Evidence and reproduction
+
+The [live receipt ledger](phase0-live-evidence.tsv) lists command arguments,
+full DevBench evidence IDs, result paths and check exits. Run each command
+with `DB="$HOME/Projects/nier-devbench/bin/devbench"` and prefix the
+arguments with `"$DB"`. Use fresh tags and output paths on reruns.
+Both arms of each A/B/B/A receipt were verified against their respective
+source and staged build. Failed attempts remain in the ledger. A zero
+command exit verifies collection, independently of the ±0.3% performance
+requirement.
+
+| Build | Clean renderer revision | Role |
+| --- | --- | --- |
+| `p0-33d487a-20261231-142007` | `33d487a1ff802cc3817ca42c07b11e7b59956ed7` | NVR v3.3 control |
+| `host-bb177f4-20261231-143023` | `bb177f4abe694202bb0972caf6ec3c4ee6a3b831` | First no-op host |
+
+The control used DevBench `cdd35fa` for its GPU and DXVK tests and build.
+The first host used `972f643`. Both ran `test-nvr --gpu --require-nvidia --dxvk`
+and `build-nvr --dxvk` with the Blood workflows cache. The test runs did
+not request private shader replay. The live checks used isolated launch
+directories and no visual comparisons.
+
+## Live engine instrumentation on Oasis
+
+The opt-in sweep used clean NVR `33d487a` with native 8× MSAA and
+DevBench `9635f25`. All 209 tracked files in the private Oasis source
+archive matched that commit. The six profile bursts had valid timestamps.
+Desert again had 24 sample-shading violations and two unknown raster
+sample counts. The other five passed the coverage audit. DevBench
+verified the protected files.
+
+The companion wrote 5,970 ticks in 47 segments with a 128-row limit, zero drops,
+zero pending rows and no gaps. The merged CSV digest matched the separate
+`analyze cpu` input and the trace covered every tick. These totals include
+travel, startup and streaming. They describe overlapping jobs and calls.
+Adding times would double-count some work.
+
+| Measurement | Calls | Mean per call, µs | Total, ms |
+| --- | ---: | ---: | ---: |
+| MainDraw job | 32,085 | 716.591 | 22,991.824 |
+| cOtManager replay | 32,085 | 663.378 | 21,284.497 |
+| State flush, timed subset | 234,158 | 0.370 | 86.725 |
+| mruby full GC at the measured call | 42 | 237.857 | 9.990 |
+| Join wait | 2,035,438 | 6.673 | 13,582.043 |
+| Lane 0 execution | 440,650 | 88.568 | 39,027.465 |
+| Worker execution | 2,035,439 | 28.024 | 57,040.212 |
+
+The flush counter recorded 14,986,069 calls. Only one call in 64 was
+timed. The table gives raw elapsed time for that subset. Timer overhead
+matters for sub-microsecond calls. The serial replay and MainDraw counts
+matched, so the first Phase 1 experiment should isolate replay work within
+MainDraw and measure its effect on the DXVK command stream.
+
+Native HAP had 5,865 observations paired with a measured parent. Mean,
+p50, p95, p99 and max were 0.5371, 0.5248, 1.1306, 1.2614 and 20.7880 ms.
+HAP accounted for 99.517% of `pre_callbacks_hap` elapsed time. The GC
+timer covers one caller and cannot explain the rest of the VM's work.
+
+### D3D11 allocations and reference observations
+
+Setup returned successfully once. The [resource tracker](rt-telemetry.md)
+recorded the following cumulative logical sizes with no missing sizes,
+factory failures, overflow or dropped detail.
+
+| Resource | Detail records | Creations | Logical MiB |
+| --- | ---: | ---: | ---: |
+| Render targets, including resolves | 204 target IDs | 221 textures | 3,206.882 |
+| DDS | 131 distinct descriptors | 7,092 textures | 2,357.992 |
+
+Of 221 individual target textures, 90 had names. For example, ID 61
+was `g_BloomTexture[0]` at 800×450 in DXGI format 26, 1× and 1.3733 MiB.
+All 93 rows at 2560×1440 had null names. Use their target IDs and
+descriptors. ID 156 was DXGI format 26 at 8×. The 17 full-resolution
+8× primaries each had a separate 1× resolve. Formats 26, 28 and 41 used
+112.5 MiB for each primary and 14.0625 MiB for each resolve. Format 61
+used 28.125 and 3.515625 MiB. The tracker counts every creation, including
+replacements. Use the NVML measurements for device occupancy.
+
+The game made 17,573 depth copies. The observed paths imply 35,146
+`GetResource` results without a balancing release inside that function.
+The tracker took 275 temporary reference pairs on each of source and
+destination. Both roles returned 3 on the first AddRef and 17,539 on the
+last, with corresponding Release returns of 2 and 17,538. All probe pairs
+balanced with no skips or pending samples. The counts justify tracking
+object lifetimes next. Object identity across samples and releases
+elsewhere remain unknown, so a net leak is unproven.
+
+The full descriptor snapshot is `rt.json` beside the `pr15-native` summary.
+Both the summary and receipt bind its SHA-256
+`760297a56917a307b92e273e1be0cc73ff5f502708ce78e75c4d3ddfa38ae7c4`.
+The analysis and trace use the `pr15-cpu` ledger entry.
+
+## Timed native control
+
+These NVR v3.3 rates come from the A arm on clean `33d487a` with high FPS
+enabled and native 2560×1440, 8× MSAA. The first complete A/B/B/A experiment
+used four A windows per view. DevBench ran a separate GPU profile after
+each six-second timing window. The [draw-level study](phase0-baseline.md)
+used heavier instrumentation and its own windows. The measurements below
+therefore describe the timed workload separately.
+
+| Still view | FPS | P99 ms | GPU burst ms | Main | Render | DXVK command stream |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Amusement Park | 182.5 | 7.17 | 6.04 | 1.43 / 26.0% | 0.74 / 13.5% | 2.93 / 53.5% |
+| City Ruins Center | 153.8 | 7.42 | 7.04 | 1.47 / 22.7% | 0.80 / 12.3% | 2.81 / 43.2% |
+| Flooded City | 113.3 | 9.75 | 9.10 | 1.25 / 14.2% | 0.53 / 6.0% | 2.60 / 29.5% |
+| Forest Kingdom | 112.3 | 9.91 | 8.97 | 2.10 / 23.6% | 0.85 / 9.6% | 3.90 / 43.8% |
+| Desert Center | 157.1 | 7.87 | 7.14 | 0.95 / 14.9% | 0.42 / 6.6% | 2.00 / 31.5% |
+| Abandoned Factory | 114.6 | 9.55 | 9.43 | 1.05 / 12.1% | 0.49 / 5.6% | 2.29 / 26.2% |
+
+The CPU cells give scheduled CPU milliseconds per frame and percent of
+one logical CPU. Main and render are DevBench thread classifications.
+Render can fall back to another busy game thread when a named render
+thread is missing. These scheduled CPU times differ from the elapsed
+duration of a MainDraw job or a scene tick. DXVK command processing used
+3.90 ms per frame in Forest, the highest of these views. Measure submission
+and worker overlap there before estimating a CPU gain.
+
+## Quality with FidelityFX FSR 3.1.4
+
+The six-zone timed sweep used the same A build with
+`NIER_FSR=quality` and `NIER_TEMPORAL=fsr3` on DevBench `972f643`.
+The [NVR v3.3 release measurements](https://github.com/zeromask1337/nier-vulkan-renderer/blob/33d487a/README.md)
+used `NIER_TEMPORAL=fast` for their published Quality rates. The two
+backends use different reconstruction algorithms.
+
+| View | Still FPS | Orbit FPS | Still P99 ms | Main | Render | DXVK command stream |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Amusement Park | 167.48 | 163.55 | 7.50 | 1.42 / 23.9% | 1.00 / 16.7% | 3.01 / 50.4% |
+| City Ruins Center | 147.79 | 149.91 | 7.77 | 1.47 / 21.7% | 0.94 / 13.8% | 2.82 / 41.7% |
+| Flooded City | 125.80 | 137.36 | 8.68 | 1.25 / 15.7% | 0.92 / 11.5% | 2.55 / 32.0% |
+| Forest Kingdom | 121.85 | 141.93 | 8.93 | 2.01 / 24.5% | 1.12 / 13.7% | 3.72 / 45.3% |
+| Desert Center | 148.78 | 148.35 | 8.09 | 0.93 / 13.8% | 0.91 / 13.5% | 1.91 / 28.4% |
+| Abandoned Factory | 141.54 | 154.86 | 8.00 | 1.04 / 14.7% | 1.06 / 15.0% | 2.41 / 34.2% |
+
+Each row has one six-second window per motion. CPU columns refer to the
+still view. All 24 GPU guards succeeded on their first attempt, after a
+stable 15-second warmup. The input layout was single-sample 1712×960
+in all 12 bursts, verified with `analyze profile`. All 12 windows carried
+the same scene caveats as native. Do not treat this as a paired comparison.
+
+## Quality with the fast temporal upscaler
+
+The control used `NIER_FSR=quality` and `NIER_TEMPORAL=fast` on clean
+DevBench PR #14. Both Quality modes target 2560×1440. All six fast
+diagnostic bursts passed the single-sample 1712×960 input check.
+The 9,295-tick CPU trace had no gaps or dropped rows. Each window had
+24 scene ticks and 24 present intervals. These are separate from the
+timed run. [Sampling rules](phase0-baseline.md#sampling-and-limits)
+and [detailed results](phase0-profiles.tsv) use the same definitions
+as the original baseline. The `fast-` receipt labels refer to the
+[live ledger](phase0-live-evidence.tsv).
+
+| View | GPU ms | R26 ms | Effects ms | Largest shader attribution, ms | Scene ms | Scene share | Peak MiB |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| Amusement Park | 5.46 | 1.08 | 0.14 | Other `b57d6616ab02` 0.360 (scope) | 2.53 | 49.4% | 3,537 |
+| City Ruins Center | 5.36 | 1.11 | 0.38 | R09 `e0d27fbfbe25` 0.375 (draw) | 2.48 | 48.6% | 3,793 |
+| Flooded City | 6.25 | 1.17 | 1.65 | R32_Effects `f45ef52a6e69` 0.679 (draw) | 2.68 | 44.0% | 3,792 |
+| Forest Kingdom | 6.91 | 1.69 | 1.00 | R32_Effects `d23ca03f9f91` 0.574 (draw) | 3.03 | 47.3% | 3,784 |
+| Desert Center | 5.59 | 1.03 | 0.45 | R09 `e0d27fbfbe25` 0.444 (draw) | 2.01 | 37.1% | 3,784 |
+| Abandoned Factory | 5.93 | 1.97 | 0.47 | R26 `a03d23c6dd22` 0.692 (draw) | 2.12 | 37.9% | 3,768 |
+
+Scene ticks consumed the largest share in Park and City. Factory's R26
+still took 1.97 ms and Flooded City's effects took 1.65 ms. The GPU and
+CPU can overlap, so a high scene share alone does not establish a CPU limit.
+
+The GPU guard stopped the first timed attempt during Forest orbit after
+detecting a competing process. That command exited 1, verification rejected
+its receipt and it contributed no samples.
+
+## First host revision
+
+The initial clean `bb177f4` host missed the requested ±0.3% band.
+Geometric-mean FPS moved from 145.133 to 144.416 (−0.494%) and pooled FPS
+from 146.980 to 146.128 (−0.580%). Mean P99 changed by −0.022 ms.
+DevBench marked all 96 rows exploratory because enemy AI remained active.
+Forest has combat risk. The other locations lack a confirmed quiet scene.
+The changes span both directions, so the result cannot establish causation.
+
+| View | Still A → B FPS | Change | Orbit A → B FPS | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Amusement Park | 182.47 → 179.22 | −1.782% | 173.95 → 170.42 | −2.027% |
+| City Ruins Center | 153.84 → 152.61 | −0.795% | 169.65 → 169.30 | −0.208% |
+| Flooded City | 113.32 → 110.73 | −2.284% | 137.73 → 134.69 | −2.204% |
+| Forest Kingdom | 112.27 → 115.10 | +2.521% | 150.01 → 150.63 | +0.413% |
+| Desert Center | 157.10 → 155.56 | −0.980% | 155.69 → 156.01 | +0.206% |
+| Abandoned Factory | 114.58 → 116.10 | +1.328% | 143.12 → 143.14 | +0.009% |
+
+The first attempt timed out during navigation before sampling. The retry
+kept the same settings, all 12 scenarios and all four observations per arm.
+All eight 15-second warmups stabilized and all 192 GPU guards accepted
+their first attempt. Core and memory clocks held at 1455 and 3601 MHz.
+Every B session reported the expected image hash, both instructions matched,
+and zero active patches. All eight protected-path checks passed.
+
+This experiment used the private DevBench `972f643` harness. The verified
+`compare --json` output matched the comparison in the verified A/B/B/A
+summary. The earlier six-zone validation on this host reported zero
+errors. All six 8× layout checks passed in that separate run, including
+Desert. This does not clear Desert's failures in the diagnostic series.
+The older validation summary lacked the newer layer activation wording.
+Results on `bb177f4` do not qualify the subsequent loader changes in [NVR PR #5](https://github.com/zeromask1337/nier-vulkan-renderer/pull/5).
+
+## Build and static checks
+
+Clean DevBench implementation `9635f25280860f3c631086e9aadebdde2771e7d3`
+used Blood 0.0.24. All commands below exited 0 on the Mac. Lint emitted
+advisories. The uncached release suites ran 311 CLI and 28 companion tests.
+The FX host ran 13 tests. Static checks against the pinned Steam image
+covered 28 CPU sites and guards and 25 resource guards. The Wine fixture
+exercised the peer check and wrote 250,001 rows. For reproduction, set
+`GAME_EXE` to the pinned executable and `WINE_BIN` to Wine.
+
+```bash
+export BLOOD_TOOLCHAIN=0.0.24
+export DEVBENCH_TEST_CPU_IMAGE="$GAME_EXE"
+export DEVBENCH_TEST_WINE="$WINE_BIN"
+blood check && blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test --release
+(cd companion/core && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --release)
+./build.sh --cli-only
+./tests/offline.sh
+./companion/build.sh --check
+python3 tests/fx-host.py
+./build.sh --target linux-arm64
+python3 companion/tests/rt_sites.py "$GAME_EXE"
+x86_64-w64-mingw32-g++ -std=c++17 -fsyntax-only companion/tests/rt_abi.cpp
+```
+
+The independent Gemini 4 Neon source and disassembly review approved
+the corrected peer-suspension logic and the integrated code. The Mac
+cross-build and FX bundle used companion SHA-256
+`b28328dc3ec4c3726f7aa1e5a68faacf117bb8a8adf6952d331a5d9a78034e30`.
+The Oasis build of the same source produced
+`0a46f75ce89644ab5225fc1b6834129080bcee29a7a0f043582ca7c445ada152`.

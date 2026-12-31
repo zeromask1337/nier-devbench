@@ -5,6 +5,9 @@ The largest remaining native GPU costs are Factory geometry and lighting
 4.47–8.45 ms in the [stock study](nier-source-study.md) to 0.09–0.12 ms
 at native resolution. Revisit C2 only if a new capture shows a regression.
 
+See the [live measurements](phase0-live.md) for separate timed windows,
+Quality with the fast upscaler, engine counters and the host comparison.
+
 ## What changed
 
 Means are in milliseconds per instrumented frame. The delta compares native
@@ -78,7 +81,9 @@ activation does not test 8× coverage. See [coverage rules](sample-coverage.md).
 
 [Per-zone results](phase0-profiles.tsv) include the repeat, all reported
 passes, top three shader attributions with full hashes and a receipt label
-for each CPU, profile and timeline analysis. [Receipt ledger](phase0-evidence.tsv)
+for each CPU, profile and timeline analysis. The added `fast` rows use the
+[live ledger](phase0-live-evidence.tsv). For the original four series the
+[receipt ledger](phase0-evidence.tsv)
 lists exact command arguments, verification arguments, exits and full
 DevBench evidence IDs. It includes the two failed checks. All 88 other
 entries exited 0 and verified 0. Oasis keeps the receipts in
