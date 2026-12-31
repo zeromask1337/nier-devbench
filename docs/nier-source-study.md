@@ -3,7 +3,7 @@
 **Binary analyzed:** `NieRAutomata.exe` (Steam build `26534214`, extracted read-only via APFS CoW clone from FX SteamOS `steamos.img`)\
 **SHA-256:** `09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa` · **ImageBase:** `0x140000000` · **SizeOfImage:** `0x18BE000`\
 **Static Index Scope:** 53,673 `.pdata` functions, 2,789 MSVC RTTI vtables, 22,746 strings, 33,867 RIP-relative xrefs, 12 core CPKs (754 archive entries, 1,173 SM5.0 DXBC shaders, 1,953 DDS textures, 2,306 `.est` / 15,123 VFX records, 110 `RITE0003` mruby scripts, 68 WMB3 models, 182 Enlighten `.rss`/`.enlMeta` pairs).\
-**Related docs:** [CPU Profiling](cpu-profiling.md) · [RE Offsets](re-offsets.md) · [Qualification](qualification.md) · [Visual Regression](visual-regression.md)
+**Related docs:** [NVR v3.3 residuals and Phase 1 sites](phase0-baseline.md) · [CPU Profiling](cpu-profiling.md) · [RE Offsets](re-offsets.md) · [Qualification](qualification.md) · [Visual Regression](visual-regression.md)
 
 **Live Profiling Scope (30 component sub-studies re-validated against PR #14 telemetry):**
 - **Oasis (Primary Desktop GPU + Native x86-64 CPU):** Linux x86-64, Intel Core i5-11400F (6C/12T), NVIDIA GTX 980 Ti (6,144 MiB VRAM, driver `580.196.11`), Proton 11.0-3 / DXVK `v2.7.1-504-g4ea31ab2500c3f4`, **2560×1440, 8× MSAA**, stock renderer, **6 zones** (`amusement_park`, `city_ruins_center`, `flooded_city`, `forest_kingdom`, `desert_center`, `abandoned_factory`), 24-frame draw-profile bursts + 1,826 CPU ticks (`--profile-only --profile-draws --cpu-slices --warmup 1`).
