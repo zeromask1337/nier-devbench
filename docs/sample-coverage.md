@@ -102,8 +102,10 @@ In `shaders.csv`, each effective count for a dynamic pipeline has a distinct
 when a later draw switches back to the same count. The frame log still
 counts Vulkan pipeline creations. The audit counts each parent draw once.
 The [historical Desert Center bursts](phase0-baseline.md#sampling-and-limits)
-retain their two unknown R26 counts. A fresh capture is needed to resolve
-them. The separate R32 sample-shading violations still fail the strict check.
+retain their two unknown R26 counts. In a [fresh native 8× capture](phase0-followup.md#native-8-msaa)
+the layer resolved both draws as sample-shaded. The original renderer
+failed with 26 violations, including 24 R32 cutouts. The corrected
+renderer passed the same strict check without any unknown counts.
 
 For an offline regression test, run `./tests/vulkan-samples.sh` with C++20
 and Vulkan headers. It uses a fake loader and driver to check library links,

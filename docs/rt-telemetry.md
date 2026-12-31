@@ -200,7 +200,12 @@ adds diagnostic work to profiling and precludes FPS comparisons.
   plus `contended_results`. All count results, including both roles of an
   untracked alias.
 
-### What to measure on Oasis
+### Checking lifetime measurements on Oasis
+
+The [live identity checks](phase0-followup.md#com-ownership-and-the-ao-control)
+followed the same two resources across 17,708 copies on NVR v3.3.
+Both public counts rose by one per copy after the first observation.
+The Mac FX run with ambient occlusion off observed no depth copies.
 
 Repeat the [PR15 native profile](phase0-live.md#d3d11-allocations-and-reference-observations)
 with the rebuilt companion and CLI, `sweep --build "$TAG" --profile-only

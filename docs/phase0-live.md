@@ -1,5 +1,10 @@
 # Phase 0 live measurements
 
+The [controlled follow-up](phase0-followup.md) repeats the host comparison
+with enemy behavior held, tests the Desert renderer fix and tracks the
+same depth resources across copies. The measurements below preserve the
+original run conditions.
+
 [DevBench PR #15](https://github.com/zeromask1337/nier-devbench/pull/15)
 recorded the new CPU and allocation counters on Oasis. The
 [PR #14 baseline](phase0-baseline.md) has the six-zone stock delta,

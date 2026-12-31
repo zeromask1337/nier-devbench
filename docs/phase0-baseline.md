@@ -163,11 +163,12 @@ The checks establish locations only. Phase 0 enables no production patch.
 
 | Candidate | Verified RVAs and instructions | What still needs proof |
 | --- | --- | --- |
+| Serial replay | `0x75E7ED` calls `0x24E8A0`, which contains the indirect draw call at `0x24E920`. See [job timings](phase0-live.md#engine-timings-by-zone). | Preserve callback order and render state. Separate submission work from driver waits. |
 | State flush | Entry `0x2554F0`. Direct callers `0x255F4D`, `0x256D0B`, `0x256DEB`, `0x256EE3`, `0x256FE3`, `0x257102`, `0x2571B2`. Both `0x256451` and `0x256491` store 1 to `[rcx+0xB0]`. | Preserve null unbinds, stage isolation and reset behavior. |
 | Topology | Calls via `[rax+0xC0]` at `0x256D84`, `0x256E72`, `0x256F61`, `0x25706F`, `0x25713F`, `0x2571EF`. | Invalidate cached topology on external changes. |
 | Shadow submission | Guard `0x848890`, mask `0x8488C8`, loop `0x78F6E0`, call `0x77E1EB` → `0x243650`. | Coordinate with NVR cascade cadence and test orbit continuity. |
 | VFX | `0x1CD934` is padding. Loop `0x1CD940`, mask test `0x1CD98A`, backedge `0x1CD9D4`. | Check side effects in the zero-mask path. |
 | Camera | `0x724E21` → `0x7C2DB0`, miss branch `0x724E28` → `0x724EF6`, retry `0x724EFA` → `0x724E10`. | Confirm retry inputs and state are identical. |
 | String lookup | `0x76348D` for `DLC_installed`, `0x7637C0` and `0x763801` for `playgo_done` call `0x28EE30`. The call at `0x76383A` targets `0x150C60`. | Establish ownership and reset lifetime. |
-| Depth copy | Entry `0x256250`, GetResource calls `0x25628B` and `0x25629D`, copy `0x2562CD`. | Trace ownership and releases before asserting a leak. |
+| Depth copy | Entry `0x256250`, GetResource calls `0x25628B` and `0x25629D`, copy `0x2562CD`. | The [lifetime trace](phase0-followup.md#com-ownership-and-the-ao-control) confirms growth on two objects. Confirm ownership through teardown before changing releases. |
 | Limiter | Loop `0x24A380`, QPC call `0x24A388`, branch back at `0x24A3C4`. | Check deadline accuracy, pacing and HighFPS interaction. |
