@@ -150,8 +150,14 @@ void preparePlayback() {
     std::memset(bytes, 0, sizeof bytes);
 }
 
+void prepareBoundary(bool play) {
+    replay = play;
+    std::memset(bytes, 0, sizeof bytes);
+}
+
 int main() {
     setup();
     runCommands(&device, &context, &live);
-    assert(!refs && !mapped && draws == 3 && copies == 1 && clears == 2 && unsupported == 1);
+    assert(!refs && !mapped && draws == 3 && copies == 1 && clears == 3 && unsupported == 1);
+    assert(maps == 9 && bytes[0] == 0x56 && bytes[6] == 0x7b && bytes[15] == 0x56);
 }

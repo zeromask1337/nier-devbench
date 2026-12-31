@@ -9,6 +9,7 @@
 #include <vector>
 
 void preparePlayback();
+void prepareBoundary(bool play);
 
 template<class Fn> void rejects(Fn fn, const char* text = "") {
     try { fn(); }
@@ -101,6 +102,32 @@ void runCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buffer* 
     startCommands(capture, real);
     proxy->PSSetShader(nullptr, nullptr, 1);
     rejects([&] { stopCommands(nullptr); }, "PSSetShader");
+    resetCommands();
+    prepareBoundary(false);
+    // Two frame edges. One upload starts before capture, the other finishes
+    // after capture. No GPU copy may be attempted while either is mapped.
+    Resources edge(device, real, nullptr);
+    assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &map) == S_OK);
+    std::memset(map.pData, 0x56, 16);
+    startCommands(edge, real);
+    static_cast<BYTE*>(map.pData)[6] = 0x7b;
+    proxy->Unmap(buffer, 0);
+    assert(proxy->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map) == S_OK);
+    file = std::tmpfile();
+    assert(file);
+    stopCommands(file);
+    proxy->Unmap(buffer, 0);
+    end = std::ftell(file);
+    edge.write(file);
+    std::fseek(file, end, SEEK_SET);
+    Resources target(device, real, nullptr);
+    target.read(file);
+    std::rewind(file);
+    readCommands(target, file);
+    std::fclose(file);
+    prepareBoundary(true);
+    playCommands(real);
+    resetCommands();
     proxy->Release();
     std::puts("D3D11 frame command capture, playback and validation passed");
 }

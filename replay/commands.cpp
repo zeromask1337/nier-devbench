@@ -16,6 +16,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -586,6 +587,7 @@ struct Reader {
     Resources& resources;
     Playback& frame;
     std::vector<Mapping*> active;
+    std::unordered_set<ID3D11Asynchronous*> ended;
     size_t pos = 0;
 
     uint8_t* take(size_t n) {
@@ -630,6 +632,10 @@ struct Reader {
     template<class... T> Action simple(void (STDMETHODCALLTYPE Context::*fn)(T...), [[maybe_unused]] bool nullable) {
         // List initialization sequences reads in D3D argument order.
         std::tuple<T...> args{get<T>(nullable)...};
+        if constexpr (std::is_same_v<decltype(args), std::tuple<ID3D11Asynchronous*>>) {
+            if (fn == &Context::End) ended.insert(std::get<0>(args));
+            if (fn == &Context::Begin) ended.erase(std::get<0>(args));
+        }
         return [fn, args](Context* c) {
             std::apply([&](auto... a) { (c->*fn)(a...); }, args);
         };
@@ -816,6 +822,11 @@ struct Reader {
             auto q = get<ID3D11Asynchronous*>();
             UINT size = get<UINT>(), flags = get<UINT>();
             require(size <= 4096 && (!size || size == q->GetDataSize()), "bad GetData size");
+            require(!(flags & ~D3D11_ASYNC_GETDATA_DONOTFLUSH), "bad GetData flags");
+            // CPU polls of a previous frame have no producing End in this
+            // stream. Their game-side decisions are already in the commands.
+            // Still issue (and check) every poll of a query ended here.
+            if (!ended.count(q)) return [](Context*) {};
             return [=](Context* c) {
                 alignas(16) uint8_t data[4096];
                 require(SUCCEEDED(c->GetData(q, size ? data : nullptr, size, flags)), "replay GetData failed");
@@ -1073,7 +1084,7 @@ void readCommands(Resources& resources, FILE* file) {
     auto frame = std::make_unique<Playback>();
     frame->bytes.resize(header[2]);
     require(std::fread(frame->bytes.data(), frame->bytes.size(), 1, file) == 1, "truncated D3D11 commands");
-    Reader in{resources, *frame, {}};
+    Reader in{resources, *frame, {}, {}};
     frame->actions.reserve(header[1]);
     for (UINT i = 0; i < header[1]; ++i) frame->actions.push_back(in.next());
     require(in.pos == frame->bytes.size() && in.active.empty(), "incomplete D3D11 command stream");
