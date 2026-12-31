@@ -259,7 +259,7 @@ consistent speedup for forced recompilation.
 
 ## What to check when changing the native interfaces
 
-- **Linux ABI.** All 72 device hooks use the Linux x86-64 calling convention.
+- **Linux ABI.** The 74 device hooks target Linux x86-64 and ARM64.
   Only the negotiation entry point is public. The linker reserves a private
   zero-filled registry and keeps runtime callbacks mapped until process exit.
   The most frequent callbacks use Blood's `signal_safe` entry convention

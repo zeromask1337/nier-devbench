@@ -73,6 +73,8 @@ priv const OP_CmdBeginQuery: u32 = 69
 priv const OP_CmdEndQuery: u32 = 70
 priv const OP_CmdBeginQueryIndexedEXT: u32 = 71
 priv const OP_CmdEndQueryIndexedEXT: u32 = 72
+priv const OP_CmdSetRasterizationSamplesEXT: u32 = 73
+priv const OP_CmdExecuteCommands: u32 = 74
 
 priv struct Dispatch {
     handle: u64 = 0
@@ -151,6 +153,8 @@ priv struct Dispatch {
     CmdEndQuery: u64 = 0
     CmdBeginQueryIndexedEXT: u64 = 0
     CmdEndQueryIndexedEXT: u64 = 0
+    CmdSetRasterizationSamplesEXT: u64 = 0
+    CmdExecuteCommands: u64 = 0
     DestroyDevice: u64 = 0
     CreateQueryPool: u64 = 0
     DestroyQueryPool: u64 = 0

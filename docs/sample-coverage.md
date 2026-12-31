@@ -77,6 +77,37 @@ checks the available audit counters against that reconstruction. Old zero
 capture. The recorded layout covers pipeline raster state, the first color
 view and the depth view available to the layer.
 
+### Dynamic raster sample counts
+
+The profiler reads the sample count at draw time. A static pipeline supplies
+its own count. For `VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT`, the layer
+tracks `vkCmdSetRasterizationSamplesEXT` on each command buffer, including
+commands recorded before a burst. DXVK can leave a zero in both fragment
+libraries when the state is dynamic. The layer carries the declaration
+through [graphics pipeline library links](https://docs.vulkan.org/refpages/latest/refpages/source/VkGraphicsPipelineLibraryCreateInfoEXT.html)
+and ignores the placeholder, even when it is nonzero.
+
+The setter can precede or follow a dynamic bind. A static sample-count
+bind, secondary command execution, a reset or a new recording invalidates
+the previous value. See the [Vulkan dynamic state rules](https://docs.vulkan.org/spec/latest/chapters/pipelines.html#pipelines-dynamic-state).
+Missing library records, missing setters and invalid sample counts leave
+`raster_samples` at zero. Attachment counts cannot establish a raster count.
+
+In `shaders.csv`, each effective count for a dynamic pipeline has a distinct
+`pipeline` ID. Parent totals and timed child draws share that ID, including
+when a later draw switches back to the same count. The frame log still
+counts Vulkan pipeline creations. The audit counts each parent draw once.
+The [historical Desert Center bursts](phase0-baseline.md#sampling-and-limits)
+retain their two unknown R26 counts. A fresh capture is needed to resolve
+them. The separate R32 sample-shading violations still fail the strict check.
+
+For an offline regression test, run `./tests/vulkan-samples.sh` with C++20
+and Vulkan headers. It uses a fake loader and driver to check library links,
+setter forwarding, timestamp order and published rows without a GPU. On
+Linux x86-64, build the shared layer first with `./layers/build.sh`. On
+macOS the test builds a native Blood archive with test substitutes for
+the Linux registry, idle lookup and atomic imports.
+
 ## Validation logs
 
 The `vvl` summary reports `vvl_log_status`. Missing, empty or whitespace-only

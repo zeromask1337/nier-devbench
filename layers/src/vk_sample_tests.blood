@@ -1,0 +1,218 @@
+namespace telemetry
+
+// LP64 VkGraphicsPipelineCreateInfo with caller-owned pointers. Go through
+// the batch reader so serial allocation and handle recycling run as usual.
+priv fn sample_pipeline(mut v: Device, handle: u64, chain: u64, ms: u64, dynamic: u64,
+                        stage: u64 = 0, flags: u32 = 0) needs { std.Unsafe, VK } {
+    let info = [0u64; 18]
+    info[0] = 28
+    info[1] = chain
+    info[2] = vk_pair(flags, if stage == 0 { 0 } else { 1 })
+    info[3] = stage
+    info[9] = ms
+    info[12] = dynamic
+    let dest = [handle]
+    resource_after(mut v, OP_CreateGraphicsPipelines, [1u64, 0, 1, address(mut info), 0, address(mut dest)], 0)
+}
+
+// DXVK can put the declaration on separate shader and output libraries
+// while leaving rasterizationSamples zero. No create pointers survive here.
+priv fn sample_libraries(mut v: Device) needs { std.Unsafe, VK } {
+    let code = [vk_pair(0x07230203, 0x10000), vk_pair(0, 9), vk_pair(0, 0x30047), vk_pair(2, 17)]
+    let module = [16u64, 0, 0, 32, address(mut code)]
+    let stage = [18u64, address(mut module), vk_pair(0, 16), 0, 0, 0]
+    let states = [vk_pair(1000455006, 1000455005)]
+    let dynamic = [27u64, 0, vk_pair(0, 2), address(mut states)]
+    let ms = [24u64, 0, 0, vk_pair(1, 0x3f000000), 0, 0]
+    let subset = [1000320002u64, 0, 4]
+    let rendering = [1000044002u64, address(mut subset), 0, 0, 0]
+    let chain = address(mut rendering)
+    sample_pipeline(mut v, 51, chain, address(mut ms), address(mut dynamic), address(mut stage), 0x800)
+    subset[2] = 8
+    sample_pipeline(mut v, 52, chain, address(mut ms), address(mut dynamic), 0, 0x800)
+    let handles = [52u64, 51]
+    let link = [1000290000u64, 0, 2, address(mut handles)]
+    rendering[1] = address(mut link)
+    sample_pipeline(mut v, 53, chain, 0, 0)
+    for h in handles { resource_before(mut v, OP_DestroyPipeline, [1u64, h, 0]) }
+}
+
+test "GPL samples survive linking and destruction, ignored subsets and missing libraries cannot supply counts" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        sample_libraries(mut v)
+        let linked = v.res.programs.get(53)?
+        assert v.res.programs.len() == 1 && linked.dynamic_samples && linked.samples == 0
+        assert linked.fs.bytes == 32 && linked.sample == 1 && linked.shading == 1 && linked.minimum == 0.5
+        let states = [vk_pair(1000455005, 1000455006)]
+        let dynamic = [27u64, 0, vk_pair(0, 1), address(mut states)]
+        let ms = [24u64, 0, vk_pair(0, 2), 0, 0, 0]
+        let d = address(mut dynamic)
+        let m = address(mut ms)
+        // The dynamic declaration overrides even a nonzero placeholder.
+        sample_pipeline(mut v, 54, 0, m, d)
+        sample_pipeline(mut v, 55, 0, 0, d)
+        assert v.res.programs.get(54)?.dynamic_samples && v.res.programs.get(54)?.samples == 0
+        assert v.res.programs.get(55)?.dynamic_samples
+        let pre = [1000320002u64, 0, 2]
+        sample_pipeline(mut v, 56, address(mut pre), m, d, 0, 0x800)
+        assert !v.res.programs.get(56)?.dynamic_samples && v.res.programs.get(56)?.samples == 0
+        let handles = [56u64, 777]
+        let libs = [1000290000u64, 0, 2, address(mut handles)]
+        let output = [1000320002u64, address(mut libs), 8]
+        sample_pipeline(mut v, 57, address(mut output), m, d)
+        assert v.res.programs.get(57)?.incomplete && !v.res.programs.get(57)?.dynamic_samples
+        assert v.res.programs.get(57)?.samples == 0
+        libs[2] = 1
+        sample_pipeline(mut v, 58, address(mut output), m, d)
+        assert v.res.programs.get(58)?.dynamic_samples
+        // A sample mask alone does not make the count dynamic.
+        states[0] = vk_pair(1000455006, 1000455005)
+        sample_pipeline(mut v, 59, address(mut output), m, d)
+        assert !v.res.programs.get(59)?.dynamic_samples && v.res.programs.get(59)?.samples == 2
+        dynamic[3] = 0
+        sample_pipeline(mut v, 60, 0, m, d)
+        assert v.res.programs.get(60)?.incomplete && v.res.programs.get(60)?.samples == 0
+        let flags2 = [1000470005u64, 0, 0x800]
+        sample_pipeline(mut v, 61, address(mut flags2), m, 0)
+        assert v.res.programs.get(61)?.samples == 0
+        // A zero without a declaration is never evidence for dynamic state.
+        ms[2] = 0
+        sample_pipeline(mut v, 62, 0, m, 0)
+        assert !v.res.programs.get(62)?.dynamic_samples && v.res.programs.get(62)?.samples == 0
+    } }
+}
+
+test "sample setters follow command buffer lifetimes and static graphics binds only" {
+    provide { std.Unsafe } { provide { VK } {
+        let v = Device {}
+        sample_libraries(mut v)
+        let ms = [24u64, 0, vk_pair(0, 8), 0, 0, 0]
+        sample_pipeline(mut v, 54, 0, address(mut ms), 0)
+        let handles = [7u64, 8]
+        let allocate = [40u64, 0, 33, vk_pair(0, 2)]
+        let args = [1u64, address(mut allocate), address(mut handles)]
+        record_after(mut v, OP_AllocateCommandBuffers, args, 0, 0)
+        let set = [7u64, 4]
+        let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, set)
+        record_bind(mut v, 7, 0, 53)
+        record_bind(mut v, 7, 1, 123)
+        record_bind(mut v, 7, 0, 53)
+        assert RASTER_SAMPLES[v.rec.commands.get(7)?.sample_variant] == 4
+        assert v.rec.commands.get(8)?.sample_variant == 0
+        let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, [8u64, 8])
+        record_bind(mut v, 7, 0, 54)
+        record_bind(mut v, 7, 0, 53)
+        assert v.rec.commands.get(7)?.sample_variant == 0
+        assert RASTER_SAMPLES[v.rec.commands.get(8)?.sample_variant] == 8
+        for n in [1u64, 2, 4, 8, 16, 32, 64] {
+            let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, [7u64, n])
+            assert RASTER_SAMPLES[v.rec.commands.get(7)?.sample_variant].to_u64() == n
+        }
+        for invalid in [0u64, 3, 128, 0xffffffff] {
+            let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, set)
+            let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, [7u64, invalid])
+            assert v.rec.commands.get(7)?.sample_variant == 0
+        }
+        let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, set)
+        let _ = record_before(mut v, OP_CmdExecuteCommands, [7u64, 1, address(mut handles)])
+        let b = v.rec.commands.get(7)?
+        assert b.sample_variant == 0 && b.graphics == 0 && b.compute == 0
+        let begin = [42u64, 0, 1, 0]
+        for op in [OP_BeginCommandBuffer, OP_ResetCommandBuffer, OP_ResetCommandPool] {
+            let a = if op == OP_ResetCommandPool { [1u64, 33, 0] } else { [7u64, address(mut begin), 0] }
+            let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, set)
+            record_after(mut v, op, a, -1, 0)
+            assert RASTER_SAMPLES[v.rec.commands.get(7)?.sample_variant] == 4
+            record_after(mut v, op, a, 0, 0)
+            assert v.rec.commands.get(7)?.sample_variant == 0
+        }
+        assert v.rec.commands.get(8)?.sample_variant == 0
+        let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, set)
+        let _ = record_before(mut v, OP_FreeCommandBuffers, [1u64, 33, 2, address(mut handles)])
+        assert v.rec.commands.is_empty()
+        record_after(mut v, OP_AllocateCommandBuffers, args, 0, 0)
+        assert v.rec.commands.get(7)?.sample_variant == 0
+    } }
+}
+
+test "pass counts and timed child draws snapshot effective samples without borrowing the attachment count" {
+    provide { std.Unsafe } { provide { std.sys.Host, VK, RecorderFixture } {
+        for detailed in [false, true] {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let calls = [0u64; 7]
+            let c = address(mut calls)
+            let v = fixture_device(c, dir.path())
+            v.rec.recording = false
+            v.rec.detailed = detailed
+            sample_libraries(mut v)
+            let ms = [24u64, 0, vk_pair(0, 2), 0, 0, 0]
+            sample_pipeline(mut v, 54, 0, address(mut ms), 0)
+            let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, [c, 4])
+            let _ = record_before(mut v, OP_CmdBindPipeline, [c, 0, 53])
+            v.rec.recording = true
+            v.res.views.insert(44, Image { w: 64, h: 64, fmt: 37, samples: 8 })
+            let color = [1000044001u64, 0, 44, 0, 0, 0, 0, 0, 0]
+            let render = [1000044000u64, 0, 0, vk_pair(0, 64), vk_pair(64, 1), vk_pair(0, 1), address(mut color), 0, 0]
+            let _ = record_before(mut v, OP_CmdBeginRendering, [c, address(mut render)])
+
+            // First draw takes the batch path. Then change state without a
+            // bind, return to 4x, and invalidate through a static pipeline.
+            let words = [c, vk_pair(1, 0), 3, 0, 0, 0, 0, 0, 0, 3, 0]
+            if detailed { words[4] = 1 }
+            drain_draws(mut v, address(mut words))
+            for n in [8u64, 4] {
+                let _ = record_before(mut v, OP_CmdSetRasterizationSamplesEXT, [c, n])
+                let draw = [c, 6, 1, 0, 0, 0]
+                let event = record_before(mut v, OP_CmdDrawIndexed, draw)
+                record_after(mut v, OP_CmdDrawIndexed, draw, 0, event)
+            }
+            for h in [54u64, 53] {
+                let _ = record_before(mut v, OP_CmdBindPipeline, [c, 0, h])
+                let draw = [c, 1, 0, 1, 16]
+                let event = record_before(mut v, OP_CmdDrawIndirect, draw)
+                record_after(mut v, OP_CmdDrawIndirect, draw, 0, event)
+            }
+            record_after(mut v, OP_CmdEndRendering, [c], 0, 0)
+            assert v.rec.data.scopes[0].row.draws == 5 && v.rec.data.scopes[0].uses.len() == 4
+            assert v.rec.pipelines == 4 && v.rec.data.programs.len() == 4
+            assert v.res.programs.get(53)?.samples == 0
+            // Publishing must be independent of current handle contents.
+            resource_before(mut v, OP_DestroyPipeline, [1u64, 53, 0])
+            sample_pipeline(mut v, 53, 0, address(mut ms), 0)
+            v.rec.frame += 2
+            assert record_flush(mut v, true)
+            let rows = std.sys.Fs.read_text(dir.join("zone.shaders.csv")?)?.lines()
+            assert rows.len() == (if detailed { 10u64 } else { 5u64 })
+            let ids = Vec.new<str>()
+            for i in 1..5u64 {
+                let fields = rows[i].split(",")
+                assert fields[0] == "1" && fields[2] != "0" && !ids.contains(fields[2])
+                ids.push(fields[2].clone())
+            }
+            assert rows[1].ends_with(",0,1,0.5,1,1,0,0,0,0,4")
+            assert rows[2].ends_with(",4,1,0.5,1,2,1,3,6,0,0")
+            assert rows[3].ends_with(",8,1,0.5,1,1,1,0,6,0,1")
+            assert rows[4].ends_with(",2,0,0,0,1,0,0,0,0,3")
+            if detailed {
+                let order = [1u64, 2, 1, 3, 0]
+                for i in 0..order.len() {
+                    let child = rows[i + 5].split(",")
+                    let parent = rows[order[i] + 1].split(",")
+                    assert child[0] == "${i * 2 + 3}" && child[2] == parent[2]
+                    assert child[15] == parent[15] && child[4] == parent[4] && child[19] == "1"
+                }
+            }
+            let audit = std.json.Value.parse(std.sys.Fs.read_text(dir.join("zone.audit.json")?)?)?
+            assert audit.get("draws_8x")?.as_u64() == .Some(5) && audit.get("unknown_draws")?.as_u64() == .Some(1)
+            let layouts = audit.get("sample_layouts")?
+            assert layouts.len() == 4 && layouts.at(0)?.get("unknown_draws")?.as_u64() == .Some(1)
+            assert layouts.at(0)?.get("measured_draws")?.as_u64() == .Some(0)
+            assert layouts.at(1)?.get("violating_draws")?.as_u64() == .Some(2)
+            assert layouts.at(2)?.get("violating_draws")?.as_u64() == .Some(1)
+            assert layouts.at(3)?.get("violating_draws")?.as_u64() == .Some(0)
+            record_destroy(mut v)
+        }
+    } }
+}

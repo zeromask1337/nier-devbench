@@ -23,9 +23,22 @@ priv struct Program {
     fs: BurstStage = BurstStage {}
     cs: BurstStage = BurstStage {}
     samples: u32 = 0
+    dynamic_samples: bool = false
+    incomplete: bool = false
     shading: u32 = 0
     minimum: f32 = 0.0
     sample: u32 = 0
+}
+
+// Reserve one serial per effective sample count for dynamic pipelines.
+// Index zero is a real snapshot for draws without a valid setter.
+priv const RASTER_SAMPLES: [u32; 8] = [0, 1, 2, 4, 8, 16, 32, 64]
+
+priv fn sample_variant(samples: u32) -> u64 {
+    for i in 1..RASTER_SAMPLES.len() {
+        if RASTER_SAMPLES[i] == samples { return i }
+    }
+    0
 }
 
 priv struct Swap {
@@ -132,20 +145,62 @@ priv fn pipeline_stage(res: Resources, stage: u64) -> Shader needs { std.Unsafe,
     shader_info(resource_extension(rd64(stage, 8), 16))
 }
 
+// Only the fragment shader and fragment output subsets own multisample
+// state. Without explicit subsets, a library or a pure link adds no state.
+priv fn defines_fragment_state(info: u64, linked: bool) -> bool needs { std.Unsafe } {
+    let chain = rd64(info, 8)
+    let gpl = resource_extension(chain, 1000320002) // VkGraphicsPipelineLibraryCreateInfoEXT
+    if gpl != 0 { return rd32(gpl, 16) & (4 | 8) != 0 }
+    if linked { return false }
+    let flags2 = resource_extension(chain, 1000470005) // VkPipelineCreateFlags2CreateInfo
+    let flags = if flags2 == 0 { rd32(info, 16) } else { rd32(flags2, 16) }
+    flags & 0x800 == 0 // VK_PIPELINE_CREATE_LIBRARY_BIT_KHR
+}
+
+priv fn read_multisample_state(mut p: Program, info: u64) needs { std.Unsafe } {
+    // VkGraphicsPipelineCreateInfo.pDynamicState can specify the count
+    // even when pMultisampleState is null. A nonzero placeholder in a
+    // dynamic pipeline is just as unusable as DXVK's zero.
+    let dynamic = rd64(info, 96)
+    if dynamic != 0 {
+        let count = rd32(dynamic, 20).to_u64()
+        let states = rd64(dynamic, 24)
+        if count != 0 && states == 0 { p.incomplete = true; return }
+        for i in 0..count {
+            if rd32(states, 4 * i) == 1000455005 { // VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT
+                p.dynamic_samples = true
+                break
+            }
+        }
+    }
+    let ms = rd64(info, 72)
+    if ms == 0 { return }
+    if !p.dynamic_samples {
+        p.samples = rd32(ms, 20)
+        if sample_variant(p.samples) == 0 { p.incomplete = true }
+    }
+    if rd32(ms, 24) != 0 { p.shading = 1 }
+    p.minimum = std.num.max(p.minimum, std.f32.from_bits(rd32(ms, 28)))
+}
+
 priv fn graphics_program(res: Resources, info: u64) -> Program needs { std.Unsafe, VK } {
     let p = Program {}
     // VkPipelineLibraryCreateInfoKHR provides inherited stage and sample state.
     let libs = resource_extension(rd64(info, 8), 1000290000)
-    if libs != 0 {
+    let linked = libs != 0 && rd32(libs, 16) != 0
+    if linked {
         let handles = rd64(libs, 24)
         for i in 0..rd32(libs, 16).to_u64() {
+            if handles == 0 { p.incomplete = true; break }
             if res.programs.get_view(rd64(handles, 8 * i)) is .Some(lib) {
                 if lib.vs.bytes != 0 { p.vs = lib.vs.clone() }
                 if lib.fs.bytes != 0 { p.fs = lib.fs.clone(); p.sample = lib.sample }
+                if lib.incomplete { p.incomplete = true }
+                if lib.dynamic_samples { p.dynamic_samples = true }
                 if lib.samples != 0 { p.samples = lib.samples }
                 p.shading |= lib.shading
                 p.minimum = std.num.max(p.minimum, lib.minimum)
-            }
+            } else { p.incomplete = true }
         }
     }
     // VkGraphicsPipelineCreateInfo.pStages points at 48-byte records.
@@ -160,12 +215,9 @@ priv fn graphics_program(res: Resources, info: u64) -> Program needs { std.Unsaf
             p.sample = fs.sample
         }
     }
-    let ms = rd64(info, 72)
-    if ms != 0 {
-        p.samples = rd32(ms, 20)
-        p.shading = if rd32(ms, 24) == 0 { 0 } else { 1 }
-        p.minimum = std.f32.from_bits(rd32(ms, 28))
-    }
+    if defines_fragment_state(info, linked) { read_multisample_state(mut p, info) }
+    if p.incomplete { p.dynamic_samples = false }
+    if p.incomplete || p.dynamic_samples { p.samples = 0 }
     p
 }
 
@@ -197,6 +249,7 @@ priv fn resource_after(mut v: Device, op: u32, args: [u64], status: i32) needs {
             }
             v.res.serial += 1
             p.id = v.res.serial
+            if p.dynamic_samples { v.res.serial += RASTER_SAMPLES.len() - 1 }
             if !v.rec.selection.is_empty() && p.fs.bytes > 0 {
                 let digest = std.text.from_utf8_slice(p.fs.sha) ?? ""
                 p.probe = requested_module(v.rec.selection, digest)

@@ -125,6 +125,8 @@ priv extern service VK {
     @c_symbol("db_CmdEndQuery") fn addr_CmdEndQuery() -> std.ffi.CFn<fn(u64, u64, u32)>
     @c_symbol("db_CmdBeginQueryIndexedEXT") fn addr_CmdBeginQueryIndexedEXT() -> std.ffi.CFn<fn(u64, u64, u32, u32, u32)>
     @c_symbol("db_CmdEndQueryIndexedEXT") fn addr_CmdEndQueryIndexedEXT() -> std.ffi.CFn<fn(u64, u64, u32, u32)>
+    @c_symbol("db_CmdSetRasterizationSamplesEXT") fn addr_CmdSetRasterizationSamplesEXT() -> std.ffi.CFn<fn(u64, u32)>
+    @c_symbol("db_CmdExecuteCommands") fn addr_CmdExecuteCommands() -> std.ffi.CFn<fn(u64, u32, u64)>
 }
 
 priv fn hook(name: u64, fallback: u64) -> u64 needs { VK } {
@@ -200,6 +202,8 @@ priv fn hook(name: u64, fallback: u64) -> u64 needs { VK } {
     if VK.compare(name, c"vkCmdEndQuery") == 0 { return VK.addr_CmdEndQuery().raw() }
     if VK.compare(name, c"vkCmdBeginQueryIndexedEXT") == 0 { return VK.addr_CmdBeginQueryIndexedEXT().raw() }
     if VK.compare(name, c"vkCmdEndQueryIndexedEXT") == 0 { return VK.addr_CmdEndQueryIndexedEXT().raw() }
+    if VK.compare(name, c"vkCmdSetRasterizationSamplesEXT") == 0 { return VK.addr_CmdSetRasterizationSamplesEXT().raw() }
+    if VK.compare(name, c"vkCmdExecuteCommands") == 0 { return VK.addr_CmdExecuteCommands().raw() }
     fallback
 }
 
@@ -277,6 +281,8 @@ priv fn resolve_dispatch(mut table: Dispatch, resolver: u64) needs { VK } {
     table.CmdEndQuery = VK.resolve(resolver, d, c"vkCmdEndQuery".as_ptr())
     table.CmdBeginQueryIndexedEXT = VK.resolve(resolver, d, c"vkCmdBeginQueryIndexedEXT".as_ptr())
     table.CmdEndQueryIndexedEXT = VK.resolve(resolver, d, c"vkCmdEndQueryIndexedEXT".as_ptr())
+    table.CmdSetRasterizationSamplesEXT = VK.resolve(resolver, d, c"vkCmdSetRasterizationSamplesEXT".as_ptr())
+    table.CmdExecuteCommands = VK.resolve(resolver, d, c"vkCmdExecuteCommands".as_ptr())
     table.DestroyDevice = VK.resolve(resolver, d, c"vkDestroyDevice".as_ptr())
     table.CreateQueryPool = VK.resolve(resolver, d, c"vkCreateQueryPool".as_ptr())
     table.DestroyQueryPool = VK.resolve(resolver, d, c"vkDestroyQueryPool".as_ptr())
@@ -377,4 +383,6 @@ priv fn store_dispatch(node: u64, table: Dispatch) needs { std.Unsafe } {
     wr64(node, driver_offset(OP_CmdEndQuery), table.CmdEndQuery)
     wr64(node, driver_offset(OP_CmdBeginQueryIndexedEXT), table.CmdBeginQueryIndexedEXT)
     wr64(node, driver_offset(OP_CmdEndQueryIndexedEXT), table.CmdEndQueryIndexedEXT)
+    wr64(node, driver_offset(OP_CmdSetRasterizationSamplesEXT), table.CmdSetRasterizationSamplesEXT)
+    wr64(node, driver_offset(OP_CmdExecuteCommands), table.CmdExecuteCommands)
 }

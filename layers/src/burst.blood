@@ -254,7 +254,7 @@ priv fn audit_record(mut a: MsaaAudit, u: BurstUse) fails { std.sys.IoError } {
     }
     if u.color_samples != 8 && u.depth_samples != 8 && u.samples != 8 { return }
     a.draws += n
-    if u.pipeline == 0 { a.unknown += n }
+    if u.pipeline == 0 || u.samples == 0 { a.unknown += n }
     if u.shading == 0 && u.sample == 0 { return }
     a.shaded += n
     let sha: [u8] = if u.fs.sha[0] != 0 { burst_text(u.fs.sha) } else { burst_text(u.vs.sha) }
