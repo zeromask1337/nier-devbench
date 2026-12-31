@@ -25,6 +25,10 @@ runs both Win64 COM fixtures in a temporary Wine prefix. Set
 
 Keep several GiB free per view. A command stream can contain shaders,
 textures and other game assets. Keep the .ndb files and images private.
+Both recording and playback need a fresh output directory under
+the DevBench state root. Each run keeps the adapters it used in the
+private `frame-tools` directory, named by SHA-256. A command receipt
+binds those copies and the stage used for each launch.
 Use trusted local recordings from the same game and tool revision.
 Receipts detect changes to local files. They do not authenticate a
 recording from another machine.
@@ -62,6 +66,14 @@ for motion in still orbit360; do
 done
 ```
 
+With `--capture`, each replay row includes a `frame_reference` object.
+It gives counts of pixels with any RGB channel differing by over two
+or eight levels, plus the largest channel difference. DevBench computes
+these metrics outside the measurement window and recomputes them on
+verification. The command records differences even when they are large.
+It cannot decide if a deliberate shader change is acceptable. Without
+`--capture`, playback measures timing alone.
+
 Require matching resolution and inspect `pct_diff_gt_2` and `max_delta`
 in every verified comparison. A zero command exit only means the diff
 ran. A view that fails reconstruction cannot establish visual parity.
@@ -90,14 +102,27 @@ assessment would have no meaning.
 The recorder runs in the private NVR staging directory. Its D3D11 and
 DXGI adapters forward to that build. The recorder tracks initial context
 state, device creations, dynamic uploads, draw calls and copies. Dynamic
-buffer writes can span Present. The stream records the data when the
-game unmaps the buffer. Polls of queries produced in prior frames do
+buffer writes can span Present. After the game unmaps a resource,
+the recorder reads back the affected subresource through a staging
+copy. This avoids reading write-only memory. It captures the entire
+dynamic buffer, including the untouched bytes of a partial update.
+Playback can then discard the previous allocation on each upload.
+The readback copies temporarily disable predication and restore the
+game's predicate before continuing. Polls of queries produced in prior frames do
 not have a producing command in this frame. Game decisions from their
 results are already reflected in the recorded draw calls.
 
 During playback the candidate's own DXGI loader creates a real swapchain
 on the game's device. No companion or gameplay loop runs. The recording
 is loaded before the timing window, then the renderer repeats its commands.
+The decoder identifies resources written by the stream, accounting
+for views of the same texture. Before each repeat it restores the
+initial content of those resources unless the first operation replaces
+an entire buffer. Thus repeated writes to an exposure or history target
+cannot accumulate across visits. Reset work is included on both sides
+of the comparison. The resulting throughput is specific to the replay
+and cannot predict the game's absolute FPS.
+
 The GPU gate, profiler, protected-file checks and host status audit still
 apply. If a separate GPU client causes a rejected window, replay
 discards the window and requires three clean probes before starting
@@ -107,9 +132,11 @@ and persistent activity cannot use this recovery path.
 
 Playback uses a single immediate context. The format does not
 represent arbitrary command lists or all possible D3D11 applications.
-Multisampled attachments cannot be copied to CPU staging. Their contents
-must be produced by the frame. Resources persist between repetitions,
-so the test against the original back buffer is essential.
+Multisampled attachments cannot be copied to CPU staging. Playback
+clears omitted attachments to a fixed starting value on each repeat.
+It refuses a missing target if no suitable view is available. If a
+frame needs earlier MSAA contents, its output may differ from the
+reference. Always check fidelity against the original back buffer.
 
 The optional adapters are confined to DevBench. They never enter an NVR
 build, Steam installation or personal save. Normal runs use the existing
