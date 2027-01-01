@@ -16,7 +16,10 @@ is a stress case.
 The [revised host met the aggregate ±0.3% target](#performance) with
 zero Vulkan validation errors and zero active patches. Per-view changes
 ranged from −3.230% to +2.503%. Flooded City slowed in both views
-across both host revisions. Individual regressions remain unresolved.
+across both host revisions. The later [matched-input comparison](phase0-fixed-frame.md)
+measured −0.055% and −0.033% for those same two views when the
+renderer received identical commands. The earlier intervals here
+include changes to the game world between launches.
 
 [Engine timings by zone](#engine-timings-by-zone) ·
 [Allocation table](phase0-resources.tsv) ·

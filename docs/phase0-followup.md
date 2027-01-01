@@ -13,6 +13,12 @@ on three zones with the shader fix on both sides measured +1.824%,
 outside that band. [Image checks](#image-checks) include failed
 and inconclusive results even when the code was unchanged.
 
+The [matched-input experiment](phase0-fixed-frame.md) isolates the renderer
+from that variation. Every recorded view met the ±0.3% host target.
+All 128 PNGs across the host, Desert shader and combined tests matched
+their corresponding independent v3.3 reconstruction byte for byte.
+The tests below retain their original live conditions and verdicts.
+
 ## Builds and controls
 
 | Clean renderer | Purpose | Staged name |
