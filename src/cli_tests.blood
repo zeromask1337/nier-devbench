@@ -676,3 +676,17 @@ test "the inactive depth control must identify the same guarded feature" {
     summary.engine_host.insert(session.id.clone(), std.json.Value.parse(text)?)
     depth_off(session, summary)?
 }
+
+test "validation log audit includes all codes past the example limit and partial final lines" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/game.log", "Validation Error\n")?
+        assert (try analyze_validation("/")).is_err()
+        std.sys.write_text("/validation.log", "Validation Error: [ VUID-draw-1 ]\n".repeat(12))?
+        std.sys.write_text("/steam-524220.log", "é [SYNC-HAZARD-READ-AFTER-WRITE] VUID-2/VUID-3")?
+        let report = analyze_validation("/")?
+        assert report.log_sha256.len() == 3 && report.matching_lines == 14 && report.unclassified_lines == 1
+        assert report.identifiers.lookup("VUID-draw-1") == .Some(12)
+        assert report.identifiers.lookup("VUID-2") == .Some(1) && report.identifiers.lookup("VUID-3") == .Some(1)
+        assert report.identifiers.lookup("SYNC-HAZARD-READ-AFTER-WRITE") == .Some(1)
+    }
+}

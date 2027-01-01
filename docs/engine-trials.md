@@ -122,3 +122,20 @@ hotlist can include both stages of the same draw. Summing that list can
 double count work. Compare index and draw totals per frame before using
 the pass timings. FX tile execution is particularly sensitive to inserting
 a timestamp around every draw. Keep `profile_draws` modes separate.
+
+## Inspect validation beyond the examples
+
+Use the verified session ID to select the corresponding saved log directory.
+Keep the logs private. Check the activation list and match the original
+`vvl_errors` count against `matching_lines`.
+
+```bash
+"$DB" analyze validation "$HOME/.local/state/nier-devbench/runs/$SESSION/logs"
+"$DB" verify "$ID" --command analyze
+```
+
+This binds the available validation, Proton and game logs. It counts every
+VUID and synchronization hazard token, including repeats in specification
+references. One diagnostic can span several lines. Inspect unmatched lines
+and compare the complete identifier sets against a clean control. Empty
+counts alone cannot establish that the layer ran.
