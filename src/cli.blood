@@ -188,6 +188,7 @@ priv enum DevCommand {
         timing: TimingArgs
         @cli.Command(help: "Stage 1440p, AA off and selected ambient occlusion in a private FX stock draw diagnostic")
         fx_ao: Option<FxAo>
+        @cli.Command(help: "Sample game user CPU time in fixed code ranges (Linux diagnostic sweep only)") engine_samples: bool
         @cli.Command(help: "Include CPU recording and subsystem offsets with --profile-only") cpu_slices: bool
         @cli.Command(help: "Stage stable Linux Proton with the optional AMD DLL from the installed Steam experimental package")
         proton_amd_contrib: bool
@@ -738,6 +739,7 @@ priv struct BenchmarkPlan {
     profile_only: bool = false
     fx_ao: Option<bool> = .None
     cpu_slices: bool = false
+    engine_samples: bool = false
     cpu_segment_rows: Option<u64> = .None
     proton_amd_contrib: bool = false
     capture: bool = false
@@ -800,6 +802,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     w.field_bool("profile_only", plan.profile_only)
     if plan.fx_ao is .Some(enabled) { w.field_bool("fx_ao", enabled) }
     if plan.proton_amd_contrib { w.field_bool("proton_amd_contrib", true) }
+    if plan.engine_samples { w.field_bool("engine_samples", true) }
     if plan.cpu_slices { w.field_bool("cpu_slices", true) }
     if plan.cpu_segment_rows is .Some(size) { w.field_u64("cpu_segment_rows", size) }
     if plan.profile_only { w.field_bool("fps_comparable", false) }
@@ -868,6 +871,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) warmup: Vec<WarmupReport> = []
     @std.Json(omit_empty) comparison: Option<CompareReport> = .None
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
+    @std.Json(omit_empty) engine_samples: Map<str, std.json.Value> = Map.new()
     @std.Json(omit_empty) depth_copy: Map<str, Vec<DepthSample>> = Map.new()
     @std.Json(omit_empty) engine_host: Map<str, std.json.Value> = Map.new()
     @std.Json(omit_empty) vvl_activation: Vec<str> = []
@@ -1040,7 +1044,7 @@ priv fn prepare_location(client: CompanionClient, spec: LocationSpec, backend: s
 
 priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: BenchmarkPlan,
     catalog: Map<str, LocationSpec>, mut summary: RunSummary)
-    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
     let needs_warmup = plan.warmup > 0.0
     for id in plan.locations {
         let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
@@ -1061,6 +1065,25 @@ priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: B
         }
         for i in 0..plan.motions.len() {
             ctx.capture = capture_motion(plan, i)
+            if plan.engine_samples {
+                let mode = plan.motions[i]
+                let tag = "${ctx.prefix}_${spec.id}_${mode}_samples"
+                let pid = ctx.game_pid ?? fail runtime_err("Missing game PID for sampling")
+                let root = runner_paths().project
+                let ms = (plan.seconds * 1000.0).to_u64()
+                let result = gate.run_window(mut summary.phase_timing, "cpu_sampling", tag, plan.out) { mut phases =>
+                    let _ = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)? }?
+                    let _ = ctx.client.camera_motion(mode, plan.seconds)?
+                    phases.during("samples") { =>
+                        checked_run(runner_command(["$root/engine/samples", "$pid", "$ms"], root, Map.new()))?
+                    }?
+                }?
+                if !result.ok { fail gate_failure(result, ctx.ctl.prof_dir, tag, true) }
+                let text = result.result ?? fail runtime_err("No engine CPU samples")
+                let histogram = std.json.Value.parse(text) catch { e => fail json_to_dev(e) }
+                summary.engine_samples.insert(tag.clone(), move histogram)
+                summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move result.attempts })
+            }
             run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
         }
     }
@@ -1409,7 +1432,7 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         if catalog.get_view(id) is .Some(spec) { plan.catalog_combat_free.insert(id.clone(), spec.combat_free) }
     }
     if cmd is .Discover { src, .. } { plan.discover_src = expand_home(src, paths.home) }
-    if cmd is .Sweep { profile_only, cpu_slices, cpu_segment_rows, proton_amd_contrib, fx_ao, .. } {
+    if cmd is .Sweep { profile_only, engine_samples, cpu_slices, cpu_segment_rows, proton_amd_contrib, fx_ao, .. } {
         if fx_ao is .Some(mode) {
             if paths.backend != .Fx { fail value_err("--fx-ao requires FX SteamOS") }
             plan.fx_ao = .Some(mode == .On)
@@ -1417,13 +1440,17 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         if proton_amd_contrib && paths.backend != .Nvidia { fail value_err("The Proton AMD component requires the Linux NVIDIA backend") }
         plan.proton_amd_contrib = proton_amd_contrib
         plan.profile_only = profile_only
+        if engine_samples && (!profile_only || cpu_slices || paths.backend != .Nvidia) {
+            fail value_err("--engine-samples needs a Linux --profile-only sweep without --cpu-slices")
+        }
+        plan.engine_samples = engine_samples
         plan.cpu_slices = cpu_slices
         plan.cpu_segment_rows = cpu_segment_rows
     }
-    let _ = common_stock_host(plan)?
+    let stock_probe = common_stock_host(plan)?
     if cmd is .Abba { pairs, a, b, opt_a, opt_b, fx_ao, .. } {
         if fx_ao is .Some(mode) {
-            if paths.backend != .Fx || a != "stock" || b != "stock" { fail value_err("--fx-ao requires FX stock arms") }
+            if paths.backend != .Fx || a != "stock" || b != "stock" || stock_probe.is_none() { fail value_err("--fx-ao requires FX stock arms") }
             plan.fx_ao = .Some(mode == .On)
         }
         plan.repeats = pairs
@@ -1456,6 +1483,9 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.profile = profile || profile_draws || plan.profile_only
             if plan.profile_only && plan.strict_scene {
                 fail value_err("--strict-scene needs FPS windows and cannot be used with --profile-only")
+            }
+            if plan.engine_samples && (plan.seconds < 1.0 || plan.seconds > 60.0) {
+                fail value_err("Use 1 to 60 seconds with --engine-samples")
             }
             plan.profile_draws = profile_draws
             plan.capture = capture || timing.capture_once

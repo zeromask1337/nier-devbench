@@ -176,6 +176,12 @@ test "scene dry run distinguishes catalog risk from unknown and enforces strict 
         assert (try dispatch(parse_command("$args --hold-enemies --strict-scene".split(" "))?)).is_err()
         assert (try dispatch(parse_command("$abba --hold-enemies --no-stabilize".split(" "))?)).is_err()
         assert (try dispatch(parse_command("$abba --no-stabilize".split(" "))?)).is_err()
+        let pc = "sweep --build stock --locations bunker --engine-samples --dry-run"
+        assert (try dispatch(parse_command(pc.split(" "))?)).is_err()
+        assert (try dispatch(parse_command("$pc --profile-only --cpu-slices".split(" "))?)).is_err()
+        let live = parse_command("$pc --profile-only".split(" "))?
+        assert (try benchmark_plan(live, load_locations()?, fx)).is_err()
+        assert benchmark_plan(live, load_locations()?, RunnerPaths { backend: .Nvidia })?.engine_samples
         let screen = "sweep --build stock --locations bunker --profile-only --strict-scene --dry-run"
         let conflict = try dispatch(parse_command(screen.split(" "))?)
         assert (conflict.err() ?? fail runtime_err("Expected a mode conflict")).message.contains("--profile-only")

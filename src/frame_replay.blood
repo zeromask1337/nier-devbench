@@ -15,7 +15,7 @@ priv fn frame_key(location: str, motion: str) -> str fails { DevError } {
 }
 
 priv fn validate_frame_plan(plan: BenchmarkPlan, timing: TimingArgs, backend: Backend) fails { DevError } {
-    if backend != .Nvidia || timing.capture_once || plan.cpu_slices || plan.proton_amd_contrib {
+    if backend != .Nvidia || timing.capture_once || plan.engine_samples || plan.cpu_slices || plan.proton_amd_contrib {
         fail value_err("Use separate native Linux NVIDIA runs for frame diagnostics")
     }
     if plan.warmup > 120.0 { fail value_err("Frame diagnostic warmup may last at most 120 seconds") }
