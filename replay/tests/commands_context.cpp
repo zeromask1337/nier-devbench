@@ -310,7 +310,18 @@ void setupQueries() {
     };
 }
 
+float lod;
+UINT lodCalls;
 void setupTextures() {
+    table.GetResourceMinLOD = [](Context*, Resource* r) -> FLOAT {
+        assert(r == (Resource*)(replay ? &replayTexture : &texture));
+        return lod;
+    };
+    table.SetResourceMinLOD = [](Context*, Resource* r, FLOAT value) {
+        assert(r == (Resource*)(replay ? &replayTexture : &texture));
+        lod = value;
+        ++lodCalls;
+    };
     textureTable.AddRef = add;
     textureTable.Release = release;
     textureTable.QueryInterface = [](ID3D11Texture2D* t, REFIID iid, void** out) -> HRESULT {
@@ -324,6 +335,11 @@ void setupTextures() {
         *dim = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
     };
     textureTable.GetDesc = [](ID3D11Texture2D*, D3D11_TEXTURE2D_DESC* d) {
+        if (format == DXGI_FORMAT_R8_UNORM) {
+            *d = {6, 2, 3, 1, format, {1,0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE,
+                  0, D3D11_RESOURCE_MISC_RESOURCE_CLAMP};
+            return;
+        }
         const bool bc = format == DXGI_FORMAT_BC1_UNORM;
         *d = {bc ? 8u : format == DXGI_FORMAT_R1_UNORM ? 9u : 6u, bc ? 8u : 2u, bc ? 4u : 1u,
               1, format, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
@@ -371,6 +387,7 @@ int main(int argc, char** argv) {
     ++refs;
     runExtraCommands(&device, &context, &live, &cpu, &query);
     assert(!refs && !mapped && liveRefs == 1 && polls == 2 && textureUpdates == 10);
+    assert(lodCalls == 6);
     if (argc == 2) {
         auto done = std::fopen(argv[1], "wb");
         if (!done || std::fputs("ok", done) < 0 || std::fclose(done)) return 1;

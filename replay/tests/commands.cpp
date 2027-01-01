@@ -270,6 +270,27 @@ void runExtraCommands(ID3D11Device* device, ID3D11DeviceContext* real, ID3D11Buf
         frame.load();
         playCommands(real);
     }
+    {
+        RoundTrip frame(device, real);
+        auto texture = testTexture(DXGI_FORMAT_R8_UNORM);
+        proxy->SetResourceMinLOD(texture, 1.0f);
+        frame.load();
+        frame.to.prepareReplay(); // An immutable texture must not need a texel backup.
+        auto restored = frame.to.get<ID3D11Texture2D>(frame.from.id(texture));
+        for (int i = 0; i < 2; ++i) {
+            frame.to.restart();
+            assert(real->GetResourceMinLOD(restored) == 0.0f);
+            playCommands(real);
+            assert(real->GetResourceMinLOD(restored) == 1.0f);
+        }
+    }
+    {
+        // A nonzero clamp at capture start cannot silently replay as zero.
+        RoundTrip frame(device, real);
+        auto texture = testTexture(DXGI_FORMAT_R8_UNORM);
+        proxy->SetResourceMinLOD(texture, 0.0f);
+        rejects([&] { stopCommands(nullptr); }, "nonzero initial resource LOD clamp");
+    }
     // Dropping the last context proxy while a map is open must release its
     // identity. The real context still belongs to the test's caller here.
     prepareBoundary(false);
