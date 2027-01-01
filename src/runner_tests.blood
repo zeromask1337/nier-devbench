@@ -921,6 +921,15 @@ test "stock engine runs pin a digest, isolate the loader and never ignore the de
         assert common_stock_host(plan)? == .Some("a".repeat(64))
         session.build = "live-v31"
         assert (try game_command(session, opts, runner_paths())).is_err()
+        for value in ["0", "1"] {
+            opts.options = parse_opt_map(["NIER_FSR=quality", "$DEPTH_OPTION=$value"])?
+            assert menu_free_quality(session.build, opts.options)
+            let nvr = game_command(session, opts, runner_paths())?
+            assert nvr.env.get("NIER_FSR_MENU")? == "0"
+            assert nvr.env.contains("NVR_ENGINE_OPT_LOG") == (value == "1")
+            opts.options.insert("NIER_FSR_MENU", "1")
+            assert (try game_command(session, opts, runner_paths())).is_err()
+        }
     }
 }
 

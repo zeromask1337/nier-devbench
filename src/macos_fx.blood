@@ -145,6 +145,32 @@ priv fn fx_bound(record: CommandRecord, path: str) -> str needs { std.sys.Fs, Ho
     json
 }
 
+// The controller binds the files actually copied. Check both option
+// overlays as well as common options before trusting a stock comparison.
+priv fn verify_fx_engine(cmd: DevCommand, bundle: Map<str, str>, doc: std.json.Value) fails { DevError } {
+    let bad = value_err("Inconsistent FX stock engine evidence")
+    let expected = match cmd {
+        .Sweep { run, build, .. } => stock_host_option(build, parse_opt_map(run.opt)?)?,
+        .Abba { run, a, b, opt_a, opt_b, .. } => {
+            let hash = stock_host_option(a, parse_opt_map(run.opt, opt_a)?)?
+            if hash != stock_host_option(b, parse_opt_map(run.opt, opt_b)?)? { fail bad }
+            hash
+        },
+        _ => fail bad,
+    }
+    let saved = doc.get_view("stock_adapter_sha256")
+    let .Some(host) = expected else {
+        if saved.is_some() || doc.get_view("depth_copy").is_some() ||
+            bundle.contains_str(STOCK_HOST) || bundle.contains_str(STOCK_ADAPTER) { fail bad }
+        return
+    }
+    let adapter = bundle.get_view(STOCK_ADAPTER) ?? fail bad
+    if !is_hex64(adapter) || (bundle.get_view(STOCK_HOST) ?? fail bad) != host { fail bad }
+    // Older exports bind the adapter only in the controller manifest.
+    // Current runs also compare the per-session staged copy against it.
+    if saved is .Some(hash) && hash.as_str() != .Some(adapter.to_owned()) { fail bad }
+}
+
 // Recheck the original guest envelope without editing its content-addressed
 // bytes or trying to open a guest absolute path on macOS.
 priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.sys.Fs, HostBridge } fails { DevError } {
@@ -192,18 +218,7 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
     let doc = std.json.Value.parse(summary) catch { e => fail json_to_dev(e) }
     check_platform(summary_platform(doc)?, guest.identity)?
     verify_fx_ao(doc, .Some(cmd.clone()))?
-    if c.bundle_sha256.contains_str(STOCK_HOST) || c.bundle_sha256.contains_str(STOCK_ADAPTER) ||
-        doc.get_view("stock_adapter_sha256").is_some() || doc.get_view("depth_copy").is_some() {
-        let options = match cmd {
-            .Sweep { run, .. } | .Abba { run, .. } => parse_opt_map(run.opt)?,
-            _ => fail bad,
-        }
-        let expected = options.get_view(ENGINE_DIGEST) ?? fail bad
-        let host = c.bundle_sha256.get_view(STOCK_HOST) ?? fail bad
-        let adapter = c.bundle_sha256.get_view(STOCK_ADAPTER) ?? fail bad
-        if !is_hex64(adapter) || !is_hex64(host) || expected != host { fail bad }
-        if doc.get_view("stock_adapter_sha256") is .Some(saved) && saved.as_str() != .Some(adapter.to_owned()) { fail bad }
-    }
+    verify_fx_engine(cmd, c.bundle_sha256, doc)?
     if report_get(doc, "command", "") != args[0] { fail bad }
     let captures = Set.new<str>()
     let rows_seen = 0u64

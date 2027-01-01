@@ -103,8 +103,8 @@ pub layer LiveSessionRuntime: SessionRuntime needs {
 // 1712x960 single-sample scene. Leaving High's 1440p/8x settings intact
 // silently takes the native path despite the environment variable.
 priv fn menu_free_quality(build: str, options: Map<str, str>) -> bool {
-    build != "stock" && options.get_view("NIER_FSR_MENU") == .Some("0") &&
-        options.get_view("NIER_FSR") == .Some("quality")
+    build != "stock" && options.get_view("NIER_FSR") == .Some("quality") &&
+        (options.get_view("NIER_FSR_MENU") == .Some("0") || options.contains_str(DEPTH_OPTION))
 }
 
 priv fn quality_settings(mut bytes: Vec<u8>) fails { DevError } {

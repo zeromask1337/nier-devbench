@@ -441,9 +441,14 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
             if !renderer_option(key, value) { fail value_err("Invalid renderer option $key") }
             env.insert(key.clone(), move value)
         }
-        if opts.options.get_view(DEPTH_OPTION) == .Some("1") {
-            env.insert("NVR_ENGINE_OPT_LOG", "Z:$logs/nier_engine_opt.jsonl")
+        if opts.options.contains_str(DEPTH_OPTION) {
+            if (opts.options.get_view("NIER_FSR_MENU") ?? "0") != "0" {
+                fail value_err("Depth-copy trials require the original Steam image")
+            }
             env.insert("NIER_FSR_MENU", "0")
+            if opts.options.get_view(DEPTH_OPTION) == .Some("1") {
+                env.insert("NVR_ENGINE_OPT_LOG", "Z:$logs/nier_engine_opt.jsonl")
+            }
         }
         env.insert("NIER_FPS", if opts.highfps { "unlimited" } else { "stock" })
     }

@@ -40,8 +40,9 @@ binds its guest layer digest and has no renderer source qualification.
 
 ## Ambient occlusion controls
 
-Only a managed stock FX draw diagnostic accepts `--fx-ao on` or
-`--fx-ao off`. Run each mode in its own clone and verify each controller
+A managed stock FX draw diagnostic accepts `--fx-ao on` or
+`--fx-ao off`. A [stock engine comparison](engine-trials.md) with a pinned
+host can apply the same setting to all four sessions. Run each mode in its own clone and verify each controller
 ID with `"$DB" verify "$ID" --command fx --build stock`.
 
 ```bash
@@ -68,7 +69,7 @@ To check actual rendering, inspect each profile's `per_frame[].ao_draws`,
 ## Lifecycle and evidence
 
 1. Blood checks the guest CLI, profiler, DLL, layer manifest and location
-   catalog and hashes each one. The transport copies only those five files.
+   catalog and hashes each one. The transport copies those five files and, only for a stock engine trial, the pinned host and forwarding adapter.
    It checks the hashes after staging and in the guest before and after the
    run. A bounded `/bin/cp -c` creates a private clone. Device, size and
    inode checks precede password retrieval and boot. The layer is read-only.
