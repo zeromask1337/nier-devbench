@@ -664,3 +664,15 @@ test "depth evidence requires execution in the matching game process" {
         assert summary.depth_copy.get("depth")?.len() == 2
     }
 }
+
+test "the inactive depth control must identify the same guarded feature" {
+    let session = SessionInfo { id: "inactive" }
+    let summary = RunSummary { identity: Platform {}, command: "abba" }
+    let text = r#"{"status":"verified","pid":14,"sha256":"HASH","initialized":true,"options_valid":true,"active_patches":0,"features":{"NVR_OPT_STATE_FLUSH":{"requested":0,"enabled":0},"NVR_OPT_DEPTH_COPY":{"requested":0,"enabled":0}},"sites":{"state_flush":{"status":"match"},"state_flush_call":{"status":"match"}}}"#.replace("HASH", EXE_SHA256)
+    for wrong in [text.replace("DEPTH_COPY", "OTHER"), text.replace("verified", "site_mismatch"), text.replace("enabled\":0", "enabled\":1")] {
+        summary.engine_host.insert(session.id.clone(), std.json.Value.parse(wrong)?)
+        assert (try depth_off(session, summary)).is_err()
+    }
+    summary.engine_host.insert(session.id.clone(), std.json.Value.parse(text)?)
+    depth_off(session, summary)?
+}

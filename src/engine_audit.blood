@@ -4,7 +4,7 @@ namespace devbench
 // A failed or truncated trace cannot contribute a benchmark arm.
 priv const DEPTH_OPTION: str = "NVR_OPT_DEPTH_COPY"
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct DepthSample {
     pid: u64
     ms: u64
@@ -28,11 +28,11 @@ priv fn depth_audit(session: SessionInfo, mut summary: RunSummary) needs { std.s
     let invalid = false
     read_log_lines(path, { line =>
         if invalid || line.len() > 256 || samples.len() >= 65536 { invalid = true; return }
-        let row = std.json.decode<DepthSample>(line) catch { _ => { invalid = true; return } }
+        let .Ok(row) = try std.json.decode<DepthSample>(line) else { invalid = true; return }
         let n = samples.len()
         if row.pid != pid || row.failed != 0 || row.copies != (if n == 0 { 1 } else { n * 256 }) ||
             (n > 0 && row.ms < samples[n - 1].ms) { invalid = true; return }
-        samples.push(move row)
+        samples.push(row)
     }) catch { _ => fail bad }
     if invalid || samples.is_empty() { fail bad }
     summary.depth_copy.insert(session.id.clone(), move samples)
@@ -63,7 +63,7 @@ priv fn stock_host_env(session: SessionInfo, options: Map<str, str>, mut env: Ma
     }
 }
 
-priv fn stage_stock_host(paths: RunnerPaths, session: SessionInfo, digest: str)
+priv fn stage_stock_host(paths: RunnerPaths, mut session: SessionInfo, digest: str)
     needs { std.sys.Fs, HostBridge } fails { DevError } {
     for name in [STOCK_HOST, STOCK_ADAPTER] {
         let path = "${paths.project}/$name"
@@ -72,9 +72,11 @@ priv fn stage_stock_host(paths: RunnerPaths, session: SessionInfo, digest: str)
         let bad = runtime_err("Missing, redirected or changed stock engine input $name")
         if !safe_absolute(path)? || host_stat(path)?.is_file == 0 || !safe_absolute(session.work_dir)? ||
             host_stat(dest)?.exists != 0 { fail bad }
-        let expected = if name == STOCK_HOST { digest.clone() } else { digest_file(path)? }
+        let hash = digest_file(path)?
+        if name == STOCK_HOST && hash != digest { fail bad }
         copy_regular(path, dest)?
-        if digest_file(dest)? != expected { fail bad }
+        if digest_file(dest)? != hash { fail bad }
+        if name == STOCK_ADAPTER { session.stock_adapter_sha256 = .Some(move hash) }
     }
 }
 
@@ -86,4 +88,15 @@ priv fn common_stock_host(plan: BenchmarkPlan) -> Option<str> fails { DevError }
         host = option
     }
     host
+}
+
+// Both arms must have a verified host. An absent, older or rejected
+// initialization is not an off control for a requested depth-copy trial.
+priv fn depth_off(session: SessionInfo, summary: RunSummary) fails { DevError } {
+    let bad = runtime_err("Missing or invalid inactive depth-copy control for ${session.id}")
+    let host = summary.engine_host.get_view(session.id) ?? fail bad
+    check_frame_host(host)?
+    let flag = report_field(report_field(host, "features"), DEPTH_OPTION)
+    if report_field(flag, "requested").as_u64() != .Some(0) ||
+        report_field(flag, "enabled").as_u64() != .Some(0) { fail bad }
 }

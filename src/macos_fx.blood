@@ -192,6 +192,18 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
     let doc = std.json.Value.parse(summary) catch { e => fail json_to_dev(e) }
     check_platform(summary_platform(doc)?, guest.identity)?
     verify_fx_ao(doc, .Some(cmd.clone()))?
+    if c.bundle_sha256.contains_str(STOCK_HOST) || c.bundle_sha256.contains_str(STOCK_ADAPTER) ||
+        doc.get_view("stock_adapter_sha256").is_some() || doc.get_view("depth_copy").is_some() {
+        let options = match cmd {
+            .Sweep { run, .. } | .Abba { run, .. } => parse_opt_map(run.opt)?,
+            _ => fail bad,
+        }
+        let expected = options.get_view(ENGINE_DIGEST) ?? fail bad
+        let host = c.bundle_sha256.get_view(STOCK_HOST) ?? fail bad
+        let adapter = c.bundle_sha256.get_view(STOCK_ADAPTER) ?? fail bad
+        if !is_hex64(adapter) || !is_hex64(host) || expected != host { fail bad }
+        if doc.get_view("stock_adapter_sha256") is .Some(saved) && saved.as_str() != .Some(adapter.to_owned()) { fail bad }
+    }
     if report_get(doc, "command", "") != args[0] { fail bad }
     let captures = Set.new<str>()
     let rows_seen = 0u64

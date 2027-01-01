@@ -27,16 +27,23 @@ struct Region {
 Region sites[] = {
     {"flush_input", 0x2554f0, 0x2555ac}, {"flush_shaders", 0x2555ac, 0x2555f1},
     {"flush_bindings", 0x2555f1, 0x2556f5}, {"draw_wrappers", 0x256cf0, 0x257220},
-    {"serial_dispatch", 0x24e8a0, 0x24e93c}, {"depth_copy", 0x256250, 0x2562ea},
+    {"serial_dispatch", 0x24e8a0, 0x24e947}, {"depth_copy", 0x256250, 0x2562ea},
     {"shadow_casters", 0x848890, 0x8489a0}, {"shadow_matrices", 0x78f6e0, 0x78f702},
+    {"shadow_cascade_select", 0x7893b0, 0x7893de}, {"shadow_enqueue", 0x77c780, 0x77c7ae},
     {"force_field_loop", 0x1cd940, 0x1cd9da}, {"camera_loop", 0x724e10, 0x724f00},
-    {"sphere_dispatch", 0x7c2db0, 0x7c2e60}, {"string_hash_all", 0x28ecc0, 0x28ee3c},
+    {"sphere_dispatch", 0x7c2db0, 0x7c2e80}, {"string_hash_all", 0x28ecc0, 0x28ee3c},
     {"intern_all", 0x150e70, 0x150fbe}, {"intern_release_all", 0x150c60, 0x150cf4},
-    {"limiter_loop", 0x24a380, 0x24a3c6}
+    {"dlc_installed_primary", 0x76347a, 0x7634c9}, {"dlc_installed_secondary", 0x7635f8, 0x763636},
+    {"playgo_done", 0x7637b0, 0x76383f}, {"limiter_loop", 0x24a380, 0x24a3c6}
 };
 constexpr uint64_t period = 100003; // thread CPU nanoseconds
 constexpr size_t pages = 8;
 uint64_t total = 0, game = 0, lost = 0;
+
+[[noreturn]] void invalid(const char* label) {
+    std::fprintf(stderr, "%s\n", label);
+    std::exit(1);
+}
 
 [[noreturn]] void error(const char* label) {
     std::perror(label);
@@ -51,7 +58,7 @@ struct Ring {
         const auto* data = reinterpret_cast<const uint8_t*>(meta) + meta->data_offset;
         const uint64_t head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
         auto tail = meta->data_tail;
-        if (head - tail > size) error("perf overflow");
+        if (head - tail > size) invalid("perf overflow");
         while (tail < head) {
             // Records and every field read here are 8-byte aligned.
             auto read = [&](size_t offset, auto& value) {
@@ -60,7 +67,7 @@ struct Ring {
             perf_event_header header{};
             read(0, header);
             if (header.size < sizeof(header) || header.size % 8 || header.size > head - tail)
-                error("invalid perf record");
+                invalid("invalid perf record");
             if (header.type == PERF_RECORD_SAMPLE && header.size == 16) {
                 uint64_t ip;
                 read(8, ip);
@@ -74,7 +81,7 @@ struct Ring {
                 read(16, n);
                 lost += n;
             } else if (header.type == PERF_RECORD_THROTTLE || header.type == PERF_RECORD_LOST_SAMPLES) {
-                error("perf throttled");
+                invalid("perf throttled");
             }
             tail += header.size;
         }
@@ -116,7 +123,7 @@ int main(int argc, char** argv) {
         auto* mem = mmap(nullptr, (pages+1)*page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (mem == MAP_FAILED) error("map thread CPU clock");
         auto* meta = static_cast<perf_event_mmap_page*>(mem);
-        if (meta->data_offset != page || meta->data_size != pages*page) error("perf ring layout");
+        if (meta->data_offset != page || meta->data_size != pages*page) invalid("perf ring layout");
         rings.push_back({fd, meta, page * pages});
     }
     using namespace std::chrono;

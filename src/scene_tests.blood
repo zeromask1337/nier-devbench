@@ -408,3 +408,22 @@ test "FX session cannot activate the NVIDIA enemy gate" {
         assert (attempt.err() ?? fail runtime_err("Expected a backend error")).message.contains("NVIDIA companion")
     } }
 }
+
+test "orbit observations reject frozen frames, reversals, jumps and incomplete arcs" {
+    let (spec, _, _) = scene_quality_fixture()?
+    let points = Vec.new<OrbitPoint>()
+    for i in 0..9 {
+        let t = i.to_f64() * std.f64.TAU / 8.0
+        points.push(OrbitPoint { offset_ms: i * 500, frame: i + 1, commits: i + 2,
+            eye: Vec3 { x: -MOTION_RADIUS * std.f64.sin(t), y: 1.0, z: -MOTION_RADIUS * std.f64.cos(t) },
+            target: spec.camera_target ?? fail runtime_err("Missing target") })
+    }
+    check_orbit(points, spec)?
+    for i in [3u64, 5u64, 7u64] {
+        let changed = points.clone()
+        changed[4].eye = points[i].eye
+        assert (try check_orbit(changed, spec)).is_err()
+    }
+    points[2].commits = points[1].commits
+    assert (try check_orbit(points, spec)).is_err()
+}

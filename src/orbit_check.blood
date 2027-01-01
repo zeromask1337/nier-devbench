@@ -1,0 +1,59 @@
+namespace devbench
+
+// Separate from the FPS window. Each observation uses the committed camera
+// reported by the companion. This is a sampled trajectory, not image proof.
+@derive(std.Json)
+priv struct OrbitPoint {
+    offset_ms: u64
+    frame: u64
+    commits: u64
+    eye: Vec3
+    target: Vec3
+}
+
+priv fn check_orbit(points: Vec<OrbitPoint>, spec: LocationSpec) fails { DevError } {
+    let bad = runtime_err("Discontinuous orbit at ${spec.id}")
+    let eye = spec.camera_eye ?? fail bad
+    let target = spec.camera_target ?? fail bad
+    if points.len() != 9 { fail bad }
+    for i in 0..points.len() {
+        let p = points[i]
+        if !camera_matches("orbit360", p.eye, p.target, eye, target) { fail bad }
+        if i == 0 { continue }
+        let a = points[i - 1]
+        if a.offset_ms >= p.offset_ms || a.commits >= p.commits || a.frame >= p.frame { fail bad }
+        let x = a.eye.x - target.x
+        let z = a.eye.z - target.z
+        let dx = p.eye.x - target.x
+        let dz = p.eye.z - target.z
+        // Clockwise in the x,z plane. Each eighth-turn should cover
+        // about 45 degrees. Leave room for IPC latency and a slow present.
+        let cross = (z * dx - x * dz) / (MOTION_RADIUS * MOTION_RADIUS)
+        let dot = (x * dx + z * dz) / (MOTION_RADIUS * MOTION_RADIUS)
+        if cross < 0.25 || dot < 0.25 { fail bad }
+    }
+    if vec3_dist(points[0].eye, points[8].eye) > MOTION_RADIUS * 0.5 { fail bad }
+}
+
+priv fn observe_orbit(client: CompanionClient, spec: LocationSpec, duration: f64) -> Vec<OrbitPoint>
+    needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+    let _ = client.camera_motion("orbit360", duration)?
+    let start = std.sys.Clock.now()
+    let points = Vec.new<OrbitPoint>()
+    for i in 0..9 {
+        // Allow the first motion commit. Use absolute deadlines so
+        // observation latency does not accumulate over a revolution.
+        let due = start + ((0.25 + duration * i.to_f64() / 8.0) * 1.0e9).to_u64()
+        let now = std.sys.Clock.now()
+        if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+        let s = scene_snapshot(client.state()?)
+        let bad = runtime_err("Missing committed orbit at ${spec.id}")
+        if s.pose.camera_locked != .Some(true) || s.pose.camera_motion != .Some("orbit360") ||
+            s.in_gameplay != .Some(true) || s.is_loading != .Some(false) || s.is_fading != .Some(false) { fail bad }
+        points.push(OrbitPoint { offset_ms: (std.sys.Clock.now() - start) / 1000000,
+            frame: s.frame ?? fail bad, commits: s.camera_commits ?? fail bad,
+            eye: s.pose.camera_eye ?? fail bad, target: s.pose.camera_target ?? fail bad })
+    }
+    check_orbit(points, spec)?
+    points
+}

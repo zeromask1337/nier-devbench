@@ -136,6 +136,7 @@ priv struct BenchmarkArgs {
 
 @derive(cli.Command)
 priv struct TimingArgs {
+    @cli.Command(help: "Check nine committed camera poses over an extra orbit outside FPS windows") orbit_check: bool
     @cli.Command(help: "Record one private D3D11 frame per view in a Linux NVR diagnostic sweep") record_frames: bool
     @cli.Command(value_name: "ID", help: "Repeat D3D11 commands from a verified sweep. Measures renderer throughput only.") replay_frames: Option<str>
     @cli.Command(default: "still", help: "Comma-separated motions from still, orbit360, pan_lr, run_forward") motion: str
@@ -740,6 +741,7 @@ priv struct BenchmarkPlan {
     fx_ao: Option<bool> = .None
     cpu_slices: bool = false
     engine_samples: bool = false
+    orbit_check: bool = false
     cpu_segment_rows: Option<u64> = .None
     proton_amd_contrib: bool = false
     capture: bool = false
@@ -802,6 +804,7 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     w.field_bool("profile_only", plan.profile_only)
     if plan.fx_ao is .Some(enabled) { w.field_bool("fx_ao", enabled) }
     if plan.proton_amd_contrib { w.field_bool("proton_amd_contrib", true) }
+    if plan.orbit_check { w.field_bool("orbit_check", true) }
     if plan.engine_samples { w.field_bool("engine_samples", true) }
     if plan.cpu_slices { w.field_bool("cpu_slices", true) }
     if plan.cpu_segment_rows is .Some(size) { w.field_u64("cpu_segment_rows", size) }
@@ -850,6 +853,7 @@ priv struct IntegrityCheck { session: str, protected_paths: str = "verified" }
 
 @derive(std.Json)
 priv struct RunSummary {
+    @std.Json(omit_empty) stock_adapter_sha256: Option<str> = .None
     @std.Json(omit_empty) frame_replay: Option<str> = .None
     @std.Json(omit_empty) recorded_frames: Vec<str> = []
     @std.Json(flatten) identity: Platform
@@ -871,6 +875,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) warmup: Vec<WarmupReport> = []
     @std.Json(omit_empty) comparison: Option<CompareReport> = .None
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
+    @std.Json(omit_empty) orbits: Map<str, Vec<OrbitPoint>> = Map.new()
     @std.Json(omit_empty) engine_sample_guards: Vec<GateEvidence> = []
     @std.Json(omit_empty) engine_samples: Map<str, std.json.Value> = Map.new()
     @std.Json(omit_empty) depth_copy: Map<str, Vec<DepthSample>> = Map.new()
@@ -1086,6 +1091,14 @@ priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: B
                 summary.engine_sample_guards.push(GateEvidence { profile: .Some(tag.clone()), attempts: move result.attempts })
             }
             run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
+            if plan.orbit_check && plan.motions[i] == "orbit360" {
+                let tag = "${ctx.prefix}_${spec.id}_orbit360"
+                let points = summary.phase_timing.during("orbit_check", tag) { =>
+                    let _ = prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)?
+                    observe_orbit(ctx.client, spec, plan.seconds)?
+                }?
+                summary.orbits.insert(tag.clone(), move points)
+            }
         }
     }
 }
@@ -1335,8 +1348,19 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                     { mut m => start(mut m, build, opts) })?
                 summary.phase_timing.begin("collection", session.id)
                 let collected = try {
+                    if opts.options.contains_str(ENGINE_DIGEST) {
+                        let hash = session.stock_adapter_sha256 ?? fail runtime_err("Missing stock adapter digest")
+                        if summary.stock_adapter_sha256 is .Some(old) && old != hash {
+                            fail runtime_err("Stock adapter changed during benchmark")
+                        }
+                        summary.stock_adapter_sha256 = .Some(hash.clone())
+                    }
                     if plan.fx_ao.is_some() {
-                        summary.fx_ao = .Some(session.fx_ao ?? fail runtime_err("Missing FX AO settings"))
+                        let settings = session.fx_ao ?? fail runtime_err("Missing FX AO settings")
+                        if summary.fx_ao is .Some(old) && std.json.encode(old) != std.json.encode(settings) {
+                            fail runtime_err("FX AO settings changed during benchmark")
+                        }
+                        summary.fx_ao = .Some(settings)
                     }
                     if plan.proton_amd_contrib {
                         let hash = session.proton_amd_sha256 ?? fail runtime_err("Missing staged Proton component digest")
@@ -1358,8 +1382,8 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 engine_host_log(session, mut summary)?
                 if opts.options.get_view(DEPTH_OPTION) == .Some("1") {
                     depth_audit(session, mut summary)?
-                } else if opts.options.contains_str(ENGINE_DIGEST) {
-                    check_frame_host(summary.engine_host.get_view(session.id) ?? fail runtime_err("Missing stock engine host"))?
+                } else if opts.options.contains_str(DEPTH_OPTION) {
+                    depth_off(session, summary)?
                 }
                 if plan.record_frames || plan.replay_frames.is_some() {
                     check_frame_session(session.build, summary.engine_host.get_view(session.id), paths)?
@@ -1468,6 +1492,11 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         .Abba { timing, profile, profile_draws, capture, warmup, .. } => {
             plan.motions = timing.motion.split(",")
             plan.seconds = timing.seconds
+            plan.orbit_check = timing.orbit_check
+            if plan.orbit_check && (!runner_has(plan.motions, "orbit360") || timing.record_frames ||
+                timing.replay_frames.is_some() || plan.seconds < 4.0 || plan.seconds > 60.0) {
+                fail value_err("--orbit-check needs a live orbit360 of 4 to 60 seconds")
+            }
             plan.record_frames = timing.record_frames
             plan.replay_frames = timing.replay_frames.clone()
             plan.strict_scene = timing.strict_scene

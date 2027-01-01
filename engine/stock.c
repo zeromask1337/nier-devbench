@@ -31,10 +31,17 @@ static BOOL CALLBACK initialize(PINIT_ONCE state, void *arg, void **context) {
     if (!host) return TRUE;
     wchar_t actual[2048];
     n = GetModuleFileNameW(host, actual, ARRAYSIZE(actual));
-    if (!n || n >= ARRAYSIZE(actual) || _wcsicmp(actual, path)) return TRUE;
+    if (!n || n >= ARRAYSIZE(actual) || _wcsicmp(actual, path)) {
+        FreeLibrary(host);
+        return TRUE;
+    }
     Initialize init = (Initialize)(void *)GetProcAddress(host, "NvrEngineOptInitializeV1");
     const char *json = init ? init() : NULL;
-    if (!json || strlen(json) > 4000) return TRUE;
+    if (!json) {
+        FreeLibrary(host);
+        return TRUE;
+    }
+    if (strlen(json) > 4000) return TRUE;
     n = GetEnvironmentVariableW(L"NVR_ENGINE_STATUS_LOG", path, ARRAYSIZE(path));
     if (!n || n >= ARRAYSIZE(path)) return TRUE;
     HANDLE log = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);

@@ -213,6 +213,7 @@ pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevErro
 
 @derive(std.Json)
 pub struct SessionInfo {
+    @std.Json(omit_empty) stock_adapter_sha256: Option<str> = .None
     pub backend: str = "linux-nvidia"
     @std.Json(omit_empty) fx_ao: Option<FxAoSettings> = .None
     @std.Json(omit_empty) previous_app: Option<u64> = .None
@@ -1214,7 +1215,7 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }
     if stock_host_option(session.build, opts.options)? is .Some(digest) {
-        stage_stock_host(paths, session, digest)?
+        stage_stock_host(paths, mut session, digest)?
     }
     let launch = SessionRuntime.command(session, game_opts, paths)?
     if session.companion is .Some(proxy) {
