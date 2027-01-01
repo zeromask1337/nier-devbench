@@ -429,6 +429,10 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
     }
     let argv = Vec.new<str>()
     let overrides = Vec.new<str>()
+    if stock_host_option(session.build, opts.options)?.is_some() {
+        overrides.push("d3d11=n")
+        stock_host_env(session, opts.options, mut env)
+    }
     if !stock {
         argv.push("${std.path.parent(work) ?? "."}/nvr/run.sh")
         for key in opts.options.keys_view() {
@@ -1209,6 +1213,9 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
         hold_enemies: opts.hold_enemies, cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }
+    if stock_host_option(session.build, opts.options)? is .Some(digest) {
+        stage_stock_host(paths, session, digest)?
+    }
     let launch = SessionRuntime.command(session, game_opts, paths)?
     if session.companion is .Some(proxy) {
         copy_regular(proxy, "${session.work_dir}/${proxy_name(proxy)?}")?

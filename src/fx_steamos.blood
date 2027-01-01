@@ -43,6 +43,15 @@ priv fn verify_fx_ao(doc: std.json.Value, command: Option<DevCommand>) fails { D
     let bad = runtime_err("Inconsistent FX AO diagnostic settings")
     let settings = doc.get_view("fx_ao")
     let plan = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
+    if command is .Some(.Abba { fx_ao: .Some(mode), a, b, .. }) {
+        let encoded = (settings ?? fail bad).encode()
+        let staged = std.json.decode<FxAoSettings>(encoded) catch { _ => fail bad }
+        if a != "stock" || b != "stock" || report_get(doc, "backend", "") != "fx-steamos" ||
+            staged.enabled != (mode == .On) || staged.original_aa > 4 || staged.width != FRAME_WIDTH ||
+            staged.height != FRAME_HEIGHT || staged.aa != 4 ||
+            (plan.get_view("fx_ao") ?? fail bad).as_bool() != .Some(staged.enabled) { fail bad }
+        return
+    }
     let .Some(.Sweep { fx_ao: .Some(mode), .. }) = command else {
         if settings.is_some() || plan.get_view("fx_ao").is_some() { fail bad }
         return
@@ -186,6 +195,9 @@ priv fn fx_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths) 
             if !renderer_option(key, value, false) { fail value_err("Invalid FX renderer option $key") }
             env.insert(key.clone(), move value)
         }
+    } else if stock_host_option(session.build, opts.options)?.is_some() {
+        env.insert("WINEDLLOVERRIDES", "xinput1_4=n,b;d3d11=n")
+        stock_host_env(session, opts.options, mut env)
     } else if session.build != "stock" || !opts.options.is_empty() {
         fail value_err("FX renderer options require fx-msaa")
     }

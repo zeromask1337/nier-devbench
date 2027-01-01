@@ -172,12 +172,12 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         }
     }
     if runner_has(["sweep", "abba", "discover", "vvl"], command) {
-        let sweep: Option<DevCommand> = if command == "sweep" {
-            .Some(parse_command(record.argv) catch { _ => fail value_err("Invalid sweep arguments") })
+        let sweep: Option<DevCommand> = if command == "sweep" || command == "abba" {
+            .Some(parse_command(record.argv) catch { _ => fail value_err("Invalid benchmark arguments") })
         } else { .None }
         let cpu = sweep is .Some(.Sweep { cpu_slices: true, .. })
         let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
-        let ao = sweep is .Some(.Sweep { fx_ao: .Some(_), .. })
+        let ao = sweep is .Some(.Sweep { fx_ao: .Some(_), .. }) || sweep is .Some(.Abba { fx_ao: .Some(_), .. })
         let frame = frame_arguments(record) || !record.frame_tools.is_empty() || record.frame_tools_archived.is_some()
         let verified_summary = false
         for file in record.artifacts.keys_view() {

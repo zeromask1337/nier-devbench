@@ -235,6 +235,15 @@ priv fn run_macos_fx(argv: Vec<str>) -> str
     let dir = if target.starts_with("/") { target.clone() } else { std.path.join(cwd, target) }
     if target.is_empty() || !safe_absolute(dir)? || host_stat(dir)?.exists != 0 { fail value_err("Expected a new FX export directory") }
     let bundle = fx_bundle("$root/build/linux-arm64")?
+    if common_stock_host(plan)? is .Some(host) {
+        for name in [STOCK_HOST, STOCK_ADAPTER] {
+            let path = "$root/build/linux-arm64/$name"
+            if !safe_absolute(path)? || host_stat(path)?.is_file == 0 { fail value_err("Missing FX engine input $name") }
+            let sha = digest_file(path)?
+            if name == STOCK_HOST && sha != host { fail value_err("Wrong FX optimizer digest") }
+            bundle.insert(name.clone(), sha)
+        }
+    }
     let image = std.sys.Process.self_path() catch { e => fail io_to_dev(e) }
     let digest = digest_file(image)?
     let helper = "$root/tools/fx_host.py"

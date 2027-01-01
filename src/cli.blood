@@ -206,6 +206,8 @@ priv enum DevCommand {
         @cli.Command(help: "Reject plans exceeding this many A/B sessions before launch") max_sessions: Option<u64>
         run: BenchmarkArgs
         timing: TimingArgs
+        @cli.Command(help: "Stage AA off and AO on or off on both private FX stock arms")
+        fx_ao: Option<FxAo>
         @cli.Command(value_name: "KEY=VAL") opt_a: Vec<str>
         @cli.Command(value_name: "KEY=VAL") opt_b: Vec<str>
         profile: bool
@@ -1143,8 +1145,8 @@ priv fn existing_log(path: str) -> Option<str> needs { std.sys.Fs } fails { DevE
 // Keep the bridge's own report in the receipt-bound summary. A missing
 // marker on a pre-host bridge is normal and conveys no initialization proof.
 priv fn engine_host_log(session: SessionInfo, mut summary: RunSummary) needs { std.sys.Fs } fails { DevError } {
-    if session.backend != "linux-nvidia" || session.build == "stock" { return }
-    let .Some(path) = existing_log(std.path.join(session.log_dir, "NieRAutomata_dxgi.log"))? else { return }
+    let log = if session.build == "stock" { "stock-engine.log" } else { "NieRAutomata_dxgi.log" }
+    let .Some(path) = existing_log(std.path.join(session.log_dir, log))? else { return }
     let marker: Option<str> = .None
     let loaded = false
     let invalid = false
@@ -1330,7 +1332,11 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 saved?
                 summary.integrity.push(IntegrityCheck { session: session.id.clone() })
                 engine_host_log(session, mut summary)?
-                if opts.options.get_view(DEPTH_OPTION) == .Some("1") { depth_audit(session, mut summary)? }
+                if opts.options.get_view(DEPTH_OPTION) == .Some("1") {
+                    depth_audit(session, mut summary)?
+                } else if opts.options.contains_str(ENGINE_DIGEST) {
+                    check_frame_host(summary.engine_host.get_view(session.id) ?? fail runtime_err("Missing stock engine host"))?
+                }
                 if plan.record_frames || plan.replay_frames.is_some() {
                     check_frame_session(session.build, summary.engine_host.get_view(session.id), paths)?
                 }
@@ -1414,7 +1420,12 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         plan.cpu_slices = cpu_slices
         plan.cpu_segment_rows = cpu_segment_rows
     }
-    if cmd is .Abba { pairs, a, b, opt_a, opt_b, .. } {
+    let _ = common_stock_host(plan)?
+    if cmd is .Abba { pairs, a, b, opt_a, opt_b, fx_ao, .. } {
+        if fx_ao is .Some(mode) {
+            if paths.backend != .Fx || a != "stock" || b != "stock" { fail value_err("--fx-ao requires FX stock arms") }
+            plan.fx_ao = .Some(mode == .On)
+        }
         plan.repeats = pairs
         plan.arm_tags = ["a", "b", "b", "a"]
         plan.arm_label_a = a.clone()

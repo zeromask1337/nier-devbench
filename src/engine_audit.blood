@@ -37,3 +37,53 @@ priv fn depth_audit(session: SessionInfo, mut summary: RunSummary) needs { std.s
     if invalid || samples.is_empty() { fail bad }
     summary.depth_copy.insert(session.id.clone(), move samples)
 }
+
+// A stock run opts in by the digest of the *same* host on both arms.
+// Private staging never replaces the Steam or Proton copy of D3D11.
+priv const ENGINE_DIGEST: str = "NIER_ENGINE_HOST_SHA256"
+priv const STOCK_HOST: str = "engine/nier_engine_opt.dll"
+priv const STOCK_ADAPTER: str = "engine/stock.dll"
+
+priv fn stock_host_option(build: str, options: Map<str, str>) -> Option<str> fails { DevError } {
+    let bad = value_err("Stock engine tests require an explicit host SHA-256 and depth-copy toggle")
+    let .Some(digest) = options.get_view(ENGINE_DIGEST) else {
+        if build == "stock" && options.contains_str(DEPTH_OPTION) { fail bad }
+        return .None
+    }
+    if build != "stock" || options.len() != 2 || !is_hex64(digest) ||
+        !renderer_option(DEPTH_OPTION, options.get_view(DEPTH_OPTION) ?? "") { fail bad }
+    .Some(digest.to_owned())
+}
+
+priv fn stock_host_env(session: SessionInfo, options: Map<str, str>, mut env: Map<str, str>) {
+    env.insert("NVR_ENGINE_STATUS_LOG", "Z:${session.log_dir}/stock-engine.log")
+    env.insert(DEPTH_OPTION.clone(), (options.get_view(DEPTH_OPTION) ?? "0").to_owned())
+    if options.get_view(DEPTH_OPTION) == .Some("1") {
+        env.insert("NVR_ENGINE_OPT_LOG", "Z:${session.log_dir}/nier_engine_opt.jsonl")
+    }
+}
+
+priv fn stage_stock_host(paths: RunnerPaths, session: SessionInfo, digest: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    for name in [STOCK_HOST, STOCK_ADAPTER] {
+        let path = "${paths.project}/$name"
+        let target = if name == STOCK_HOST { "nier_engine_opt.dll" } else { "d3d11.dll" }
+        let dest = "${session.work_dir}/$target"
+        let bad = runtime_err("Missing, redirected or changed stock engine input $name")
+        if !safe_absolute(path)? || host_stat(path)?.is_file == 0 || !safe_absolute(session.work_dir)? ||
+            host_stat(dest)?.exists != 0 { fail bad }
+        let expected = if name == STOCK_HOST { digest.clone() } else { digest_file(path)? }
+        copy_regular(path, dest)?
+        if digest_file(dest)? != expected { fail bad }
+    }
+}
+
+priv fn common_stock_host(plan: BenchmarkPlan) -> Option<str> fails { DevError } {
+    let host: Option<str> = .None
+    for i in 0..plan.arm_options.len() {
+        let option = stock_host_option(plan.builds[i], plan.arm_options[i])?
+        if i > 0 && option != host { fail value_err("Use the same stock host for every arm") }
+        host = option
+    }
+    host
+}
