@@ -1,7 +1,7 @@
 namespace companion
 
 priv const CPU_CAPACITY: u64 = 1024
-// Even the widest numeric row fits in the analyzer's 64 MiB input budget.
+// Preserve the existing rollover interval for all log formats.
 priv const CPU_SEGMENT_ROWS: u64 = 80000
 
 @repr(C) @derive(Copy)
@@ -9,6 +9,7 @@ priv struct CpuLog {
     path: [u8; 2048] = [0u8; 2048]
     len: u64 = 0
     slices: u8 = 0
+    phases: u8 = 0
     segment_rows: u64 = CPU_SEGMENT_ROWS
 }
 
@@ -78,7 +79,7 @@ priv fn cpu_writer(initial: u64) -> u32 {
                 let _ = Win.close(file)
                 file = cpu_file(log, q.written / log.segment_rows)
             }
-            cpu_csv(row, mut w, log.slices != 0)
+            cpu_csv(row, mut w, log.slices != 0, log.phases != 0)
             let ok = file != std.u64.MAX && w.used <= w.data.len() && cpu_write(file, w.data[..w.used])
             Win.lock(slot(CPU_LOCK))
             q = load<CpuQueue>(slot(CPU_QUEUE))
@@ -99,7 +100,7 @@ priv fn cpu_file(log: CpuLog, index: u64) -> u64 needs { Win } {
     cpu_segment(log, index, mut msg)
     let file = Win.file(msg.data, 0x40000000, 1, 0, 1, 128, 0) // CREATE_NEW, share read
     if file == std.u64.MAX { return file }
-    cpu_header(log.slices != 0, mut msg)
+    cpu_header(log.slices != 0, mut msg, log.phases != 0)
     if cpu_write(file, msg.data[..msg.used]) { return file }
     let _ = Win.close(file)
     std.u64.MAX
@@ -136,7 +137,7 @@ priv fn cpu_segment_size(value: [u8]) -> u64 {
     if rows < 128 || rows > CPU_SEGMENT_ROWS { 0 } else { rows }
 }
 
-priv fn init_cpu_log() needs { Win, std.Unsafe } {
+priv fn init_cpu_log(profile: bool = false) needs { Win, std.Unsafe } {
     let path = [0u8; 2048]
     let n = Win.env(c"DEVBENCH_CPU_LOG", mut path, 2048)
     if n == 0 { return }
@@ -145,7 +146,8 @@ priv fn init_cpu_log() needs { Win, std.Unsafe } {
     let size = [0u8; 6]
     let m = Win.env(c"DEVBENCH_CPU_SEGMENT_ROWS", mut size, 6).to_u64()
     let segment_rows = if m < size.len() { cpu_segment_size(size[..m]) } else { 0u64 }
-    if n >= 2048 || segment_rows == 0 || !open_cpu_log(CpuLog { path, len: n.to_u64(), slices: bit(slices), segment_rows }) {
+    let log = CpuLog { path, len: n.to_u64(), slices: bit(slices), phases: bit(profile && slices), segment_rows }
+    if n >= 2048 || segment_rows == 0 || !open_cpu_log(log) {
         Win.lock(slot(CPU_LOCK))
         store(slot(CPU_QUEUE), CpuQueue { failed: 1 })
         Win.unlock(slot(CPU_LOCK))
@@ -177,5 +179,9 @@ priv fn cpu_command(command: u32, mut w: Message) -> u64 needs { Win, std.Unsafe
     let s = load<CpuStats>(slot(CPU_STATS))
     Win.unlock(slot(CPU_LOCK))
     if command == CPU_STOP && q.failed != 0 { return reply(Response{}, b"CPU write failed", mut w) }
+    if command == CPU_STOP && s.profile != 0 {
+        let log = load<CpuLog>(q.rows + CPU_CAPACITY * std.mem.size_of<CpuRow>())
+        if !rt_snapshot(log, mut w) { return reply(Response{}, b"RT snapshot write failed", mut w) }
+    }
     cpu_reply(s, q, mut w)
 }

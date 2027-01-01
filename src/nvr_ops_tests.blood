@@ -182,6 +182,30 @@ priv fn fixture_runtime(src: str, paths: RunnerPaths) needs { std.sys.Fs, HostBr
     for name in FPS_FILES { fixture_file("${paths.live}/$name", "fallback")? }
 }
 
+test "NVR engine host follows the selected bridge through staging and session copies" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        let root = t.path()
+        defer t.close()?
+        let source = "$root/checkout"
+        let live = "$root/live"
+        for name in RUNTIME_FILES { fixture_file("$source/$name", "candidate")? }
+        for name in FPS_FILES { fixture_file("$live/$name", "deps")? }
+        for name in ["dxgi.dll", "d3d11.dll", "screen.bin"] { fixture_file("$live/bridge/bin/$name", "live")? }
+        fixture_file("$source/$ENGINE_HOST", "stale")?
+        copy_runtime(source, "$root/legacy", .Some(live.clone()), .None, live)?
+        assert !std.sys.Fs.exists("$root/legacy/$ENGINE_HOST")?
+        fixture_file("$live/$ENGINE_HOST", "host")?
+        copy_runtime(source, "$root/stage", .Some(live.clone()), .None, live)?
+        copy_runtime("$root/stage", "$root/session", .None, .None, live)?
+        assert std.sys.Fs.read_text("$root/session/$ENGINE_HOST")? == "host"
+        assert tree_digest("$root/stage", false)? == tree_digest("$root/session", false)?
+        std.sys.Fs.remove("$live/$ENGINE_HOST")?
+        host_symlink("$source/$ENGINE_HOST", "$live/$ENGINE_HOST")?
+        assert (try copy_runtime(source, "$root/bad", .Some(live.clone()), .None, live)).is_err()
+    }
+}
+
 test "nvr isolated build stages a whitelist and suite requires both shader targets" {
     provide { std.sys.Host, HostBridge } {
         let t = std.r#test.TempDir.new()?

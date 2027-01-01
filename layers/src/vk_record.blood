@@ -8,6 +8,7 @@ priv struct RecordedCommand {
     pool: u64 = 0
     graphics: u64 = 0
     compute: u64 = 0
+    sample_variant: u64 = 0
     bits: u32 = 0
     scope: u32 = 0
     primary: bool = false
@@ -166,13 +167,20 @@ priv fn record_destroy(mut v: Device) needs { VK } {
 
 // Every scope owns a single sorted list of pipeline aggregates. The common
 // case appends monotonically increasing IDs or reuses the most recent ID.
-// Snapshot shader metadata by serial so a recycled VkPipeline handle cannot
-// overwrite the identifiers of previously recorded draws.
-priv fn pipeline_use(mut data: Recording, scope: u64, res: Resources, handle: u64) -> u64 {
+// A serial identifies one immutable snapshot across pass counts, timed
+// children and cached CSV fields. Both pipeline handle reuse and a change
+// of dynamic sample count need distinct serials for timing attribution.
+priv fn pipeline_use(mut data: Recording, scope: u64, res: Resources, handle: u64, variant: u64 = 0) -> u64 {
     let id = 0u64
     if res.programs.get_view(handle) is .Some(p) {
         id = p.id
-        if !data.programs.contains(id) { data.programs.insert(id, p.to_owned()) }
+        if p.dynamic_samples { id += variant }
+        if !data.programs.contains(id) {
+            let snapshot = p.to_owned()
+            snapshot.id = id
+            if p.dynamic_samples { snapshot.samples = RASTER_SAMPLES[variant] }
+            data.programs.insert(id, move snapshot)
+        }
     }
     let n = data.scopes[scope].uses.len()
     if n > 0 && data.scopes[scope].uses[n - 1].pipeline == id { return n - 1 }
@@ -239,7 +247,7 @@ priv fn drain_draws(mut v: Device, pending: u64) needs { std.Unsafe } {
     let b = v.rec.commands.get(cmd) ?? return
     if b.scope == 0 { return }
     let scope = b.scope.to_u64() - 1
-    let i = pipeline_use(mut v.rec.data, scope, v.res, b.graphics)
+    let i = pipeline_use(mut v.rec.data, scope, v.res, b.graphics, b.sample_variant)
     add_draws(mut v.rec.data.scopes[scope], i, draws.wrapping_add(indexed), indexed, vertices, indices)
     if rd64(pending, DETAIL) != 0 {
         let pipeline = v.rec.data.scopes[scope].uses[i].pipeline
@@ -345,7 +353,15 @@ priv fn record_bind(mut v: Device, cmd: u64, point: u64, pipeline: u64) {
     let b = v.rec.commands.get(cmd) ?? RecordedCommand {}
     if point == 0 {
         b.graphics = pipeline
-        if b.scope != 0 { let _ = pipeline_use(mut v.rec.data, b.scope.to_u64() - 1, v.res, pipeline) }
+        // A static bind invalidates an earlier setter. Dynamic binds and
+        // pipelines omitting the state leave it alone. For dynamic state
+        // wait for a draw, since the setter can also follow the bind.
+        let dynamic = false
+        if v.res.programs.get_view(pipeline) is .Some(p) {
+            dynamic = p.dynamic_samples
+            if p.samples != 0 || p.incomplete { b.sample_variant = 0 }
+        } else { b.sample_variant = 0 }
+        if b.scope != 0 && !dynamic { let _ = pipeline_use(mut v.rec.data, b.scope.to_u64() - 1, v.res, pipeline) }
     } else if point == 1 { b.compute = pipeline }
     v.rec.commands.insert(cmd, b)
 }
@@ -356,7 +372,7 @@ priv fn record_draw(mut v: Device, cmd: u64, indexed: bool, count: u64) -> u32 n
     let b = v.rec.commands.get(cmd) ?? return 0
     if b.scope == 0 { return 0 }
     let scope = b.scope.to_u64() - 1
-    let i = pipeline_use(mut v.rec.data, scope, v.res, b.graphics)
+    let i = pipeline_use(mut v.rec.data, scope, v.res, b.graphics, b.sample_variant)
     if indexed { add_draws(mut v.rec.data.scopes[scope], i, 1, 1, 0, count) }
     else { add_draws(mut v.rec.data.scopes[scope], i, 1, 0, count, 0) }
     if !v.rec.detailed || !b.one_shot || b.multi || !v.rec.pre_reset { return 0 }
@@ -425,6 +441,18 @@ priv fn record_before(mut v: Device, op: u32, args: [u64]) -> u32 needs { std.Un
     }
     if op == OP_CmdBindPipeline {
         record_bind(mut v, cmd, args[1], args[2])
+    } else if op == OP_CmdSetRasterizationSamplesEXT || op == OP_CmdExecuteCommands {
+        let b = v.rec.commands.get(cmd) ?? return 0
+        if op == OP_CmdSetRasterizationSamplesEXT {
+            b.sample_variant = sample_variant(args[1].to_u32())
+        } else {
+            // Secondary execution leaves the primary's bindings and dynamic
+            // state undefined. Keep the enclosing pass and its timestamps.
+            b.graphics = 0
+            b.compute = 0
+            b.sample_variant = 0
+        }
+        v.rec.commands.insert(cmd, b)
     } else if op == OP_DestroyCommandPool {
         reset_recorded_pool(mut v.rec, v.vk, args[1], true)
     } else if op == OP_FreeCommandBuffers {

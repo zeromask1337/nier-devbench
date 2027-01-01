@@ -101,6 +101,22 @@ priv fn layer_CmdBindPipeline(command_buffer: u64, pipeline_bind_point: u32, pip
     } }
 }
 
+// Like pipeline binds, these can precede a burst. The guarded path drains
+// pending draws before changing the command buffer's state.
+@c_fn("db_CmdSetRasterizationSamplesEXT")
+priv fn layer_CmdSetRasterizationSamplesEXT(command_buffer: u64, samples: u32) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdSetRasterizationSamplesEXT, [command_buffer, samples.to_u64()])
+    } }
+}
+
+@c_fn("db_CmdExecuteCommands")
+priv fn layer_CmdExecuteCommands(command_buffer: u64, count: u32, commands: u64) {
+    provide { std.Unsafe } { provide { VK } {
+        let _ = device_call(OP_CmdExecuteCommands, [command_buffer, count.to_u64(), commands])
+    } }
+}
+
 @c_fn("db_CreateCommandPool")
 priv fn layer_CreateCommandPool(device: u64, p_create_info: u64, p_allocator: u64, p_command_pool: u64) -> i32 {
     provide { std.Unsafe } { provide { VK } {

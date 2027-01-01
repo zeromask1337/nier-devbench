@@ -275,7 +275,7 @@ test "ipc stabilize round trip, pose capture and legacy DLL fallback" {
             assert seen[1].get("enabled")?.as_bool() == .Some(false)
             assert seen[1].get("pin_player")?.as_bool() == .Some(false)
             assert seen[2].get("pin_player")?.as_bool() == .Some(true)
-            assert seen[2].get("freeze_enemies")?.as_bool() == .Some(true)
+            assert seen[2].get("freeze_enemies")?.as_bool() == .Some(false)
             assert seen[2].get_view("pos").is_none() && seen[2].get_view("rot_y").is_none()
         }
     }
@@ -325,9 +325,9 @@ test "ipc loopback round trip, settling and absolute deadline" {
     }
 }
 
-priv fn serve_bad_replies(listener: std.os.Fd) needs { std.os.Libc, std.sys.Clock } fails { DevError } {
+priv fn serve_ipc_replies(listener: std.os.Fd, replies: Vec<str>) needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let large = Vec.filled<u8>(1048576, 'x')
-    for reply in ["[]\n", "{\"error\":\"busy\"}\n", "{\"ok\":true}", "oversize"] {
+    for reply in replies {
         ipc_poll(listener, std.os.POLLIN, ipc_deadline(3.0)?, "test accept")?
         let conn = std.os.accept(listener) catch { e => fail io_err("accept ${e.code}") }
         defer std.os.close_quiet(move conn)
@@ -352,7 +352,7 @@ test "ipc rejects malformed, failed, incomplete and oversized replies" {
         defer std.os.close_quiet(move listener)
         let client = CompanionClient { port: std.os.port_of(listener)? }
         scope {
-            let server = fork { serve_bad_replies(listener)? }
+            let server = fork { serve_ipc_replies(listener, ["[]\n", "{\"error\":\"busy\"}\n", "{\"ok\":true}", "oversize"])? }
             let errors = Vec.new<str>()
             for _ in 0..4u64 {
                 match try client.state() {

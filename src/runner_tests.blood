@@ -190,13 +190,33 @@ test "runner proxy highfps and private NVR command" {
         assert cmd.env.get("NIER_FSR_MENU")? == "0"
         assert cmd.env.get("NIER_FSR")? == "off"
         assert cmd.env.get("VK_LAYER_ENABLES")?.contains("SYNCHRONIZATION")
-        for proxy in ["steam_api64.DLL", "DINPUT8.dll", "d3d11.dll", "dxgi.dll", ".dll", "a.b.dll", "x.exe", "x-y.dll"] {
+        for proxy in ["steam_api64.DLL", "DINPUT8.dll", "d3d11.dll", "dxgi.dll", "NieR_engine_OPT.DLL", ".dll", "a.b.dll", "x.exe", "x-y.dll"] {
             assert (try game_command(session, GameOptions { proxy: .Some(proxy.clone()) }, paths)).is_err()
         }
         for key in ["DISPLAY", "NIER_", "NIER_abc", "NIER_1\n", "NIER_BAD-KEY"] {
             let invalid = GameOptions {}
             invalid.options.insert(key.clone(), ":0")
             assert (try game_command(session, invalid, paths)).is_err()
+        }
+    }
+}
+
+test "NVR engine flags require an explicit registered binary option" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NVR_OPT_STATE_FLUSH", "1")
+        let session = runner_fixture("/test")
+        session.build = "demo"
+        let paths = runner_paths()
+        assert !game_command(session, GameOptions{}, paths)?.env.contains("NVR_OPT_STATE_FLUSH")
+        for value in ["0", "1"] {
+            let options = parse_opt_map(["NVR_OPT_STATE_FLUSH=$value"])?
+            let cmd = game_command(session, GameOptions { options }, paths)?
+            assert cmd.env.get("NVR_OPT_STATE_FLUSH")? == value
+            assert !renderer_option("NVR_OPT_STATE_FLUSH", value, false)
+        }
+        for bad in ["NVR_OPT_STATE_FLUSH=", "NVR_OPT_STATE_FLUSH=01", "NVR_OPT_STATE_FLUSH=true",
+                    "NVR_OPT_FUTURE=1", "NVR_TEST_DXVK=x"] {
+            assert (try parse_opt_map([bad.clone()])).is_err()
         }
     }
 }

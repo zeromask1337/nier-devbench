@@ -22,10 +22,10 @@ priv fn scene_quality_fixture() -> (LocationSpec, SceneSnapshot, SceneSnapshot) 
 }
 
 priv fn fixture_scene_quality(spec: LocationSpec, a: SceneSnapshot, b: SceneSnapshot, mode: str = "still",
-    pin: Stabilization = Stabilization { command_supported: .Some(true), stabilized: .Some(true), enemy_ai_frozen: .Some(false) })
-    -> SceneQuality fails { std.json.Bad } {
+    pin: Stabilization = Stabilization { command_supported: .Some(true), stabilized: .Some(true), enemy_ai_frozen: .Some(false) },
+    hold: bool = false) -> SceneQuality fails { std.json.Bad } {
     let motion = std.json.Value.parse("{\"ok\":true,\"locked\":true,\"motion\":\"$mode\"}")?
-    scene_quality(spec, mode, 10.0, pin, motion, a.clone(), b.clone())
+    scene_quality(spec, mode, 10.0, pin, motion, a.clone(), b.clone(), hold)
 }
 
 priv fn scene_flagged(q: SceneQuality, reason: str) -> bool {
@@ -52,7 +52,7 @@ test "scene separates command support, actor flags, unknown combat and known amb
     assert scene_flagged(unknown, "combat_unknown") && scene_flagged(unknown, "enemy_ai_unfrozen")
     let doc = std.json.Value.parse(std.json.encode(unknown))?
     assert doc.get("combat_free")?.is_null() && doc.get("comparable")?.as_bool() == .Some(false)
-    assert doc.get("requested")?.get("freeze_enemies")?.as_bool() == .Some(true)
+    assert doc.get("requested")?.get("freeze_enemies")?.as_bool() == .Some(false)
     assert doc.get("stabilize")?.get("enemy_ai_frozen")?.as_bool() == .Some(false)
     assert doc.get("before")?.get("camera_motion")?.as_str() == .Some("still")
     assert doc.get("after")?.get("player_pos")?.get("z")?.as_f64() == .Some(3.0)
@@ -60,10 +60,34 @@ test "scene separates command support, actor flags, unknown combat and known amb
     assert scene_flagged(fixture_scene_quality(spec, a, b, "still", pin)?, "enemy_ai_mismatch")
     a.enemy_ai_frozen = .Some(true)
     b.enemy_ai_frozen = .Some(true)
-    assert fixture_scene_quality(spec, a, b, "still", pin)?.comparable
+    assert scene_flagged(fixture_scene_quality(spec, a, b, "still", pin)?, "enemy_hold_unverified")
+    pin.enemy_ai_frozen = .Some(false)
+    pin.enemy_hold_since = .Some(5)
+    a.enemy_hold_since = .Some(5)
+    b.enemy_hold_since = .Some(5)
+    a.enemy_hold_blocked = .Some(42)
+    b.enemy_hold_blocked = .Some(1900)
+    a.enemy_hold_ticks = .Some(12)
+    b.enemy_hold_ticks = .Some(612)
+    assert scene_flagged(fixture_scene_quality(spec, a, b, "still", pin)?, "enemy_hold_unexpected")
+    let held = fixture_scene_quality(spec, a, b, "still", pin, true)?
+    assert held.comparable && held.requested.freeze_enemies
+    let missing = pin
+    missing.enemy_hold_since = .None
+    assert scene_flagged(fixture_scene_quality(spec, a, b, "still", missing, true)?, "enemy_hold_incomplete")
+    for invalid in 0..6 {
+        let broken = b.clone()
+        if invalid == 0 { broken.enemy_hold_since = .Some(6) }
+        if invalid == 1 { broken.enemy_hold_ticks = .Some(611) }
+        if invalid == 2 { broken.enemy_hold_blocked = .Some(641) }
+        if invalid == 3 { broken.enemy_hold_blocked = .None }
+        if invalid == 4 { broken.enemy_ai_frozen = .Some(false) }
+        if invalid == 5 { broken.frame = .Some(17) }
+        assert scene_flagged(fixture_scene_quality(spec, a, broken, "still", pin, true)?, "enemy_hold_incomplete")
+    }
     provide { std.sys.Host } {
         spec.combat_free = get_location("forest_kingdom")?.combat_free
-        let ambush = fixture_scene_quality(spec, a, b, "still", pin)?
+        let ambush = fixture_scene_quality(spec, a, b, "still", pin, true)?
         assert ambush.reasons == ["catalog_combat_risk"] && !ambush.comparable
     }
 }
@@ -144,6 +168,13 @@ test "scene dry run distinguishes catalog risk from unknown and enforces strict 
         let abba = "abba --a stock --b stock --locations bunker --dry-run --strict-scene"
         let preview = std.json.Value.parse(dispatch(parse_command(abba.split(" "))?)?)?
         assert preview.get("strict_scene")?.as_bool() == .Some(true)
+        let held = std.json.Value.parse(dispatch(parse_command("$abba --hold-enemies".split(" "))?)?)?
+        assert held.get("hold_enemies")?.as_bool() == .Some(true)
+        let fx = RunnerPaths { backend: .Fx }
+        let denied = try benchmark_plan(parse_command("$abba --hold-enemies".split(" "))?, load_locations()?, fx)
+        assert (denied.err() ?? fail runtime_err("Expected FX rejection")).message.contains("Linux NVIDIA")
+        assert (try dispatch(parse_command("$args --hold-enemies --strict-scene".split(" "))?)).is_err()
+        assert (try dispatch(parse_command("$abba --hold-enemies --no-stabilize".split(" "))?)).is_err()
         assert (try dispatch(parse_command("$abba --no-stabilize".split(" "))?)).is_err()
         let screen = "sweep --build stock --locations bunker --profile-only --strict-scene --dry-run"
         let conflict = try dispatch(parse_command(screen.split(" "))?)
@@ -185,7 +216,7 @@ test "scene preparation retains the actual IPC pin reply and explicit legacy rej
                 assert seen.len() == 18
                 let request = seen[seen.len() - 1]
                 assert request.get("pin_player")?.as_bool() == .Some(true)
-                assert request.get("freeze_enemies")?.as_bool() == .Some(true)
+                assert request.get("freeze_enemies")?.as_bool() == .Some(false)
                 assert location_vector(request, "pos")? == spec.player_pos
                 if reply.contains("unknown command") {
                     assert pin.command_supported == .Some(false)
@@ -318,4 +349,56 @@ test "long FX travel keeps native deadlines and mismatch diagnostics bounded" {
     let phase = std.json.Value.parse(r#"{"phase_group":256,"subphase":"52_AB_Danchi_Haikyo"}"#)?
     assert observed_phase(phase) == " observed 256 3575822199"
     assert observed_phase(.Null).is_empty()
+}
+
+test "enemy hold waits for six observations on one live pin and refuses stale acknowledgements" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        let pin = Stabilization { command_supported: .Some(true), stabilized: .Some(true), enemy_ai_frozen: .Some(false) }
+        assert (try wait_for_enemy_hold(client, pin)).is_err()
+        pin.enemy_hold_since = .Some(32)
+        let line = r#"{"ok":true,"stabilized":true,"enemy_ai_frozen":true,"enemy_hold_since":32,"enemy_hold_ticks":6,"enemy_hold_blocked":17}"#
+        let good = "$line\n"
+        for last in [good.clone(), good.replace(":32", ":33"), good.replace("stabilized\":true", "stabilized\":false"),
+                     good.replace("enemy_hold_since", "legacy")] {
+            let replies: Vec<str> = [good.replace(":6,", ":5,"), last.clone()]
+            scope {
+                let server = fork { serve_ipc_replies(listener, replies)? }
+                let result = try wait_for_enemy_hold(client, pin)
+                std.tasks.Task.join(move server)?
+                assert result.is_ok() == (last == good)
+            }
+        }
+    }
+}
+
+test "held end observation waits for progress and rejects stalled, backwards or missing updates" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let client = CompanionClient { port: std.os.port_of(listener)? }
+        let first = "{\"ok\":true,\"frame\":8}\n"
+        for last in [first.replace("8", "9"), first.replace("8", "7"), first.clone(), "{\"ok\":false,\"error\":\"busy\"}\n"] {
+            let replies: Vec<str> = [first.clone(), first.clone(), last.clone()]
+            scope {
+                let server = fork { serve_ipc_replies(listener, replies)? }
+                let result = { provide { std.sys.Clock.Test } { try final_scene_observation(client, true, 0.008) } }
+                std.tasks.Task.join(move server)?
+                if last == first { assert (result.err() ?? fail runtime_err("Expected a failed read")).kind == "TimeoutError" }
+                else if last.contains("7") { assert (result.err() ?? fail runtime_err("Expected a failed read")).message.contains("backwards") }
+                else if last.contains("busy") { assert result?.read_error == .Some("RuntimeError") }
+                else { assert result?.frame == .Some(9) }
+            }
+        }
+    }
+}
+
+test "FX session cannot activate the NVIDIA enemy gate" {
+    provide { std.Unsafe } { provide { SharedRuntime, FxSessionRuntime } {
+        let manager = SessionManager { paths: RunnerPaths { backend: .Fx } }
+        let attempt = try manager.start("stock", StartOptions { hold_enemies: true, companion: .Disabled })
+        assert (attempt.err() ?? fail runtime_err("Expected a backend error")).message.contains("NVIDIA companion")
+    } }
 }

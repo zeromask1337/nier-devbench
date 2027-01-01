@@ -246,3 +246,23 @@ test "compare reads directories and files, round trips JSON and rejects bad summ
         assert compare_runs("/single.json", .None)?.contains("old")
     }
 }
+
+test "comparison separates verified holds from old freeze requests in both paired and split inputs" {
+    provide { std.sys.MemFs } {
+        let scene = r#""scene":{"comparable":true,"requested":{"freeze_enemies":true},"stabilize":{"enemy_hold_since":5}},"#
+        let held = "{\"results\":[{${scene}\"location\":\"park\",\"fps\":60}]}"
+        let legacy = held.replace("\"enemy_hold_since\":5", "\"enemy_ai_frozen\":false")
+        std.sys.write_text("/a", held)?
+        std.sys.write_text("/b", held)?
+        let _ = compare_runs("/a", .Some("/b"), true, .Strict)?
+        std.sys.write_text("/b", legacy)?
+        assert compare_runs("/a", .Some("/b"))?.contains("Mixed held and unheld")
+        assert (try compare_runs("/a", .Some("/b"), true, .Strict)).is_err()
+        let abba = COMPARE_TOGGLE.replace("\"location\"", "${scene}\"location\"")
+        std.sys.write_text("/pair", abba)?
+        let _ = compare_runs("/pair", .None, true, .Strict)?
+        std.sys.write_text("/pair", abba.replace("\"arm\":\"a\",${scene}", "\"arm\":\"a\",\"scene\":{\"comparable\":true},"))?
+        assert compare_runs("/pair", .None)?.contains("Mixed held and unheld")
+        assert (try compare_runs("/pair", .None, true, .Strict)).is_err()
+    }
+}

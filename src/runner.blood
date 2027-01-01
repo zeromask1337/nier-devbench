@@ -214,6 +214,7 @@ pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevErro
 @derive(std.Json)
 pub struct SessionInfo {
     pub backend: str = "linux-nvidia"
+    @std.Json(omit_empty) fx_ao: Option<FxAoSettings> = .None
     @std.Json(omit_empty) previous_app: Option<u64> = .None
     pub id: str
     pub build: str = "stock"
@@ -300,8 +301,11 @@ pub fn gamescope_command(fd: i32, paths: RunnerPaths) -> RunnerCommand
 }
 
 pub struct GameOptions {
+    pub frame_dir: str = ""
+    pub frame_record: bool = false
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
+    pub hold_enemies: bool = false
     pub cpu_segment_rows: Option<u64> = .None
     pub cpu_log: bool = false
     pub profiler: bool = true
@@ -325,7 +329,7 @@ priv fn proxy_name(path: str) -> str fails { DevError } {
     let name = std.path.file_name(path) ?? ""
     let lower = to_lower_ascii(name)
     if name.len() <= 4 || !lower.ends_with(".dll") ||
-        runner_has(["steam_api64.dll", "dinput8.dll", "d3d11.dll", "dxgi.dll"], lower) {
+        runner_has(["steam_api64.dll", "dinput8.dll", "d3d11.dll", "dxgi.dll", "nier_engine_opt.dll"], lower) {
         fail value_err("Conflicting or invalid proxy DLL $name")
     }
     for i in 0..(name.len() - 4) {
@@ -341,7 +345,8 @@ priv fn fsr_needs_menu(options: Map<str, str>) -> bool {
     false
 }
 
-priv fn renderer_key(key: str) -> bool {
+priv fn renderer_option(key: str, value: str, engine: bool = true) -> bool {
+    if key == "NVR_OPT_STATE_FLUSH" { return engine && (value == "0" || value == "1") }
     if !key.starts_with("NIER_") || key.len() <= 5 { return false }
     for i in 5..key.len() {
         let c = key.byte(i)
@@ -409,6 +414,10 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
     if opts.vvl || opts.syncval {
         names.push("VK_LAYER_KHRONOS_validation")
         dirs.push("${paths.lab}/validate/vvl")
+        // Request the layer's startup report as well as actionable diagnostics.
+        env.insert("VK_KHRONOS_VALIDATION_DEBUG_ACTION", "VK_DBG_LAYER_ACTION_LOG_MSG")
+        env.insert("VK_KHRONOS_VALIDATION_REPORT_FLAGS", "error,warn,perf,info")
+        env.insert("VK_KHRONOS_VALIDATION_LOG_FILENAME", "$logs/validation.log")
     }
     if opts.syncval {
         env.insert("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
@@ -423,8 +432,9 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
     if !stock {
         argv.push("${std.path.parent(work) ?? "."}/nvr/run.sh")
         for key in opts.options.keys_view() {
-            if !renderer_key(key) { fail value_err("Invalid renderer option $key") }
-            env.insert(key.clone(), opts.options.get(key) ?? "")
+            let value = opts.options.get(key) ?? ""
+            if !renderer_option(key, value) { fail value_err("Invalid renderer option $key") }
+            env.insert(key.clone(), move value)
         }
         env.insert("NIER_FPS", if opts.highfps { "unlimited" } else { "stock" })
     }
@@ -436,6 +446,7 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
         env.insert("DEVBENCH_IPC_PORT", "${session.ipc_port}")
         env.insert("DEVBENCH_CTRL_LOG", "Z:$logs/companion.log")
         cpu_environment(mut env, session, opts)
+        if opts.hold_enemies { env.insert("DEVBENCH_HOLD_ENEMIES", "1") }
         if !stock {
             // Keep the unpatched Steam PE image unless an active FSR preset or explicit NIER_FSR_MENU requests the menu patch.
             if !opts.options.contains_str("NIER_FSR_MENU") {
@@ -447,6 +458,31 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
             argv.push("devbench")
             argv.push("$work/$name")
         }
+    }
+    if !opts.frame_dir.is_empty() {
+        if stock || session.build == "live-v31" || paths.backend != .Nvidia { fail value_err("Frame diagnostics require a staged NVR build") }
+        // Playback runs without the companion. NVR's default menu otherwise
+        // rewrites the staged PE and the engine host rejects its digest.
+        native_frame_options(opts.options)?
+        env.insert("NIER_FSR_MENU", "0")
+        env.insert("DEVBENCH_FRAME_DIR", "Z:${opts.frame_dir}")
+        env.insert("DEVBENCH_FRAME_MODE", if opts.frame_record { "record" } else { "playback" })
+        // NVR has already staged private copies. Preserve its DXGI loader during playback.
+        argv.push("bash")
+        argv.push("-ec")
+        argv.push(r#"set -eu
+test -f ./d3d11.dll && test -f ./dxgi.dll && test ! -e ./ndb_d3d11.dll
+mv ./d3d11.dll ./ndb_d3d11.dll
+cp -- "$1/d3d11.dll" ./
+if [[ $DEVBENCH_FRAME_MODE == record ]]; then
+    test ! -e ./ndb_dxgi.dll
+    mv ./dxgi.dll ./ndb_dxgi.dll
+    cp -- "$1/dxgi.dll" ./
+fi
+shift
+exec "$@""#)
+        argv.push("devbench-frames")
+        argv.push("${paths.project}/replay/build")
     }
     if stock && opts.highfps {
         overrides.push("dinput8=n,b")
@@ -1002,9 +1038,13 @@ pub enum CompanionChoice {
 }
 
 pub struct StartOptions {
+    pub frame_dir: str = ""
+    pub frame_record: bool = false
+    fx_ao: Option<bool> = .None
     pub proton_amd_contrib: bool = false
     pub cpu_profile: bool = false
     pub cpu_slices: bool = false
+    pub hold_enemies: bool = false
     pub cpu_segment_rows: Option<u64> = .None
     pub cpu_log: bool = false
     pub profile: bool = true
@@ -1161,8 +1201,8 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
     if session.gamescope_pid is .Some(pid) { manager.children.insert(scope_name(session.id, "gs")?, pid) }
     ready?
     save_session(session, paths)?
-    let game_opts = GameOptions { profiler: session.profile, vvl: opts.vvl,
-        cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
+    let game_opts = GameOptions { frame_dir: opts.frame_dir.clone(), frame_record: opts.frame_record, profiler: session.profile, vvl: opts.vvl,
+        hold_enemies: opts.hold_enemies, cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }
     let launch = SessionRuntime.command(session, game_opts, paths)?
@@ -1238,6 +1278,10 @@ priv fn SessionManager._cleanup(mut manager: SessionManager, session: SessionInf
 pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31", opts: StartOptions = StartOptions {}) -> SessionInfo
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, HostBridge, SessionRuntime } fails { DevError } {
     if manager.paths.backend != SessionRuntime.backend() { fail runtime_err("Session backend mismatch") }
+    if opts.fx_ao.is_some() && (manager.paths.backend != .Fx || build != "stock" ||
+        std.sys.Env.var("DEVBENCH_HOST_HANDSHAKE") != .Some("1")) {
+        fail value_err("--fx-ao requires a managed stock FX clone")
+    }
     if opts.ipc_port < 1 || opts.ipc_port > 65535 || opts.retries < 0 { fail value_err("Invalid IPC port or retry count") }
     if opts.proton_amd_contrib {
         if manager.paths.backend != .Nvidia { fail value_err("The Proton AMD component requires the Linux NVIDIA backend") }
@@ -1245,6 +1289,7 @@ pub fn SessionManager.start(mut manager: SessionManager, build: str = "live-v31"
     }
     let source = resolve_build(build, manager.paths)?
     let proxy = resolve_companion(opts.companion, manager.paths)?
+    if opts.hold_enemies && (proxy.is_none() || manager.paths.backend != .Nvidia) { fail value_err("Enemy control requires the NVIDIA companion") }
     if proxy.is_none() && (opts.cpu_log || opts.cpu_profile || opts.cpu_slices) { fail value_err("CPU recording requires the companion DLL") }
     if manager.paths.backend == .Fx {
         if proxy.is_none() || proxy_name(proxy.clone() ?? "")? != "xinput1_4.dll" {

@@ -20,6 +20,8 @@ priv struct QueueJob {
     capture: bool = false
     capture_once: bool = false
     stabilize: bool = true
+    hold_enemies: bool = false
+    strict_scene: bool = false
 }
 
 @derive(std.Json)
@@ -42,6 +44,8 @@ priv fn queue_command(job: QueueJob, out: str) -> (DevCommand, Vec<str>) fails {
     if job.capture { args.push("--capture") }
     if job.capture_once { args.push("--capture-once") }
     if !job.stabilize { args.push("--no-stabilize") }
+    if job.hold_enemies { args.push("--hold-enemies") }
+    if job.strict_scene { args.push("--strict-scene") }
     let cmd = parse_command(args) catch {
         cli.Usage { message, .. } => fail value_err(message),
         e => fail e,
@@ -73,12 +77,13 @@ priv fn queue_workload(plan: QueuePlan, catalog: Map<str, LocationSpec>, paths: 
         if job.capture && job.capture_once { fail value_err("Choose capture or capture_once") }
         let (cmd, _) = queue_command(job, "preview")?
         let block = benchmark_plan(cmd, catalog, paths)?
-        for id in block.locations { validate_benchmark_location(id, catalog)? }
+        for id in block.locations { validate_benchmark_location(id, catalog, block.strict_scene, block.stabilize)? }
         queue_unique(block.locations)?
         queue_unique(block.motions)?
         for options in block.arm_options {
             for key in options.keys_view() {
-                if !renderer_key(key) || (options.get(key) ?? "").contains("\0") {
+                let value = options.get(key) ?? ""
+                if !renderer_option(key, value, paths.backend != .Fx) || value.contains("\0") {
                     fail value_err("Invalid queue renderer option $key")
                 }
             }
@@ -187,6 +192,7 @@ priv fn queue_inputs(plan: QueuePlan, paths: RunnerPaths, catalog_hash: str) -> 
     }
     if stages.contains("live-v31") {
         for name in RUNTIME_FILES { files.push("${paths.live}/$name") }
+        if engine_host_present(paths.live)? { files.push("${paths.live}/$ENGINE_HOST") }
         for name in FPS_FILES { files.push("${paths.live}/$name") }
     }
     let hashes: Vec<str> = [std.json.encode(stages), catalog_hash.clone(), tree_digest(paths.saves, false)?]

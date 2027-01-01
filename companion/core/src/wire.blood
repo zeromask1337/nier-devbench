@@ -34,6 +34,7 @@ pub struct Request {
     lock: u32 = 0
     has_fov: u32 = 0
     path: Path = Path{}
+    freeze_enemies: u32 = 0
 }
 
 @derive(Copy)
@@ -304,8 +305,8 @@ priv fn command(data: [u8], fields: [Field]) -> Request needs { Crt } fails { Ba
             let enabled = check(lookup(data, fields, b"enabled"), BOOLEAN)?.number != 0.0
             let pin_player = flag(lookup(data, fields, b"pin_player"), 1)?
             if enabled { req.pin_player = pin_player }
-            // Validate the request, but no global enemy-only gate has been verified.
-            let _ = flag(lookup(data, fields, b"freeze_enemies"), 1)?
+            let freeze = flag(lookup(data, fields, b"freeze_enemies"), 0)?
+            if req.pin_player != 0 { req.freeze_enemies = freeze }
             let pos = lookup(data, fields, b"pos")
             if pos.kind != 0 {
                 req.position = check(pos, VECTOR)?.point

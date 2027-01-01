@@ -1,0 +1,241 @@
+namespace devbench
+
+priv const RT_FIXTURE: str = r#"{
+    "schema":1,"scope":"successful_factories_since_install","setup_calls":1,"setup_success":1,"target_count":1,
+    "totals":{
+        "targets":{"created":2,"factory_failures":0,"detail_dropped":0,"unknown_sizes":0,
+                   "overflow":false,"known_logical_bytes":20971520,"known_logical_mib":20},
+        "dds":{"created":2,"factory_failures":0,"detail_dropped":0,"unknown_sizes":0,
+               "overflow":false,"known_logical_bytes":16,"known_logical_mib":0.0000152587890625}
+    },
+    "depth_copy":{"copy_calls":3,"nonnull_source":3,"nonnull_destination":2,"same_resource":0,
+                  "inferred_get_resource_calls":6,"inferred_unreleased_in_function":5,
+                  "static_release_calls_in_function":0,"observed_refcounts":null,"net_leak":null},
+    "targets":[
+        {"target_id":1,"name":"g_Target","kind":"primary","site":"0x259775",
+         "target_logical_bytes":20971520,"target_logical_mib":20,
+         "dimension":2,"width":1024,"height":1024,"depth":1,"array_size":1,"mip_levels":1,"sample_count":4,
+         "sample_quality":0,"dxgi_format":28,"usage":0,"bind_flags":40,"cpu_access_flags":0,"misc_flags":0,
+         "logical_bytes":16777216,"logical_mib":16},
+        {"target_id":1,"name":"g_Target","kind":"resolve","site":"0x2597a7",
+         "dimension":2,"width":1024,"height":1024,"depth":1,"array_size":1,"mip_levels":1,"sample_count":1,
+         "sample_quality":0,"dxgi_format":28,"usage":0,"bind_flags":40,"cpu_access_flags":0,"misc_flags":0,
+         "logical_bytes":4194304,"logical_mib":4}
+    ],
+    "dds":[{"count":2,"site":"0x25bee1","dimension":2,"width":2,"height":2,"depth":1,"array_size":1,
+            "mip_levels":1,"sample_count":1,"sample_quality":0,"dxgi_format":71,"usage":0,
+            "bind_flags":8,"cpu_access_flags":0,"misc_flags":0,"logical_bytes":8,"logical_mib":0.00000762939453125}]
+}"#
+
+priv fn rt_ref_fixture() -> str {
+    let refs = r#"{"stride":64,"scope":"per_role_diagnostic_returns","same_object_across_samples":null,
+        "source":{"samples":1,"inconsistent_pairs":0,"skipped":0,"pending":0,
+                  "add_ref":{"first":8,"last":8,"min":8,"max":8},"release":{"first":7,"last":7,"min":7,"max":7}},
+        "destination":{"samples":1,"inconsistent_pairs":1,"skipped":0,"pending":0,
+                       "add_ref":{"first":0,"last":0,"min":0,"max":0},"release":{"first":0,"last":0,"min":0,"max":0}}}"#
+    RT_FIXTURE.replace("\"schema\":1", "\"schema\":2").replace("\"observed_refcounts\":null", "\"observed_refcounts\":$refs")
+}
+
+test "RT schema 2 checks per-role COM ranges and cadence and preserves schema 1 evidence" {
+    let snapshot = rt_ref_fixture()
+    validate_rt_snapshot(snapshot)?
+    validate_rt_snapshot(RT_FIXTURE)?
+    for bad in [RT_FIXTURE.replace("\"schema\":1", "\"schema\":2"), snapshot.replace("\"schema\":2", "\"schema\":1"),
+        snapshot.replace("\"stride\":64", "\"stride\":2"), snapshot.replace("\"samples\":1", "\"samples\":0"),
+        snapshot.replace("\"inconsistent_pairs\":1", "\"inconsistent_pairs\":0"),
+        snapshot.replace("\"inconsistent_pairs\":0", "\"inconsistent_pairs\":1"),
+        snapshot.replace("\"first\":8", "\"first\":9"), snapshot.replace("\"min\":8", "\"min\":6"),
+        snapshot.replace("\"max\":8", "\"max\":4294967296"), snapshot.replace("\"pending\":0", "\"pending\":1"),
+        snapshot.replace("\"net_leak\":null", "\"net_leak\":5"), snapshot.replace("across_samples\":null", "across_samples\":true")] {
+        assert (try validate_rt_snapshot(bad)).is_err()
+    }
+    let empty = std.json.Value.parse(r#"{"samples":0,"skipped":1,"pending":1,"inconsistent_pairs":0,
+        "add_ref":null,"release":null}"#)?
+    validate_rt_refs(empty, 65)?
+    assert (try validate_rt_refs(empty, 64)).is_err()
+    let role = std.json.Value.parse(r#"{"samples":3,"skipped":0,"pending":0,"inconsistent_pairs":1,
+        "add_ref":{"first":6,"last":4,"min":4,"max":9},"release":{"first":5,"last":3,"min":3,"max":4294967295}}"#)?
+    validate_rt_refs(role, 129)?
+    assert (try validate_rt_refs(role, 128)).is_err()
+}
+
+test "RT sidecar collection is opt in, bounded and never overwrites a previous export" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prof")?
+        std.sys.Fs.make_dir_all("/out")?
+        let status = std.json.Value.parse(r#"{"rt_tracking":true}"#)?
+        let legacy = std.json.Value.parse("{}")?
+        assert collect_rt_snapshot("/prof", "/out", legacy)?.is_none()
+        assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+        for bad in ["", "{}", RT_FIXTURE.replace("4194304", "4194303"), RT_FIXTURE.replace("\"count\":2", "\"count\":1"),
+            RT_FIXTURE.replace("refcounts\":null", "refcounts\":6"), RT_FIXTURE.replace("function\":5", "function\":6"),
+            RT_FIXTURE.replace("target_id\":1", "target_id\":2"), RT_FIXTURE.replace("resolve", "primary"),
+            RT_FIXTURE.replace("20971520", "16777216").replace("_mib\":20", "_mib\":16"),
+            RT_FIXTURE.replace("target_logical_bytes\":20971520", "target_logical_bytes\":16777216")
+                .replace("target_logical_mib\":20", "target_logical_mib\":16"),
+            RT_FIXTURE.replace("calls\":3", "calls\":18446744073709551615"), RT_FIXTURE.replace("depth_copy", "missing")] {
+            std.sys.write_text("/prof/rt.json", bad)?
+            assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+            assert !std.sys.Fs.exists("/out/rt.json")?
+        }
+        std.sys.Fs.write("/prof/rt.json", Vec.filled<u8>(2 * 1024 * 1024 + 1, 0))?
+        assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+        std.sys.write_text("/prof/rt.json", RT_FIXTURE)?
+        assert collect_rt_snapshot("/prof", "/out", legacy)?.is_none()
+        assert collect_rt_snapshot("/prof", "/out", status)? == .Some(text_digest(RT_FIXTURE))
+        assert std.sys.Fs.read_text("/out/rt.json")? == RT_FIXTURE
+        assert (try collect_rt_snapshot("/prof", "/out", status)).is_err()
+    }
+}
+
+test "RT verification accepts bounded detail loss and rejects inconsistent status, counts or sizes" {
+    validate_rt_snapshot(RT_FIXTURE)?
+    let rows = std.json.Value.parse(r#"[{"target_id":1,"kind":"primary","logical_bytes":8,"logical_mib":0.00000762939453125,
+        "target_logical_bytes":8,"target_logical_mib":0.00000762939453125}]"#)?
+    validate_rt_pairs(rows, 1, 1, 0)?
+    validate_rt_pairs(rows, 1, 2, 1)?
+    validate_rt_pairs(std.json.Value.parse("[]")?, 0, 0, 0)?
+    validate_rt_snapshot(RT_FIXTURE.replace("\"dds\":{\"created\":2,\"factory_failures\":0,\"detail_dropped\":0,\"unknown_sizes\":0",
+        "\"dds\":{\"created\":3,\"factory_failures\":0,\"detail_dropped\":1,\"unknown_sizes\":1"))?
+    for doc in [r#"{"cpu_recording":{"rt_tracking":true}}"#, r#"{"cpu_recording":{},"rt_sha256":"stale"}"#,
+                r#"{"cpu_recording":{"rt_tracking":1}}"#, r#"{"cpu_recording":{"rt_tracking":false},"rt_sha256":null}"#] {
+        let v = std.json.Value.parse(doc)?
+        assert (try rt_digest(v)).is_err()
+    }
+}
+
+test "native CPU sweep receipt binds the advertised RT snapshot to its unmodified summary" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let root = host_realpath(t.path())?
+        let paths = RunnerPaths { state_root: "$root/state" }
+        let args = "sweep --build stock --locations flooded_city --profile-only --cpu-slices".split(" ")
+        let cmd = parse_command(args)?
+        let record = begin_record(cmd, args, paths)?
+        let summary = "$root/summary.json"
+        let snapshot = "$root/rt.json"
+        let status = fixture_cpu_status().replace("\"profile\":true", "\"profile\":true,\"rt_tracking\":true")
+        let data = rt_lifetime_fixture()
+        let digest = text_digest(data)
+        let doc = "{\"results\":[],\"profile_only\":true,\"fps_comparable\":false,\"cpu_recording\":$status,\"rt_sha256\":\"$digest\"}"
+        fixture_file(summary, doc)?
+        fixture_file("$root/cpu.csv", fixture_cpu_segment(1, 1))?
+        assert (try record_result(cmd, mut record, summary)).is_err()
+        fixture_file(snapshot, data)?
+        record_result(cmd, mut record, summary)?
+        record.output_sha256 = text_digest(summary)
+        let id = save_record(record, summary, paths)?
+        assert verify_evidence(id, "sweep", .None, .Some("stock"), paths)?.contains("rt.json")
+        let stray = record.clone()
+        std.sys.Fs.make_dir_all("$root/stray")?
+        fixture_file("$root/stray/rt.json", data)?
+        record_artifact(mut stray, "$root/stray/rt.json")?
+        let extra = save_record(stray, summary, paths)?
+        assert (try verify_evidence(extra, "sweep", .None, .Some("stock"), paths)).is_err()
+        let changed = record.clone()
+        let _ = changed.artifacts.remove(snapshot)
+        let missing = save_record(changed, summary, paths)?
+        assert (try verify_evidence(missing, "sweep", .None, .Some("stock"), paths)).is_err()
+        fixture_file(snapshot, "$data\n")?
+        assert (try verify_evidence(id, "sweep", .None, .Some("stock"), paths)).is_err()
+        record_artifact(mut changed, snapshot)?
+        let changed_id = save_record(changed, summary, paths)?
+        assert (try verify_evidence(changed_id, "sweep", .None, .Some("stock"), paths)).is_err()
+    }
+}
+
+test "FX RT sidecar must match the guest digest, local receipt and CPU summary" {
+    provide { std.sys.Host, HostBridge } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let dir = host_realpath(t.path())?
+        let data = rt_lifetime_fixture()
+        let missing = fixture_fx_export(dir, true, .Some(data.clone()), false)?
+        assert (try verify_fx_export(missing, .Some("stock"))).is_err()
+        let record = fixture_fx_export(dir, true, .Some(data.clone()))?
+        verify_fx_export(record, .Some("stock"))?
+        let path = "$dir/result/rt.json"
+        fixture_file(path, "$data\n")?
+        assert (try verify_fx_export(record, .None)).is_err()
+        record_artifact(mut record, path)?
+        assert (try verify_fx_export(record, .None)).is_err()
+    }
+}
+
+// Two resources over three copies. The last copy aliases, so one additional
+// observation of object 1 sees two additional game references.
+priv fn rt_lifetime_fixture() -> str {
+    let refs = r#"{"stride":1,"scope":"per_role_diagnostic_returns",
+        "source":{"pending":0,"samples":3,"skipped":0,"inconsistent_pairs":0,
+            "add_ref":{"first":3,"last":6,"min":3,"max":6},"release":{"first":2,"last":5,"min":2,"max":5},
+            "same_object_across_samples":true},
+        "destination":{"pending":0,"samples":2,"skipped":0,"inconsistent_pairs":0,
+            "add_ref":{"first":4,"last":6,"min":4,"max":6},"release":{"first":3,"last":5,"min":3,"max":5},
+            "same_object_across_samples":false}}"#
+    let life = r#"{"identity":"d3d11_private_data","capacity":64,"tags_issued":2,
+        "unidentified_source":0,"unidentified_destination":0,"contended_results":0,"capacity_dropped":0,"tag_errors":0,
+        "objects":[
+            {"object_id":1,"first_copy":1,"last_copy":3,"source":3,"destination":1,"both_roles":1,
+             "get_resource_results":4,"results_after_first_copy":3,"samples":3,"skipped":0,"inconsistent_pairs":0,
+             "add_ref":{"first":3,"last":6,"min":3,"max":6},"release":{"first":2,"last":5,"min":2,"max":5},
+             "decreases":0,"unchanged":0,"exact_steps":2,"release_delta":3,
+             "strictly_increasing":true,"matches_get_resource_growth":true},
+            {"object_id":2,"first_copy":1,"last_copy":1,"source":0,"destination":1,"both_roles":0,
+             "get_resource_results":1,"results_after_first_copy":0,"samples":1,"skipped":0,"inconsistent_pairs":0,
+             "add_ref":{"first":4,"last":4,"min":4,"max":4},"release":{"first":3,"last":3,"min":3,"max":3},
+             "decreases":0,"unchanged":0,"exact_steps":0,"release_delta":null,
+             "strictly_increasing":null,"matches_get_resource_growth":null}
+        ]}"#
+    RT_FIXTURE.replace("\"schema\":1", "\"schema\":3").replace("\"same_resource\":0", "\"same_resource\":1")
+        .replace("\"observed_refcounts\":null", "\"observed_refcounts\":$refs,\"object_lifetimes\":$life")
+}
+
+test "RT schema 3 binds unique depth lifetimes, actual aliases, signed deltas and uncertainty" {
+    let ok = rt_lifetime_fixture()
+    validate_rt_snapshot(ok)?
+    for edit in [
+        ["\"schema\":3", "\"schema\":2"], ["\"stride\":1", "\"stride\":64"], ["d3d11_private_data", "address"],
+        ["\"capacity\":64", "\"capacity\":65"], ["\"tags_issued\":2", "\"tags_issued\":3"],
+        ["\"object_id\":2", "\"object_id\":1"], ["\"object_id\":2", "\"object_id\":3"],
+        ["\"first_copy\":1", "\"first_copy\":0"], ["\"last_copy\":3", "\"last_copy\":4"],
+        ["\"source\":3", "\"source\":18446744073709551615"], ["\"both_roles\":1", "\"both_roles\":0"],
+        ["\"same_resource\":1", "\"same_resource\":2"], ["\"unidentified_source\":0", "\"unidentified_source\":1"],
+        ["\"get_resource_results\":4", "\"get_resource_results\":3"], ["\"results_after_first_copy\":3", "\"results_after_first_copy\":2"],
+        ["\"release_delta\":3", "\"release_delta\":-3"], ["\"release_delta\":null", "\"release_delta\":0"],
+        ["\"exact_steps\":2", "\"exact_steps\":1"], ["\"decreases\":0", "\"decreases\":1"],
+        ["\"strictly_increasing\":true", "\"strictly_increasing\":null"],
+        ["\"matches_get_resource_growth\":null", "\"matches_get_resource_growth\":true"],
+        ["\"same_object_across_samples\":true", "\"same_object_across_samples\":false"],
+        ["\"same_object_across_samples\":false", "\"same_object_across_samples\":true"],
+        ["\"tag_errors\":0", "\"tag_errors\":1"], ["\"net_leak\":null", "\"net_leak\":true"]
+    ] {
+        let changed = ok.replace(edit[0], edit[1])
+        assert changed != ok && (try validate_rt_snapshot(changed)).is_err()
+    }
+    let missing = ok[..ok.find(",\n            {\"object_id\":2")?].clone()
+    let suffix = ok[ok.find("]},")?..ok.len()].clone()
+    let lost = "${missing}${suffix}".replace("\"unidentified_destination\":0", "\"unidentified_destination\":1")
+        .replace("\"tag_errors\":0", "\"tag_errors\":1")
+        .replace("\"same_object_across_samples\":false", "\"same_object_across_samples\":null")
+    assert (try validate_rt_snapshot(lost)).is_err()
+    let unknown = lost.replace("\"strictly_increasing\":true", "\"strictly_increasing\":null")
+        .replace("\"matches_get_resource_growth\":true", "\"matches_get_resource_growth\":null")
+    validate_rt_snapshot(unknown)?
+    assert (try validate_rt_snapshot(unknown.replace("\"tag_errors\":1", "\"tag_errors\":0"))).is_err()
+}
+
+test "RT object validation distinguishes declines from skipped or opaque returns" {
+    let row = r#"{"samples":2,"skipped":0,"inconsistent_pairs":0,
+        "add_ref":{"first":8,"last":4,"min":4,"max":8},"release":{"first":7,"last":3,"min":3,"max":7},
+        "release_delta":-4,"decreases":1,"unchanged":0,"exact_steps":0,
+        "strictly_increasing":false,"matches_get_resource_growth":false}"#
+    validate_rt_growth(std.json.Value.parse(row)?, 2, 1, true)?
+    let gap = row.replace("\"skipped\":0", "\"skipped\":1")
+    assert (try validate_rt_growth(std.json.Value.parse(gap)?, 3, 2, true)).is_err()
+    validate_rt_growth(std.json.Value.parse(gap.replace("false", "null"))?, 3, 2, true)?
+    let opaque = row.replace("false", "null").replace("\"inconsistent_pairs\":0", "\"inconsistent_pairs\":1")
+        .replace("\"first\":8", "\"first\":9").replace("\"max\":8", "\"max\":9")
+    validate_rt_growth(std.json.Value.parse(opaque)?, 2, 1, true)?
+    assert (try validate_rt_growth(std.json.Value.parse(opaque.replace("null", "false"))?, 2, 1, true)).is_err()
+}

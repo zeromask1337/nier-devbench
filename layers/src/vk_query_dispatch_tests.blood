@@ -11,19 +11,21 @@ priv fn fixture_query_resolve(device: u64, name: u64) -> u64 {
     provide { std.Unsafe } { provide { VK } {
         if VK.compare(name, c"vkCmdBeginQuery") == 0 { return 101 }
         if VK.compare(name, c"vkCmdEndQuery") == 0 { return 102 }
+        if VK.compare(name, c"vkCmdExecuteCommands") == 0 { return 105 }
         if device == 2 {
             if VK.compare(name, c"vkCmdBeginQueryIndexedEXT") == 0 { return 103 }
             if VK.compare(name, c"vkCmdEndQueryIndexedEXT") == 0 { return 104 }
+            if VK.compare(name, c"vkCmdSetRasterizationSamplesEXT") == 0 { return 106 }
         }
         0
     } }
 }
 
-test "query dispatch keeps indexed commands optional and idle counters separate" {
+test "device dispatch keeps indexed queries and EDS3 optional and idle counters separate" {
     provide { std.Unsafe } { provide { VK, QueryDispatchFixture } {
         let storage = [0u64; 128]
         let node = address(mut storage)
-        assert driver_offset(OP_CmdEndQueryIndexedEXT) + 8 <= COUNTERS
+        assert driver_offset(OP_CmdExecuteCommands) + 8 <= COUNTERS
         assert COUNTERS % 64 == 0
         wr64(node, COUNTERS, 12345)
         let table = Dispatch { handle: 2 }
@@ -33,6 +35,8 @@ test "query dispatch keeps indexed commands optional and idle counters separate"
         assert rd64(node, driver_offset(OP_CmdEndQuery)) == 102
         assert rd64(node, driver_offset(OP_CmdBeginQueryIndexedEXT)) == 103
         assert rd64(node, driver_offset(OP_CmdEndQueryIndexedEXT)) == 104
+        assert rd64(node, driver_offset(OP_CmdExecuteCommands)) == 105
+        assert rd64(node, driver_offset(OP_CmdSetRasterizationSamplesEXT)) == 106
         assert rd64(node, COUNTERS) == 12345
         table.handle = 1
         resolve_dispatch(mut table, QueryDispatchFixture.resolver().raw())
@@ -41,6 +45,8 @@ test "query dispatch keeps indexed commands optional and idle counters separate"
         assert rd64(node, driver_offset(OP_CmdEndQuery)) == 102
         assert rd64(node, driver_offset(OP_CmdBeginQueryIndexedEXT)) == 0
         assert rd64(node, driver_offset(OP_CmdEndQueryIndexedEXT)) == 0
+        assert rd64(node, driver_offset(OP_CmdExecuteCommands)) == 105
+        assert rd64(node, driver_offset(OP_CmdSetRasterizationSamplesEXT)) == 0
         assert rd64(node, COUNTERS) == 12345
     } }
 }

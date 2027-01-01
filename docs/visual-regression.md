@@ -12,7 +12,10 @@ revision of the capture procedure. Keep the baseline visits independent.
 For a still, use one phase such as `"still"` and one frame per visit. DevBench
 sweep and A/B/B/A screenshots reset the camera to still even when the timing
 row names a motion. Use the row's `capture` filename and the actual pose.
-An orbit label alone cannot establish motion coverage.
+An orbit label alone cannot establish motion coverage. Verify the source
+receipts before building manifests. Current Linux NVIDIA and FX sweep and
+A/B/B/A capture receipts bind the PNGs alongside the summary. Older Linux
+receipts may bind only the summary, so check the artifact list.
 
 For a short sequence, use PNGs captured at known matching camera phases and
 intervals. For example, save this as `history/baseline.json` alongside the

@@ -438,16 +438,48 @@ pub fn load_profile(path: str, tag: Option<str>) -> ProfileData needs { std.sys.
     ProfileData { meta, events, shaders, frames, audit: profile_object("$base.audit.json")? }
 }
 
-priv fn shader_signature(s: ShaderUse) -> str {
+priv fn shader_signature(s: ShaderUse, e: ProfileEvent, previous: str) -> str {
+    if e.op.starts_with("dispatch") {
+        if s.dispatches == 0 { return "" }
+        let sha = stage_string(s.cs_sha)
+        match game_shader("cs", sha) {
+            .PointLights => { return "C1" },
+            .SelectCube => { return "C2" },
+            _ => {},
+        }
+        let hint = signature_hint(sha)
+        return if hint == "C1" || hint == "C2" { hint } else { "" }
+    }
+    if e.op != "render" || s.draws == 0 { return "" }
     if s.fs_match is .Some(m) && m == "probe_reader" { return "R26" }
-    if s.fs_sha is .Some(sha) && !sha.is_empty() { return signature_hint(sha) }
-    if s.cs_sha is .Some(sha) { return signature_hint(sha) }
-    ""
+    let sha = stage_string(s.fs_sha)
+    match game_shader("fs", sha) {
+        // SaoCopyZ contributes to AO only when leading_filter confirms the chain.
+        .SaoMain | .SaoBlur | .SaoUpsample => { return AO },
+        .SkinMask | .SkinH | .SkinV => { return SKIN },
+        .Bloom | .BloomBlur => { return BLOOM },
+        // The copy quad is also used for presentation. Downsampling also
+        // feeds motion blur. Neither is an unconditional pass signature.
+        .CopyTex if e.format == 122 && e.depth_format == 0 && e.draws == 1 && e.resolve == 0 &&
+            (previous == SKIN || previous == BLOOM) => {
+            return previous.clone()
+        },
+        .Downsample if previous == BLOOM && e.draws == 1 && e.depth_format == 0 => { return BLOOM },
+        // FX can submit the post-lighting sprite batch before a resolve or
+        // motion marker. The R26 fallback would call it R27 (or then R29).
+        .Sprite if e.format == 122 && e.samples == 1 && e.resolve == 0 &&
+            (previous == "R26" || previous == "R27" || previous == "R29" || previous == MOTION ||
+                previous == EFFECTS) => { return EFFECTS },
+        _ => {},
+    }
+    let hint = signature_hint(sha)
+    if hint == "C1" || hint == "C2" { "" } else { hint }
 }
 
 priv fn motion_draw(s: ShaderUse) -> bool {
     // Only fall back to the shared fullscreen quad when the fragment stage is unknown.
-    shader_signature(s) == MOTION || (stage_string(s.fs_sha).is_empty() && s.first_draw == .Some(0) && s.vertices == 4 &&
+    let fs = stage_string(s.fs_sha)
+    signature_hint(fs) == MOTION || (fs.is_empty() && s.first_draw == .Some(0) && s.vertices == 4 &&
         s.vs_sha is .Some(sha) && sha.starts_with("47b85acb649db203"))
 }
 
@@ -495,16 +527,15 @@ pub fn classify_pass_with_screen(e: ProfileEvent, shaders: [view ShaderUse], ext
         let discarded = false
         for s in shaders {
             if s.draws > 0 && motion_draw(s) { return MOTION }
-            if s.draws == 0 && shader_signature(s) == MOTION { discarded = true }
+            if s.draws == 0 && signature_hint(stage_string(s.fs_sha)) == MOTION { discarded = true }
         }
         if discarded && e.draws > 0 { return EFFECTS }
         if previous == "R27" && e.depth_format == 129 && e.draws > 1 { return EFFECTS }
     }
-    let priority = [MOTION, "R26", "R07", "R09", "R10", "R11", AO, "R50", BLOOM, "C1", "C2"]
+    let priority = [MOTION, "R26", "R07", "R09", "R10", "R11", AO, SKIN, "R50", BLOOM, EFFECTS, "C1", "C2"]
     let best = priority.len()
     for s in shaders {
-        if s.draws == 0 && s.dispatches == 0 { continue }
-        let hint = shader_signature(s)
+        let hint = shader_signature(s, e, previous)
         if hint.is_empty() { continue }
         for i in 0..best {
             if priority[i] == hint { best = i; break }
@@ -547,9 +578,20 @@ pub fn classify_pass_with_screen(e: ProfileEvent, shaders: [view ShaderUse], ext
 }
 
 @derive(std.Json)
+pub struct AoDraw {
+    pub event: u64
+    pub width: u64
+    pub height: u64
+    pub format: u64
+    pub samples: u64
+    pub fs_sha: str
+}
+
+@derive(std.Json)
 pub struct ProfileSample {
     pub frame: u64
     pub passes_us: Map<str, f64>
+    @std.Json(omit_empty) pub ao_draws: Vec<AoDraw> = []
     pub barriers: u64
     pub gpu_ms: f64
     pub non_r32_gpu_ms: f64
@@ -625,6 +667,7 @@ pub struct ProfileAnalysis {
     pub frames: u64
     pub per_frame: Vec<ProfileSample>
     pub shaders: Vec<ShaderUse>
+    @std.Json(omit_empty) pub dxbc_by_spirv: Map<str, DxbcSource> = Map.new()
     @std.Json(omit_empty) pub particle_coverage: Vec<ParticleCoverage> = []
     pub passes: Map<str, Map<str, f64>>
     @std.Json(omit_empty) pub pass_hotlists: Map<str, Vec<PassShaderHotspot>> = Map.new()
@@ -751,6 +794,46 @@ priv fn ProfileIndex.group_shaders(mut index: ProfileIndex, shaders: [ShaderUse]
 priv fn profile_event_uses(index: ProfileIndex, id: u64) -> [view ShaderUse] {
     if index.uses.get_view(id) is .Some(span) { return index.rows[span.start..span.start + span.count] }
     index.rows[..0]
+}
+
+priv fn has_fragment(uses: [view ShaderUse], program: GameShader) -> bool {
+    for s in uses {
+        if s.draws > 0 && game_shader("fs", stage_string(s.fs_sha)) == program { return true }
+    }
+    false
+}
+
+// Two chains start with a non-unique draw. Only follow adjacent render
+// scopes within this frame, skipping synchronization.
+priv fn leading_filter(index: ProfileIndex, events: [view ProfileEvent], pos: u64, scene: (u64, u64),
+    uses: [view ShaderUse]) -> Option<str> {
+    let e = events[pos]
+    if e.op != "render" || e.draws != 1 || e.colors != 1 || e.samples != 1 || e.depth_format != 0 || e.resolve != 0 {
+        return .None
+    }
+    let hiz = e.format == 100 && e.w != 0 && e.h != 0 && e.w == scene.0 / 2 && e.h == scene.1 / 2
+    if !hiz && (e.format != 122 || !has_fragment(uses, .Downsample)) { return .None }
+    let half_masks = 0u64
+    for i in pos + 1..events.len() {
+        let next = events[i]
+        if next.op == "barrier" || next.op == "gap" { continue }
+        if next.op != "render" || next.draws != 1 || next.colors != 1 { break }
+        if !hiz {
+            if next.depth_format == 0 && has_fragment(profile_event_uses(index, next.event), .Bloom) { return .Some(BLOOM) }
+            break
+        }
+        // R12 writes half-size R32F. For an unfamiliar R13 module require
+        // the entire R8 pattern (main, two blurs, scene-size upsample).
+        if next.format != 9 { break }
+        if half_masks == 3 {
+            if next.w == scene.0 && next.h == scene.1 { return .Some(AO) }
+            break
+        }
+        if next.w != e.w || next.h != e.h || next.depth_format != 0 || next.samples != 1 || next.resolve != 0 { break }
+        if half_masks == 0 && has_fragment(profile_event_uses(index, next.event), .SaoMain) { return .Some(AO) }
+        half_masks += 1
+    }
+    .None
 }
 
 @derive(Copy)
@@ -987,6 +1070,18 @@ priv fn Programs.hotlists(mut programs: Programs, passes: Map<str, Map<str, f64>
     lists
 }
 
+// Record each identified module once, including shaders below the hotlist
+// cutoff. Preserve the observed SPIR-V digest on every pipeline and series.
+priv fn Programs.dxbc_sources(programs: Programs) -> Map<str, DxbcSource> {
+    let sources = Map.new<str, DxbcSource>()
+    for key in programs.series.keys_view() {
+        if dxbc_source(game_shader(key.stage, key.sha256)) is .Some(source) {
+            sources.insert_str_view(key.sha256, move source)
+        }
+    }
+    sources
+}
+
 priv fn Programs.add(mut programs: Programs, s: ShaderUse, scope: ProfileEvent, tag: view str, method: str, us: f64) {
     programs.record_stages(s, tag, method, us)
     // Attachment samples belong to the render scope. Keep distinct bindings
@@ -1092,11 +1187,24 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
     let ordinal = 0u64
     let previous = ""
     let barriers = 0u64
+    let ao_draws = Vec.new<AoDraw>()
     let measured = Map.new<u64, MeasuredDraw>()
-    for e in events {
+    for pos in 0..events.len() {
+        let e = events[pos]
         if stock && e.op == "render" { ordinal += 1 }
         let uses = profile_event_uses(index, e.event)
-        let tag = classify_pass_with_screen(e, uses, scene, screen, previous, ordinal)
+        let tag = leading_filter(index, events, pos, scene, uses) ??
+            classify_pass_with_screen(e, uses, scene, screen, previous, ordinal)
+        // The FX clone is discarded. Preserve the observed single-draw
+        // sequence and extents so the hotlist can be checked after teardown.
+        if tag == AO && e.op == "render" && e.draws == 1 && e.colors == 1 {
+            for s in uses {
+                if s.draws == 1 && s.fs_sha is .Some(sha) && is_hex64(sha) {
+                    ao_draws.push(AoDraw { event: e.event, width: e.w, height: e.h,
+                        format: e.format, samples: e.samples, fs_sha: sha.clone() })
+                }
+            }
+        }
         if tag != "Other" && tag != "Barriers" && tag != "Gaps" { previous = tag.clone() }
         barriers += e.barriers ?? (if e.op == "barrier" { 1 } else { 0 })
         if e.start_tick is .Some(tick) {
@@ -1110,7 +1218,7 @@ priv fn analyze_sample(index: ProfileIndex, events: [view ProfileEvent], frame: 
     let whole = 0.0
     for v in times.values_view() { whole += v }
     let non = whole - (times.lookup(MOTION) ?? 0.0) - (times.lookup(EFFECTS) ?? 0.0)
-    ProfileSample { frame, passes_us: move times, barriers, gpu_ms: whole / 1000.0,
+    ProfileSample { frame, passes_us: move times, ao_draws, barriers, gpu_ms: whole / 1000.0,
         non_r32_gpu_ms: std.num.max(0.0, non) / 1000.0 }
 }
 
@@ -1178,6 +1286,7 @@ pub fn analyze_profile(data: ProfileData, target: Option<SampleTarget> = .None) 
         passes.insert(BUCKETS[i].clone(), profile_stats(mut values, "us"))
     }
     let pass_hotlists = programs.hotlists(passes)
+    let dxbc_by_spirv = programs.dxbc_sources()
     let whole_frame = profile_stats(mut gpu, "ms")
     let non_r32 = profile_stats(mut non, "ms")
     let coverage = sample_coverage(data, index, first, count, valid, target)?
@@ -1185,7 +1294,7 @@ pub fn analyze_profile(data: ProfileData, target: Option<SampleTarget> = .None) 
     ProfileAnalysis {
         meta: data.meta.clone(), audit: data.audit.clone(), frames: count, per_frame: move samples,
         particle_coverage: move particles,
-        shaders: move programs.rows, passes, pass_hotlists, gpu_ms: whole_frame.lookup("mean_ms") ?? 0.0,
+        shaders: move programs.rows, dxbc_by_spirv, passes, pass_hotlists, gpu_ms: whole_frame.lookup("mean_ms") ?? 0.0,
         non_r32_gpu_ms: non_r32.lookup("mean_ms") ?? 0.0, whole_frame, non_r32,
         barriers_per_frame: barriers.to_f64() / count.to_f64(), missing,
         zero_residual_ticks: missing == .Some(0), valid, sample_shading_ok, sample_coverage: move coverage,

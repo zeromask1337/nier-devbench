@@ -26,6 +26,43 @@ test "FX controller parses existing plans and keeps the export directory on the 
     }
 }
 
+test "FX AO is limited to stock draw diagnostics and verified against both settings and plan" {
+    provide { std.sys.Host } {
+        let line = "fx sweep --build stock --locations flooded_city --profile-only --profile-draws --fx-ao on"
+        for bad in [line.replace("stock", "fx-msaa"), line.replace("--profile-only ", ""),
+                    line.replace("--profile-draws ", ""), line.replace("ao on", "ao yes")] {
+            assert (try fx_request(bad.split(" "))).is_err()
+        }
+        let (args, _, _) = fx_request(line.split(" "))?
+        let cmd = parse_command(args)?
+        assert (try benchmark_plan(cmd, Map.new(), RunnerPaths {})).is_err()
+        let paths = RunnerPaths { backend: .Fx }
+        let plan = benchmark_plan(cmd, Map.new(), paths)?
+        let workload = benchmark_workload(plan)?
+        let settings = FxAoSettings { original_aa: 0, original_ao: false, width: 2560, height: 1440, aa: 4, enabled: true }
+        let json = r#"{"backend":"fx-steamos","profile_only":true,"fps_comparable":false,"results":[],"fx_ao":"#
+        json.push(std.json.encode(settings))
+        json.push(r#","diagnostics":[{"build":"stock","profile":{"valid":true,"meta":{"profile_draws":true}}}]"#)
+        json.push(",\"phase_timing\":{\"plan\":$workload}}")
+        verify_fx_ao(std.json.Value.parse(json)?, .Some(cmd.clone()))?
+        assert (try verify_fx_ao(std.json.Value.parse(json)?, .None)).is_err()
+        for bad in [json.replace("\"enabled\":true", "\"enabled\":false"), json.replace("1440", "900"),
+                    json.replace("\"fx_ao\":true", "\"fx_ao\":false"), json.replace("fx-steamos", "linux-nvidia"),
+                    json.replace("stock", "fx-msaa"), json.replace("\"valid\":true", "\"valid\":false"),
+                    json.replace("\"original_aa\":0", "\"original_aa\":9"), json.replace("diagnostics", "absent")] {
+            let doc = std.json.Value.parse(bad)?
+            assert (try verify_fx_ao(doc, .Some(cmd.clone()))).is_err()
+        }
+        let (off_args, _, _) = fx_request(line.replace("ao on", "ao off").split(" "))?
+        let off = parse_command(off_args)?
+        let disabled = benchmark_plan(off, Map.new(), paths)?
+        assert disabled.fx_ao == .Some(false)
+        assert benchmark_workload(disabled)?.contains("\"fx_ao\":false")
+        let off_doc = json.replace("\"enabled\":true", "\"enabled\":false").replace("\"fx_ao\":true", "\"fx_ao\":false")
+        verify_fx_ao(std.json.Value.parse(off_doc)?, .Some(off))?
+    }
+}
+
 test "FX preflight hashes the entire bundle and rejects missing or redirected components" {
     provide { std.sys.Host, HostBridge } {
         let tmp = std.r#test.TempDir.new()?
@@ -84,7 +121,8 @@ priv fn fixture_cpu_status() -> str {
     w.finish()
 }
 
-priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { std.sys.Fs, HostBridge } fails { DevError } {
+priv fn fixture_fx_export(dir: str, cpu: bool = false, rt: Option<str> = .None, attach_rt: bool = true)
+    -> CommandRecord needs { std.sys.Fs, HostBridge } fails { DevError } {
     let argv = "fx sweep --build stock --locations flooded_city --capture".split(" ")
     if cpu { argv.append_move(["--profile-only", "--cpu-slices"]) }
     let guest_dir = "/home/steamos/fx-run.test/state/runs/sweep-1"
@@ -95,6 +133,9 @@ priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { 
         body = body.replace("\"results\":", "\"profile_only\":true,\"fps_comparable\":false,\"results\":[],\"diagnostics\":")
         body = "\"cpu_recording\":${fixture_cpu_status()},$body"
     }
+    if rt is .Some(snapshot) {
+        body = body.replace("\"cpu_recording\":{", "\"rt_sha256\":\"${text_digest(snapshot)}\",\"cpu_recording\":{\"rt_tracking\":true,")
+    }
     let summary = "${header[0..header.len() - 1]},$body"
     let telemetry = text_digest(FX_TEST_OBSERVATIONS)
     let guest = CommandRecord { identity: backend_platform(.Fx), argv: argv.slice(1, argv.len()), cwd: "/home/steamos",
@@ -102,6 +143,7 @@ priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { 
         output_sha256: text_digest(output), host_telemetry: .Some(FX_TELEMETRY) }
     let csv = "$CPU_HEADER$CPU_SLICE_SUFFIX\n1,10,5,50,45,1,1,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,2,3,4,5,6,7,8,9,10,11,12,13\n"
     if cpu { guest.artifacts.insert("$guest_dir/cpu.csv", text_digest(csv)) }
+    if rt is .Some(snapshot) && attach_rt { guest.artifacts.insert("$guest_dir/rt.json", text_digest(snapshot)) }
     guest.artifacts.insert(output.clone(), text_digest(summary))
     guest.artifacts.insert("$guest_dir/frame.png", text_digest("PNG"))
     guest.artifacts.insert(FX_TELEMETRY.clone(), telemetry.clone())
@@ -119,6 +161,10 @@ priv fn fixture_fx_export(dir: str, cpu: bool = false) -> CommandRecord needs { 
     if cpu {
         fixture_file("$dir/result/cpu.csv", csv)?
         record_artifact(mut record, "$dir/result/cpu.csv")?
+    }
+    if rt is .Some(snapshot) && attach_rt {
+        fixture_file("$dir/result/rt.json", snapshot)?
+        record_artifact(mut record, "$dir/result/rt.json")?
     }
     for (name, value) in [("vm.json", std.json.encode(vm)), ("guest/$id.json", json), ("guest/$id.out", output),
         ("host-telemetry.json", FX_TEST_OBSERVATIONS), ("result/summary.json", summary), ("result/frame.png", "PNG")] {

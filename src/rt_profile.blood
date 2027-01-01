@@ -1,0 +1,223 @@
+namespace devbench
+
+// Legacy companions omit the flag. Never attach a stale file merely because
+// a profiler directory happens to contain one.
+priv fn rt_tracking(status: std.json.Value) -> bool fails { DevError } {
+    let .Some(on) = status.get_view("rt_tracking") else { return false }
+    on.as_bool() ?? fail runtime_err("Invalid RT tracker status")
+}
+
+priv fn rt_number(doc: std.json.Value, key: str) -> u64 fails { DevError } {
+    (doc.get_view(key) ?? fail value_err("Missing RT field $key")).as_u64() ?? fail value_err("Invalid RT field $key")
+}
+
+// Zero is the internal sentinel for an unsupported layout. The file must
+// represent it with a pair of nulls.
+priv fn rt_size(row: std.json.Value, bytes: str, mib: str) -> u64 fails { DevError } {
+    let bad = value_err("Invalid RT size")
+    let size = row.get_view(bytes) ?? fail bad
+    let units = row.get_view(mib) ?? fail bad
+    if size.is_null() && units.is_null() { return 0 }
+    let n = size.as_u64() ?? fail bad
+    if n == 0 || units.as_f64() != .Some(n.to_f64() / 1048576.0) { fail bad }
+    n
+}
+
+priv fn validate_rt_pairs(rows: std.json.Value, count: u64, created: u64, dropped: u64) fails { DevError } {
+    let bad = value_err("Invalid RT primary or resolve pair")
+    if count > created || created - count > count { fail bad }
+    let id = 0u64
+    let i = 0u64
+    while i < rows.len() {
+        let row = rows.at_view(i) ?? fail bad
+        id += 1
+        if rt_number(row, "target_id")? != id || (row.get_view("kind") ?? fail bad).as_str() != .Some("primary") { fail bad }
+        let size = rt_size(row, "logical_bytes", "logical_mib")?
+        let expected = rt_size(row, "target_logical_bytes", "target_logical_mib")?
+        i += 1
+        // The fixed table can end between a primary and its resolve.
+        if i == rows.len() && dropped != 0 { break }
+        if rows.at_view(i) is .Some(next) && (next.get_view("kind") ?? fail bad).as_str() == .Some("resolve") {
+            if rt_number(next, "target_id")? != id { fail bad }
+            let extra = rt_size(next, "logical_bytes", "logical_mib")?
+            if size > std.u64.MAX - extra { fail bad }
+            size = if size == 0 || extra == 0 { 0u64 } else { size + extra }
+            i += 1
+        }
+        if expected != size { fail bad }
+    }
+    if id > count || count - id > dropped { fail bad }
+}
+
+priv fn rt_ref_range(doc: std.json.Value, samples: u64) -> [u64; 4] fails { DevError } {
+    let bad = value_err("Invalid depth-copy COM return range")
+    if samples == 0 {
+        if !doc.is_null() { fail bad }
+        return [0u64; 4]
+    }
+    let first = rt_number(doc, "first")?
+    let last = rt_number(doc, "last")?
+    let low = rt_number(doc, "min")?
+    let high = rt_number(doc, "max")?
+    if high > std.u32.MAX.to_u64() || low > first || first > high || low > last || last > high ||
+        (samples == 1 && first != last) || (samples <= 2 && (low != std.num.min(first, last) ||
+        high != std.num.max(first, last))) { fail bad }
+    [first, last, low, high]
+}
+
+priv fn validate_rt_refs(role: std.json.Value, nonnull: u64, stride: u64 = 64) fails { DevError } {
+    let bad = value_err("Invalid depth-copy COM observations")
+    let scheduled = if nonnull == 0 { 0u64 } else { 1 + (nonnull - 1) / stride }
+    let pending = rt_number(role, "pending")?
+    if pending > scheduled || (stride == 1 && pending > 1) { fail bad }
+    let _ = validate_rt_probes(role, scheduled - pending)?
+}
+
+priv fn validate_rt_probes(role: std.json.Value, count: u64) -> [u64; 4] fails { DevError } {
+    let bad = value_err("Invalid depth-copy COM observations")
+    let samples = rt_number(role, "samples")?
+    let skipped = rt_number(role, "skipped")?
+    let inconsistent = rt_number(role, "inconsistent_pairs")?
+    if samples > count || skipped != count - samples || inconsistent > samples { fail bad }
+    let added = rt_ref_range(role.get_view("add_ref") ?? fail bad, samples)?
+    let released = rt_ref_range(role.get_view("release") ?? fail bad, samples)?
+    if samples == 0 { return released }
+    // The first and last values are paired. The extrema may be from
+    // different calls, but must also differ by one if all pairs matched.
+    let endpoints = std.num.min(samples, 2u64)
+    let mismatches = 0u64
+    for i in 0..endpoints {
+        if added[i] != released[i] + 1 { mismatches += 1 }
+    }
+    if inconsistent < mismatches || inconsistent - mismatches > samples - endpoints ||
+        (inconsistent == 0 && (added[2] != released[2] + 1 || added[3] != released[3] + 1)) { fail bad }
+    released
+}
+
+// Validate counts independently of the companion, including bounded losses.
+// Keep the original JSON bytes for both the summary and receipt digests.
+priv fn validate_rt_snapshot(text: str) fails { DevError } {
+    let doc = std.json.Value.parse(text) catch { e => fail json_to_dev(e) }
+    let bad = value_err("Invalid RT creation snapshot")
+    let schema = rt_number(doc, "schema")?
+    if (schema < 1 || schema > 3) || rt_number(doc, "setup_success")? > rt_number(doc, "setup_calls")? ||
+        (doc.get_view("scope") ?? fail bad).as_str() != .Some("successful_factories_since_install") { fail bad }
+    let totals = doc.get_view("totals") ?? fail bad
+    for key in ["targets", "dds"] {
+        let rows = doc.get_view(key) ?? fail bad
+        let stats = totals.get_view(key) ?? fail bad
+        let created = rt_number(stats, "created")?
+        let dropped = rt_number(stats, "detail_dropped")?
+        let unknown = rt_number(stats, "unknown_sizes")?
+        let _ = rt_number(stats, "factory_failures")?
+        if !rows.is_array() || rows.len() > 1024 || dropped > created || unknown > created { fail bad }
+        if key == "targets" { validate_rt_pairs(rows, rt_number(doc, "target_count")?, created, dropped)? }
+        let remaining = created - dropped
+        let missing = 0u64
+        let bytes = 0u64
+        let overflow = (stats.get_view("overflow") ?? fail bad).as_bool() ?? fail bad
+        for i in 0..rows.len() {
+            let row = rows.at_view(i) ?? fail bad
+            let count = if key == "dds" { rt_number(row, "count")? } else { 1u64 }
+            if count == 0 || count > remaining { fail bad }
+            remaining -= count
+            for field in ["dimension", "width", "height", "depth", "dxgi_format", "mip_levels", "sample_count", "array_size",
+                          "sample_quality", "usage", "bind_flags", "cpu_access_flags", "misc_flags"] {
+                let _ = rt_number(row, field)?
+            }
+            let n = rt_size(row, "logical_bytes", "logical_mib")?
+            if n == 0 { missing += count }
+            else if !overflow {
+                if n > (std.u64.MAX - bytes) / count { fail bad }
+                bytes += n * count
+            }
+        }
+        if remaining != 0 || missing > unknown || unknown - missing > dropped { fail bad }
+        let total = stats.get_view("known_logical_bytes") ?? fail bad
+        let mib = stats.get_view("known_logical_mib") ?? fail bad
+        if overflow {
+            if !total.is_null() || !mib.is_null() { fail bad }
+        } else {
+            let known = total.as_u64() ?? fail bad
+            if bytes > known || (dropped == 0 && bytes != known) || mib.as_f64() != .Some(known.to_f64() / 1048576.0) { fail bad }
+        }
+    }
+    let depth = doc.get_view("depth_copy") ?? fail bad
+    let calls = rt_number(depth, "copy_calls")?
+    let src = rt_number(depth, "nonnull_source")?
+    let dst = rt_number(depth, "nonnull_destination")?
+    if calls > std.u64.MAX / 2 || src > calls || dst > calls || rt_number(depth, "same_resource")? > std.num.min(src, dst) ||
+        rt_number(depth, "inferred_get_resource_calls")? != 2 * calls ||
+        rt_number(depth, "inferred_unreleased_in_function")? != src + dst ||
+        rt_number(depth, "static_release_calls_in_function")? != 0 ||
+        !(depth.get_view("net_leak") ?? fail bad).is_null() { fail bad }
+    let refs = depth.get_view("observed_refcounts") ?? fail bad
+    if schema < 3 && depth.get_view("object_lifetimes").is_some() { fail bad }
+    if schema == 1 {
+        if !refs.is_null() { fail bad }
+    } else {
+        let stride = if schema == 2 { 64u64 } else { 1u64 }
+        if rt_number(refs, "stride")? != stride ||
+            (refs.get_view("scope") ?? fail bad).as_str() != .Some("per_role_diagnostic_returns") { fail bad }
+        validate_rt_refs(refs.get_view("source") ?? fail bad, src, stride)?
+        validate_rt_refs(refs.get_view("destination") ?? fail bad, dst, stride)?
+        if schema == 2 {
+            if !(refs.get_view("same_object_across_samples") ?? fail bad).is_null() { fail bad }
+        } else {
+            if refs.get_view("same_object_across_samples").is_some() { fail bad }
+            validate_rt_lifetimes(depth, refs, calls, src, dst)?
+        }
+    }
+}
+
+priv fn read_rt_snapshot(file: str) -> str needs { std.sys.Fs } fails { DevError } {
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) catch { e => fail io_to_dev(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { e => fail io_to_dev(e) }
+    if size == 0 || size > 2 * 1024 * 1024 { fail value_err("Empty or oversized rt.json") }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, size) catch { e => fail io_to_dev(e) }
+    let text = std.text.from_utf8(bytes) ?? fail value_err("Invalid UTF-8 rt.json")
+    validate_rt_snapshot(text)?
+    text
+}
+
+priv fn collect_rt_snapshot(source: str, dir: str, status: std.json.Value) -> Option<str>
+    needs { std.sys.Fs } fails { DevError } {
+    if !rt_tracking(status)? { return .None }
+    let text = read_rt_snapshot("$source/rt.json")?
+    let fd = std.sys.Fs.open("$dir/rt.json", .CreateNew) catch { e => fail io_to_dev(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) catch { e => fail io_to_dev(e) }
+    .Some(text_digest(text))
+}
+
+priv fn rt_digest(doc: std.json.Value) -> Option<str> fails { DevError } {
+    let bad = runtime_err("Missing or unexpected RT sweep evidence")
+    let field = doc.get_view("rt_sha256")
+    if !rt_tracking(doc.get_view("cpu_recording") ?? fail bad)? {
+        if field.is_some() { fail bad }
+        return .None
+    }
+    let digest = (field ?? fail bad).as_str() ?? fail bad
+    if !is_hex64(digest) { fail bad }
+    .Some(digest.clone())
+}
+
+priv fn verify_rt_sweep(doc: std.json.Value, dir: str, artifact: Option<str>) needs { std.sys.Fs } fails { DevError } {
+    let digest = rt_digest(doc)?
+    if digest != artifact { fail runtime_err("Unbound RT sweep evidence") }
+    if digest is .Some(expected) && text_digest(read_rt_snapshot("$dir/rt.json")?) != expected {
+        fail runtime_err("Changed rt.json")
+    }
+}
+
+priv fn record_rt_sweep(mut record: CommandRecord, output: str, dir: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let json = profile_text(output)?
+    let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
+    if rt_digest(doc)? is .Some(expected) {
+        let file = "$dir/rt.json"
+        if text_digest(read_rt_snapshot(file)?) != expected { fail runtime_err("Changed rt.json before recording") }
+        record.artifacts.insert(host_realpath(file)?, expected.clone())
+    }
+}

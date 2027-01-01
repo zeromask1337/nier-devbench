@@ -80,7 +80,7 @@ test "guest staging preserves unrelated menu settings and rejects redirected sav
         let save = "$root/prefix/$SAVE_REL"
         fixture_file("$save/SlotData_0.dat", "slot")?
         fixture_file("$save/GameData.dat", "different")?
-        fx_saves(root)?
+        assert fx_saves(root)?.is_none()
         assert std.sys.Fs.read_text("$save/GameData.dat")? == "different"
         std.sys.Fs.rename(save, "$root/original")?
         host_symlink("$root/original", save)?
@@ -95,6 +95,54 @@ test "guest staging preserves unrelated menu settings and rejects redirected sav
         assert stage_record("fx-msaa", paths)? != before
         assert resolve_build("fx-msaa", paths)? == .Some("$root/NVR/arm64/build")
         assert (try resolve_build("live-v31", paths)).is_err()
+    }
+}
+
+test "FX AO changes only the graphics fields in a validated, private prefix" {
+    provide { std.sys.Host, HostBridge } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let save = "$root/prefix/$SAVE_REL"
+        let system = "$save/SystemData.dat"
+        let menu = "$save/GameData.dat"
+        fixture_file("$save/SlotData_0.dat", "slot")?
+        let bytes = Vec.filled<u8>(72, 0)
+        bytes[1] = 9
+        bytes[50] = 1
+        bytes[68] = 3
+        std.sys.Fs.write(system, bytes)?
+        assert (try fx_saves(root, .Some(true))).is_err()
+        std.sys.Fs.write(menu, Vec.filled<u8>(1128, 8))?
+        assert (try fx_saves(root, .Some(true))).is_err()
+        bytes[50] = 0
+        bytes[0x20] = 5
+        std.sys.Fs.write(system, bytes)?
+        assert (try fx_saves(root, .Some(true))).is_err()
+        bytes[0x20] = 0
+        std.sys.Fs.write("$root/source", bytes)?
+        std.sys.Fs.remove(system)?
+        host_symlink("$root/source", system)?
+        assert (try fx_saves(root, .Some(true))).is_err()
+        std.sys.Fs.remove(system)?
+        host_link("$root/source", system)?
+        let expected = bytes.clone()
+        for enabled in [true, false] {
+            let .Some(s) = fx_saves(root, .Some(enabled))? else { fail value_err("Missing AO") }
+            assert s.original_ao != enabled && s.enabled == enabled
+            assert s.width == 2560 && s.height == 1440 && s.aa == 4
+            expected[9] = 10
+            expected[12] = 160
+            expected[13] = 5
+            expected[0x20] = 4
+            expected[0x30] = if enabled { 1 } else { 0 }
+            assert std.sys.Fs.read(system)? == expected
+            assert std.sys.Fs.read("$root/source")? == bytes
+        }
+        assert std.sys.Fs.read_text("$save/SlotData_0.dat")? == "slot"
+        assert std.sys.Fs.read(menu)? == Vec.filled<u8>(1128, 8)
+        fixture_file(system, "short")?
+        assert (try fx_saves(root, .Some(true))).is_err()
     }
 }
 

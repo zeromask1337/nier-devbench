@@ -59,11 +59,12 @@ struct Request {
     float yaw;
     uint32_t lock, hasFov;
     Path path;
+    uint32_t freezeEnemies;
 };
 static_assert(sizeof(size_t) == 8 && sizeof(Vec3) == 12 && sizeof(Pose) == 40);
 static_assert(sizeof(Path) == 80 && offsetof(Path, duration) == 48);
 static_assert(sizeof(Script) == 96 && sizeof(ArrivalGate) == 16);
-static_assert(sizeof(Field) == 40 && sizeof(Request) == 136 && offsetof(Request, path) == 56);
+static_assert(sizeof(Field) == 40 && sizeof(Request) == 144 && offsetof(Request, path) == 56);
 
 // Each field needs at least five bytes (two quotes, colon, value and
 // separator). The 8192-byte socket limit includes the mandatory newline.
@@ -90,6 +91,8 @@ struct StateSnapshot {
     Vec3 position{}, velocity{};
     float yaw = 0;
     uint32_t width = 0, height = 0, activeWidth = 0, activeHeight = 0, aa = 0, activeAA = 0, smaa = 0;
+    int64_t holdSince = 0;
+    uint64_t holdBlocked = 0, holdTicks = 0;
 };
 
 struct Response {
@@ -101,8 +104,8 @@ struct Response {
 };
 struct Message { std::uint64_t used; uint8_t data[lineCapacity]; };
 static_assert(sizeof(CameraState) == 72 && offsetof(CameraState, commits) == 56);
-static_assert(sizeof(StateSnapshot) == 160 && offsetof(StateSnapshot, position) == 100);
-static_assert(sizeof(Response) == 336 && offsetof(Response, script) == 240);
+static_assert(sizeof(StateSnapshot) == 184 && offsetof(StateSnapshot, position) == 100);
+static_assert(sizeof(Response) == 360 && offsetof(Response, script) == 264);
 static_assert(sizeof(Message) == 8200);
 
 extern "C" {

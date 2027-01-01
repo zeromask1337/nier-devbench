@@ -1,0 +1,467 @@
+namespace devbench
+
+// Live capture is a diagnostic. Replay measures the renderer on a fixed
+// stream of commands. It has no player, enemy or simulation observations.
+priv fn frame_key(location: str, motion: str) -> str fails { DevError } {
+    let key = "${location}_$motion"
+    if key.len() >= 128 || location.is_empty() || (motion != "still" && motion != "orbit360") {
+        fail value_err("Expected a still or orbit360 frame")
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(is_ascii_alnum(b) || b == '_' || b == '-') { fail value_err("Invalid frame key") }
+    }
+    key
+}
+
+priv fn validate_frame_plan(plan: BenchmarkPlan, timing: TimingArgs, backend: Backend) fails { DevError } {
+    if backend != .Nvidia || timing.capture_once || plan.cpu_slices || plan.proton_amd_contrib {
+        fail value_err("Use separate native Linux NVIDIA runs for frame diagnostics")
+    }
+    if plan.warmup > 120.0 { fail value_err("Frame diagnostic warmup may last at most 120 seconds") }
+    for options in plan.arm_options { native_frame_options(options)? }
+    if plan.record_frames {
+        if plan.command != "sweep" || !plan.profile_only || plan.replay_frames.is_some() {
+            fail value_err("--record-frames requires a diagnostic sweep --profile-only")
+        }
+    } else {
+        if !is_hex64(plan.replay_frames ?? "") || plan.profile_only || timing.strict_scene || timing.hold_enemies {
+            fail value_err("Frame playback requires a recording receipt and separate renderer timing windows")
+        }
+        if plan.seconds > 120.0 { fail value_err("Frame replay windows may last at most 120 seconds") }
+    }
+    let keys = Set.new<str>()
+    for id in plan.locations {
+        for mode in plan.motions {
+            if !keys.insert(frame_key(id, mode)?) { fail value_err("Duplicate frame view") }
+        }
+    }
+}
+
+priv fn frame_recording(id: str, paths: RunnerPaths) -> CommandRecord
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let r = load_record(id, "sweep", paths)?
+    let cmd = parse_command(r.argv) catch { _ => fail value_err("Invalid recording command") }
+    if cmd is .Sweep { timing, profile_only, .. } && timing.record_frames && profile_only && timing.replay_frames.is_none() {
+        if r.stages.len() != 1 || r.stages[0].evidence.is_empty() || r.stages[0] != stage_record(r.stages[0].name, paths)? {
+            fail value_err("Missing or changed recording stage")
+        }
+        return r
+    }
+    fail value_err("Expected a recorded D3D11 sweep")
+}
+
+priv fn frame_directory(plan: BenchmarkPlan, paths: RunnerPaths) -> str
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if !plan.out.starts_with("${paths.state_root}/") || !safe_absolute(plan.out)? || host_stat(plan.out)?.exists != 0 {
+        fail value_err("Use a fresh private output directory under the DevBench state directory")
+    }
+    let dir = plan.out.clone()
+    if plan.replay_frames is .Some(id) {
+        let recording = frame_recording(id, paths)?
+        let root: Option<str> = .None
+        for path in recording.artifacts.keys_view() {
+            if path.ends_with("/summary.json") {
+                if root.is_some() { fail value_err("Ambiguous frame directory") }
+                root = .Some(std.path.parent(path) ?? fail value_err("Missing recording directory"))
+            }
+        }
+        dir = root ?? fail value_err("Missing recorded sweep")
+        for location in plan.locations {
+            for mode in plan.motions {
+                let key = frame_key(location, mode)?
+                if !recording.artifacts.contains_str("$dir/$key.ndb") ||
+                    !recording.artifacts.contains_str("$dir/$key.reference.png") { fail value_err("No verified frame for $key") }
+            }
+        }
+    }
+    if !dir.starts_with("${paths.state_root}/") || !safe_absolute(dir)? {
+        fail value_err("Frame directory must be a private absolute path under the DevBench state directory")
+    }
+    dir
+}
+
+priv fn check_frame_error(prof: str) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let error = "$prof/frame.fail"
+    if host_stat(error)?.is_file != 0 { fail runtime_err("Frame diagnostic failed: ${profile_text(error)?}") }
+}
+
+// A playback launch has no companion handshake. Do not snapshot the
+// session cgroup until the game has created its D3D11 device.
+priv fn await_frame_proxy(session: SessionInfo, mode: str)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let path = "${session.prof_dir}/frame.ready"
+    let start = std.sys.Clock.now()
+    let unit = scope_name(session.id, "game")?
+    let next = start + 3000000000
+    loop {
+        check_frame_error(session.prof_dir)?
+        let now = std.sys.Clock.now()
+        if now >= next {
+            if scope_members(unit)?.is_empty() { fail runtime_err("Game exited before frame proxy handshake") }
+            next = now + 1000000000
+        }
+        if host_stat(path)?.is_file != 0 {
+            if profile_text(path)? != mode { fail runtime_err("Wrong frame diagnostic mode") }
+            return
+        }
+        if std.sys.Clock.now() - start > 90000000000 { fail timeout_err("No frame proxy handshake at $path") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn check_frame_process(prof: str, unit: str, game: Option<u64>) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    check_frame_error(prof)?
+    if !is_pid_owned(game ?? 0, unit) { fail runtime_err("Game exited during frame diagnostic") }
+}
+
+priv fn request_frame(prof: str, key: str, session: str, game: Option<u64>)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let unit = scope_name(session, "game")?
+    check_frame_process(prof, unit, game)?
+    if host_stat("$prof/frame.request")?.exists != 0 { fail runtime_err("Frame request still pending") }
+    let done = "$prof/frame.done"
+    if host_stat(done)?.exists != 0 { profiler_unlink(done)? }
+    std.sys.Fs.write_atomic("$prof/frame.request", key) catch { e => fail io_to_dev(e) }
+    let start = std.sys.Clock.now()
+    let next = start + 1000000000
+    loop {
+        check_frame_error(prof)?
+        let now = std.sys.Clock.now()
+        if now >= next {
+            check_frame_process(prof, unit, game)?
+            next = now + 1000000000
+        }
+        if host_stat(done)?.is_file != 0 {
+            if profile_text(done)? != key { fail runtime_err("Mismatched frame completion") }
+            profiler_unlink(done)?
+            return
+        }
+        if std.sys.Clock.now() - start > 120000000000 { fail timeout_err("No frame $key in $prof") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn measure_playback(ctl: ProfilerControl, seconds: f64, mut phases: PhaseTiming, unit: str, game: Option<u64>) -> Measurement
+    needs { std.sys.Fs, std.sys.Clock, HostBridge } fails { DevError } {
+    let start = std.sys.Clock.now().to_i64()
+    let until = start + (seconds * 1.0e9).to_i64()
+    loop {
+        let left = until - std.sys.Clock.now().to_i64()
+        if left <= 0 { break }
+        std.sys.Clock.sleep(std.time.nanos(if left > 1000000000 { 1000000000u64 } else { left.to_u64() }))
+        check_frame_process(ctl.prof_dir, unit, game)?
+    }
+    let end = std.sys.Clock.now().to_i64()
+    phases.record("sample", start.to_u64(), end.to_u64())
+    loop {
+        let now = std.sys.Clock.now().to_i64()
+        let rows = tail_frames(ctl.prof_dir, start, now)?
+        if !rows.is_empty() && rows[rows.len() - 1].mono_ns > end { return measurement(rows, start, end)? }
+        if now - end >= 3000000000 { fail timeout_err("No complete presentation log for frame replay") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+// Fixed playback has no simulation timeline to advance between attempts.
+// If an unrelated GPU client appears briefly, discard the entire window.
+// Require three clean full probes before trying the same input again.
+// Compilers, clock failures, persistent load and missing probes fail closed.
+priv fn frame_interference(a: GateAttempt) -> bool {
+    if a.ok || a.retryable != .Some(false) { return false }
+    if !a.pre.ok { return a.pre.reasons == ["competitors"] }
+    let .Some(end) = a.post else { return false }
+    if !end.ok && end.reasons != ["competitors"] { return false }
+    let seen = !end.ok
+    for sample in a.samples {
+        if sample.ok { continue }
+        if sample.reasons != ["competitors"] { return false }
+        seen = true
+    }
+    seen
+}
+
+priv fn wait_clean_frame(mut a: GateAttempt) -> bool needs { std.sys.Clock, GpuProbe } fails { DevError } {
+    if !frame_interference(a) { return false }
+    for _ in 0..3 {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let probe = GpuProbe.sample(true)?
+        let ok = probe.ok
+        a.recovery.push(move probe)
+        if !ok { return false }
+    }
+    true
+}
+
+priv enum FrameStep { Timing(Measurement), Profile(str) }
+
+priv fn playback_window(gate: TimingReservation, mut phases: PhaseTiming, ctl: ProfilerControl,
+    tag: str, plan: BenchmarkPlan, profile: bool, unit: str, game: Option<u64>) -> GateWindow<FrameStep>
+    needs { std.sys.Clock, std.sys.Fs, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    let role = if profile { "profile_attempt" } else { "sample_attempt" }
+    let attempts = Vec.new<GateAttempt>()
+    let restarts = 0u64
+    loop {
+        let w = gate.run_window(mut phases, role, tag, plan.out) { mut trace =>
+            check_frame_process(ctl.prof_dir, unit, game)?
+            std.sys.Fs.write_atomic("${ctl.prof_dir}/frame.heartbeat", tag) catch { e => fail io_to_dev(e) }
+            if profile {
+                let path = trace.during("profile") { => ctl.trigger_profile(tag, BURST_FRAMES, 30.0, plan.profile_draws)? }?
+                FrameStep.Profile(path)
+            } else { FrameStep.Timing(measure_playback(ctl, plan.seconds, mut trace, unit, game)?) }
+        }?
+        attempts.append_move(move w.attempts)
+        if w.ok || restarts >= 2 {
+            return GateWindow { ok: w.ok, result: move w.result, attempts }
+        }
+        let last = attempts.len() - 1
+        let quiet = phases.during("frame_idle_check", tag) { => wait_clean_frame(mut attempts[last])? }?
+        if !quiet { return GateWindow { ok: false, result: .None, attempts } }
+        restarts += 1
+    }
+}
+
+@derive(std.Json)
+priv struct FrameFidelity {
+    pixels_gt_2: u64
+    pixels_gt_8: u64
+    max_delta: u8
+}
+
+// Keep raw counts, without imposing a verdict on intentional shader changes.
+// This uses the very same RGB metric as diff and runs outside all GPU windows.
+priv fn frame_fidelity(reference: str, capture: str) -> FrameFidelity needs { std.sys.Fs } fails { DevError } {
+    let a = visual_load(reference)?
+    let b = visual_load(capture)?
+    let metrics = comparison_for(a, "Game", "Replay")
+    if !metrics.resolution_ok || a.w != b.w || a.h != b.h { fail value_err("Expected two native frame images") }
+    let peak = Vec.new<u8>()
+    let heat = Vec.new<u8>()
+    let (gt2, gt8) = visual_delta(a.pixels, b.pixels, mut peak, mut heat, mut metrics)
+    FrameFidelity { pixels_gt_2: gt2, pixels_gt_8: gt8, max_delta: metrics.max_delta }
+}
+
+priv fn play_frames(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan, gate: TimingReservation, mut summary: RunSummary)
+    needs { std.sys.Fs, std.sys.Clock, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    let ctl = ProfilerControl.new(session.prof_dir)?
+    let unit = scope_name(session.id, "game")?
+    let game = find_game_pid(session)
+    let index = summary.integrity.len()
+    let prefix = if index < 10 { "0$index" } else { "$index" }
+    let warmup = plan.warmup > 0.0
+    for location in plan.locations {
+        for mode in plan.motions {
+            let key = frame_key(location, mode)?
+            let tag = "${prefix}_$key"
+            summary.phase_timing.checkpoint(plan.out, "load $tag")?
+            summary.phase_timing.during("load_frame", tag) { => request_frame(ctl.prof_dir, key, session.id, game)? }?
+            if warmup {
+                let info = summary.phase_timing.during("warmup", tag) { => warmup_gpu(plan.warmup)? }?
+                summary.warmup.push(move info)
+                warmup = false
+            }
+            let window = playback_window(gate, mut summary.phase_timing, ctl, tag, plan, false, unit, game)?
+            if !window.ok { fail gate_failure(window, ctl.prof_dir, tag) }
+            let .Some(.Timing(stats)) = move window.result else { fail runtime_err("Missing renderer window $tag") }
+            summary.gpu_guard.push(GateEvidence { tag: .Some(tag.clone()), attempts: move window.attempts })
+            let row = BenchmarkRow { backend: summary.identity.backend.clone(), stats, location: location.clone(),
+                motion: mode.clone(), tag: tag.clone(), build: session.build.clone(), session: session.id.clone(), arm: arm.clone() }
+            if plan.profile {
+                let burst = playback_window(gate, mut summary.phase_timing, ctl, tag, plan, true, unit, game)?
+                if !burst.ok { fail gate_failure(burst, ctl.prof_dir, tag, true) }
+                let .Some(.Profile(path)) = move burst.result else { fail runtime_err("Missing frame profile") }
+                row.profile = .Some(summary.phase_timing.during("profile_analysis", tag) { => read_live_profile(path, tag, plan)? }?)
+                summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
+            }
+            if plan.capture {
+                let name = "$tag.png"
+                summary.phase_timing.checkpoint(plan.out, "capture $tag")?
+                summary.phase_timing.during("capture", tag) { => capture_png(ctl, std.path.join(plan.out, name))? }?
+                row.frame_reference = .Some(summary.phase_timing.during("frame_diff", tag) { =>
+                    frame_fidelity("${plan.frame_dir}/$key.reference.png", std.path.join(plan.out, name))?
+                }?)
+                row.capture = .Some(name)
+            }
+            check_frame_process(ctl.prof_dir, unit, game)?
+            summary.results.push(move row)
+        }
+    }
+}
+
+// These are historical fingerprints. A later installation of the tool
+// need not contain the same binaries to verify an archived recording.
+priv fn frame_tools(project: str, record: bool) -> Map<str, str> needs { std.sys.Fs } fails { DevError } {
+    let tools = Map.new<str, str>()
+    let dir = "$project/replay/build"
+    tools.insert("d3d11.dll", digest_file("$dir/d3d11.dll")?)
+    if record { tools.insert("dxgi.dll", digest_file("$dir/dxgi.dll")?) }
+    tools
+}
+
+priv fn archive_frame_tools(mut command: CommandRecord, paths: RunnerPaths, recording: bool)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let dir = state_dir(paths.state_root, ["frame-tools"])?
+    command.frame_tools = frame_tools(paths.project, recording)?
+    for name in command.frame_tools.keys_view() {
+        let hash = command.frame_tools.get(name) ?? fail value_err("Missing frame fingerprint")
+        let path = "$dir/$hash.dll"
+        if host_stat(path)?.exists == 0 {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("${paths.project}/replay/build/$name", 64 * 1024 * 1024) catch { e => fail io_to_dev(e) }
+            std.sys.Fs.write_atomic(path, bytes) catch { e => fail io_to_dev(e) }
+        }
+        if !safe_absolute(path)? || digest_file(path)? != hash { fail runtime_err("Changed frame proxy $name") }
+        command.artifacts.insert(path, hash)
+    }
+    command.frame_tools_archived = .Some(true)
+}
+
+priv fn frame_arguments(command: CommandRecord) -> bool {
+    command.argv.contains("--record-frames") || command.argv.contains("--replay-frames") ||
+        command.argv.find_index { arg => arg.starts_with("--replay-frames=") }.is_some()
+}
+
+priv fn check_frame_summary(doc: std.json.Value, command: CommandRecord, file: str, paths: RunnerPaths)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let mode = (doc.get("phase_timing") ?? .Null).get("plan") ?? .Null
+    let bad = value_err("Inconsistent D3D11 frame evidence")
+    let capture = report_field(mode, "record_frames").as_bool() ?? false
+    let replay = report_get(mode, "replay_frames", "")
+    let recording = comparison_recording(doc)?
+    let streams = Set.new<str>()
+    for path in command.artifacts.keys_view() {
+        if path.ends_with(".ndb") { let _ = streams.insert(path.clone()) }
+    }
+    let has_request = frame_arguments(command)
+    if !has_request && !capture && replay.is_empty() && recording.is_empty() && streams.is_empty() &&
+        command.frame_tools.is_empty() && command.frame_tools_archived.is_none() && doc.get_view("recorded_frames").is_none() { return }
+    let cmd = parse_command(command.argv) catch { _ => fail bad }
+    let images = cmd is .Sweep { capture: true, .. } || cmd is .Abba { capture: true, .. }
+    let (requested, id, only) = match cmd {
+        .Sweep { timing, profile_only, .. } => (timing.record_frames, timing.replay_frames ?? "", profile_only),
+        .Abba { timing, .. } => (timing.record_frames, timing.replay_frames ?? "", false),
+        _ => fail bad,
+    }
+    if command.identity.backend != "linux-nvidia" || capture != requested || capture != only ||
+        replay != recording || replay != id || capture != replay.is_empty() ||
+        streams.is_empty() { fail bad }
+    if !command.frame_tools.is_empty() {
+        if command.frame_tools.len() != (if capture { 2u64 } else { 1u64 }) ||
+            !is_hex64(command.frame_tools.get("d3d11.dll") ?? "") ||
+            (capture && !is_hex64(command.frame_tools.get("dxgi.dll") ?? "")) { fail bad }
+    }
+    if command.frame_tools_archived is .Some(archived) {
+        if !archived || command.frame_tools.is_empty() { fail bad }
+        for name in command.frame_tools.keys_view() {
+            let hash = command.frame_tools.get(name) ?? fail bad
+            if command.artifacts.get_view("${paths.state_root}/frame-tools/$hash.dll") != .Some(hash) { fail bad }
+        }
+    }
+    let sessions = Set.new<str>()
+    let rows = doc.get_view(if capture { "diagnostics" } else { "results" }) ?? fail bad
+    let hosts = report_field(doc, "engine_host")
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail bad
+        let session = report_get(row, "session", "")
+        if session.is_empty() { fail bad }
+        if sessions.insert(session.clone()) {
+            check_frame_session(report_get(row, "build", ""), hosts.get_view(session), paths)?
+        }
+    }
+    let parent = std.path.parent(file) ?? fail bad
+    if capture {
+        let keys = doc.get_view("recorded_frames") ?? fail bad
+        if keys.len() != rows.len() || rows.len() != streams.len() ||
+            report_field(doc, "profile_only").as_bool() != .Some(true) ||
+            report_field(doc, "fps_comparable").as_bool() != .Some(false) ||
+            report_field(doc, "results").len() != 0 { fail bad }
+        let seen = Set.new<str>()
+        for i in 0..rows.len() {
+            let row = rows.at_view(i) ?? fail bad
+            let key = frame_key(report_get(row, "location", ""), report_get(row, "motion", ""))?
+            if !seen.insert(key.clone()) || (keys.at_view(i) ?? fail bad).as_str() != .Some(key.clone()) ||
+                !streams.contains("$parent/$key.ndb") || !command.artifacts.contains_str("$parent/$key.reference.png") { fail bad }
+        }
+        return
+    }
+    // A replay must bind the actual bytes of its parent. Read the immutable
+    // receipt by digest without recursively following arbitrary parent links.
+    let origin = read_record(recording, paths)?
+    if origin.exit_code != 0 || origin.version != 1 || origin.controller.is_some() { fail bad }
+    check_platform(origin.identity, command.identity)?
+    let parsed = parse_command(origin.argv) catch { _ => fail bad }
+    let .Sweep { timing, profile_only, .. } = parsed else { fail bad }
+    if !profile_only || !timing.record_frames || timing.replay_frames.is_some() { fail bad }
+    let source = ""
+    for path in origin.artifacts.keys_view() {
+        if path.ends_with("/summary.json") {
+            if !source.is_empty() { fail bad }
+            source = std.path.parent(path) ?? fail bad
+        }
+    }
+    if source.is_empty() || !source.starts_with("${paths.state_root}/") || !safe_absolute(source)? || source == parent { fail bad }
+    if command.frame_tools_archived == .Some(true) {
+        if origin.stages.len() != 1 || origin.stages[0].evidence.is_empty() ||
+            stage_record(origin.stages[0].name, paths)? != origin.stages[0] { fail bad }
+        let manifest = read_evidence_text("$source/summary.json")?
+        if origin.artifacts.get_view("$source/summary.json") != .Some(text_digest(manifest)) { fail bad }
+    }
+    for path in command.artifacts.keys_view() {
+        if path.ends_with(".ndb") && command.artifacts.get_view(path) != origin.artifacts.get_view(path) { fail bad }
+    }
+    if rows.len() == 0 || doc.get_view("recorded_frames").is_some() { fail bad }
+    let checked = Set.new<str>()
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail bad
+        let key = frame_key(report_get(row, "location", ""), report_get(row, "motion", ""))?
+        let reference = "$source/$key.reference.png"
+        if !streams.contains("$source/$key.ndb") || !origin.artifacts.contains_str(reference) { fail bad }
+        if command.frame_tools_archived != .Some(true) { continue }
+        if checked.insert(reference.clone()) && (!safe_absolute(reference)? ||
+            origin.artifacts.get_view(reference) != .Some(digest_file(reference)?)) { fail bad }
+        if images != row.get_view("capture").is_some() || images != row.get_view("frame_reference").is_some() { fail bad }
+        if images {
+            let tag = report_get(row, "tag", "")
+            let file = report_get(row, "capture", "")
+            if tag.is_empty() || file != "$tag.png" || file.contains("/") ||
+                !command.artifacts.contains_str("$parent/$file") { fail bad }
+            let stats = frame_fidelity(reference, "$parent/$file")?
+            let saved = report_field(row, "frame_reference")
+            if report_field(saved, "pixels_gt_2").as_u64() != .Some(stats.pixels_gt_2) ||
+                report_field(saved, "pixels_gt_8").as_u64() != .Some(stats.pixels_gt_8) ||
+                report_field(saved, "max_delta").as_u64() != .Some(stats.max_delta.to_u64()) { fail bad }
+        }
+    }
+}
+
+priv fn native_frame_options(options: Map<str, str>) fails { DevError } {
+    if (options.get_view("NIER_FSR_MENU") ?? "0") != "0" ||
+        (options.get_view("NIER_FSR") ?? "off") != "off" ||
+        (options.get_view("NVR_OPT_STATE_FLUSH") ?? "0") != "0" {
+        fail value_err("Frame diagnostics require native NVR, the original game image and an inactive optimizer")
+    }
+}
+
+// A launch that declined the game image cannot qualify a no-op host.
+priv fn check_frame_host(status: std.json.Value) fails { DevError } {
+    let bad = runtime_err("Frame replay requires a verified, inactive engine host on the original Steam image")
+    if report_get(status, "status", "") != "verified" || report_get(status, "sha256", "") != EXE_SHA256 ||
+        report_field(status, "initialized").as_bool() != .Some(true) ||
+        report_field(status, "options_valid").as_bool() != .Some(true) ||
+        report_field(status, "active_patches").as_u64() != .Some(0) { fail bad }
+    let sites = report_field(status, "sites")
+    for name in ["state_flush", "state_flush_call"] {
+        if report_get(report_field(sites, name), "status", "") != "match" { fail bad }
+    }
+    let option = report_field(report_field(status, "features"), "NVR_OPT_STATE_FLUSH")
+    for key in ["requested", "enabled"] {
+        if report_field(option, key).as_u64() != .Some(0) { fail bad }
+    }
+}
+
+priv fn check_frame_session(build: str, host: Option<view std.json.Value>, paths: RunnerPaths)
+    needs { HostBridge } fails { DevError } {
+    let _ = validate_stage_name(build)?
+    let expected = engine_host_present("${paths.state_root}/builds/$build")?
+    if expected != host.is_some() { fail runtime_err("Engine host log and staged frame build disagree for $build") }
+    if host is .Some(status) { check_frame_host(status)? }
+}

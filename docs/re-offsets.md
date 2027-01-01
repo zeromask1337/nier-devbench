@@ -175,6 +175,34 @@ The optional callers discard the return. The scene adapter preserves EAX.
 Other paths to the same functions, including world collision at `76398f`,
 are outside this instrumentation.
 
+### Render and job timers
+
+The profiling path also checks the following instructions in Steam build
+`26534214`. All addresses are RVAs. The indirect dispatches keep their
+original return address. Their stubs replay displaced argument setup and
+tail-call the compiled Win64 adapters.
+
+| Measurement | Rewritten range start | Original bytes | Target |
+|---|---|---|---|
+| Serial replay | `75E7ED` | `E8 AE 00 AF FF` | `24E8A0`, enclosing the indirect call at `24E920` |
+| Full GC | `34DC3D` | `E8 EE 4B F5 FF` | `2A2830` |
+| Lane 0 | `270D1A` | `48 8B 50 28 FF 50 20` | Dispatch at `270D1E` |
+| Join | `270D3D` | `FF 15 95 A5 9A 00` | `WaitForSingleObject` through the game IAT |
+| Worker | `270DA9` | `33 C9 FF 53 20` | Dispatch at `270DAB` |
+
+The job registration at `75EF37` loads `75EDB0` (MainDraw). The timing
+adapter identifies that job by its callback address. It leaves the entry
+untouched. The seven calls to the state flusher at `2554F0` are `255F4D`,
+`256D0B`, `256DEB`, `256EE3`, `256FE3`, `257102` and `2571B2`. See
+[the exact signature table](../companion/core/src/offsets.blood) and
+[interval semantics](cpu-profiling.md#render-gc-and-job-intervals).
+
+The four [resource probes](rt-telemetry.md#verified-sites-and-abi) share
+the same installation transaction. This gives 31 sites when profiling and
+two in ordinary sessions. The depth-copy call shares a page with several
+flusher calls. The installer checks every selected site, makes each page
+writable once, and restores protection before resuming the process.
+
 ## Scene changes and phase records
 
 **Full change.** The short engine wrapper at `7613E0` takes the direct scene
@@ -406,10 +434,24 @@ The stock EXE does not establish a safe global enemy or partner freeze.
 * `760CB7` can skip the entire ordinary simulation call at `760EDF`.
   `763A0B..763A17` tests bit 9 of `1029BBC` and can skip camera processing.
 
-Consequently `freeze_enemies` is accepted but `enemy_ai_frozen` stays false.
+### Enemy behavior control
+
+Only `--hold-enemies` enables the extra DevBench site on Linux NVIDIA.
 `stabilized` reports the controlled player pin only. The Forest Kingdom
 restart remains susceptible to the scripted ambush. Neither the castle
 restart nor a terminal's occupied position is verified replacement ground.
+
+The worker selected by `4E476D` processes the effective object category.
+The equality branch at `4A03D3` reaches `4A0478` only for `20000`. The
+companion checks the bytes of that path and substitutes a single 10-byte
+TEST with a five-byte NOP and near CALL to a leaf. With no active request,
+the leaf tests the original simulation word. With a held pin it counts the
+decision and returns ZF clear. The original JNZ at `4A0482` then selects
+`4A0415` and the engine writes 1 to the current behavior's `+69C` and
+continues the worker loop. Both paths overwrite RAX before its next use.
+The companion never sets or clears either native flag or retains any actor
+pointer. It releases its own request on unpin, failed pin, travel, phase
+change or loss of the controlled player. See the [interval checks](scene-quality.md#controlling-enemy-behavior).
 
 ## Camera and the pre-matrix call
 

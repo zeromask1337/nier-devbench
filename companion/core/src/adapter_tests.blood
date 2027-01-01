@@ -7,12 +7,13 @@ test "x64 wire, Windows API and shared storage layouts stay compatible" {
     assert std.mem.size_of<Vector>() == 16 && std.mem.align_of<Vector>() == 16
     assert std.mem.size_of<Phase>() == PHASE_SIZE
     assert std.mem.size_of<Vec3>() == 12 && std.mem.size_of<Pose>() == 40
-    assert std.mem.size_of<StateSnapshot>() == 160 && std.mem.size_of<CameraState>() == 72
-    assert std.mem.size_of<Script>() == 96 && std.mem.size_of<Response>() == 336
+    assert std.mem.size_of<StateSnapshot>() == 184 && std.mem.size_of<CameraState>() == 72
+    assert std.mem.size_of<Script>() == 96 && std.mem.size_of<Response>() == 360
     assert std.mem.size_of<Message>() == 8200 && std.mem.size_of<Field>() == 40
-    assert std.mem.size_of<Request>() == 136
-    assert INPUT_FUNCTIONS + 7 * 8 <= HOOKS
-    assert HOOKS + std.mem.size_of<Hooks>() <= CAMERA_STATE
+    assert std.mem.size_of<Request>() == 144
+    assert std.mem.size_of<ThreadContext>() == 1232 && std.mem.align_of<ThreadContext>() == 16
+    assert INPUT_FUNCTIONS + 7 * 8 <= CPU_PROFILE
+    assert CPU_PROFILE + 1 <= WAIT_SINGLE && WAIT_SINGLE + 8 <= CAMERA_STATE
     assert CAMERA_STATE + std.mem.size_of<CameraState>() <= SCRIPT_STATE
     assert SCRIPT_STATE + std.mem.size_of<Script>() <= SHARED
     assert SHARED + std.mem.size_of<Shared>() <= SIMULATION

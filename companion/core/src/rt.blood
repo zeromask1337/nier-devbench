@@ -1,0 +1,348 @@
+namespace companion
+
+// Fixed lifetime storage. No COM pointer escapes a callback. Only the socket
+// worker reads the append-only prefix and frozen DDS and depth tables.
+priv const RT_LOCK: u64 = 4080
+priv const RT_BASE: u64 = 4088
+priv const RT_ROWS: u64 = 1024
+priv const DDS_ROWS: u64 = 1024
+
+@repr(C) @derive(Copy, Eq)
+priv struct Texture {
+    dimension: u32
+    width: u32
+    height: u32
+    depth: u32
+    mips: u32
+    layers: u32
+    format: u32
+    samples: u32
+    quality: u32
+    usage: u32
+    bind: u32
+    access: u32
+    misc: u32
+}
+
+// D3D11_RESOURCE_DIMENSION and ID3D11Texture{1,2,3}D::GetDesc layouts.
+// Unit extents/counts fill dimensions that the corresponding API omits.
+priv fn texture_desc(kind: u32, v: [u32; 11]) -> Texture {
+    if kind == 2 {
+        return Texture { dimension: 1, width: v[0], height: 1, depth: 1, mips: v[1], layers: v[2],
+            format: v[3], samples: 1, quality: 0, usage: v[4], bind: v[5], access: v[6], misc: v[7] }
+    }
+    if kind == 4 {
+        return Texture { dimension: 3, width: v[0], height: v[1], depth: v[2], mips: v[3], layers: 1,
+            format: v[4], samples: 1, quality: 0, usage: v[5], bind: v[6], access: v[7], misc: v[8] }
+    }
+    Texture { dimension: 2, width: v[0], height: v[1], depth: 1, mips: v[2], layers: v[3],
+        format: v[4], samples: v[5], quality: v[6], usage: v[7], bind: v[8], access: v[9], misc: v[10] }
+}
+
+// DXGI logical layout only. No driver alignment, residency, compression
+// savings or pitch padding. Zero denotes an unknown layout, never a guess.
+priv fn mip_bytes(f: u32, x: u64, y: u64) -> u64 {
+    let area = x * y
+    if f == 0 { return 0 }
+    if f <= 4 { return area * 16 }
+    if f <= 8 { return area * 12 }
+    if f <= 22 { return area * 8 }
+    if f <= 47 || f == 67 || (f >= 87 && f <= 93) { return area * 4 }
+    if f <= 59 || f == 85 || f == 86 || f == 115 { return area * 2 }
+    if f <= 65 { return area }
+    if f == 66 { return ((x + 7) / 8) * y }
+    if f == 68 || f == 69 { return ((x + 1) / 2) * y * 4 }
+    if (f >= 70 && f <= 84) || (f >= 94 && f <= 99) {
+        let block = if f <= 72 || (f >= 79 && f <= 81) { 8u64 } else { 16u64 }
+        return ((x + 3) / 4) * ((y + 3) / 4) * block
+    }
+    0
+}
+
+priv fn logical_bytes(t: Texture) -> u64 {
+    // Successful GetDesc resolves MipLevels=0. Reject out-of-range data
+    // before arithmetic, even if a driver returns an invalid descriptor.
+    if t.width == 0 || t.width > 16384 || t.height == 0 || t.height > 16384 ||
+        t.depth == 0 || t.depth > 2048 || t.layers == 0 || t.layers > 2048 ||
+        t.samples == 0 || t.samples > 32 || t.mips == 0 || t.mips > 15 { return 0 }
+    let x = t.width.to_u64()
+    let y = t.height.to_u64()
+    let z = t.depth.to_u64()
+    let bytes = 0u64
+    for level in 0..t.mips.to_u64() {
+        bytes += mip_bytes(t.format, x, y) * z
+        if x == 1 && y == 1 && z == 1 && level + 1 < t.mips.to_u64() { return 0 }
+        x = std.num.max(1u64, x / 2)
+        y = std.num.max(1u64, y / 2)
+        z = std.num.max(1u64, z / 2)
+    }
+    bytes * t.layers.to_u64() * t.samples.to_u64()
+}
+
+@repr(C) @derive(Copy)
+priv struct CreationTotals {
+    created: u64 = 0
+    known_bytes: u64 = 0
+    unknown_sizes: u64 = 0
+    detail_dropped: u64 = 0
+    factory_failures: u64 = 0
+    overflow: u8 = 0
+}
+
+priv fn rt_add(mut t: CreationTotals, bytes: u64) {
+    t.created += 1
+    if bytes == 0 { t.unknown_sizes += 1 }
+    if t.known_bytes > std.u64.MAX - bytes { t.overflow = 1 }
+    else { t.known_bytes += bytes }
+}
+
+@repr(C) @derive(Copy)
+priv struct DepthCopies {
+    calls: u64 = 0
+    source: u64 = 0
+    destination: u64 = 0
+    same: u64 = 0
+    busy: u64 = 0
+    tags: DepthTags = DepthTags{}
+    unknown_source: u64 = 0
+    unknown_destination: u64 = 0
+    contended_results: u64 = 0
+    capacity_dropped: u64 = 0
+}
+
+priv fn observe_depth(mut d: DepthCopies, src: u64, dst: u64) {
+    d.calls += 1
+    if src != 0 { d.source += 1 }
+    if dst != 0 { d.destination += 1 }
+    if src != 0 && src == dst { d.same += 1 }
+}
+
+// COM returns ULONG even on Win64. Keep both diagnostic values verbatim,
+// including zero. Only verified resource tags establish identity.
+@repr(C) @derive(Copy)
+priv struct RefRange {
+    first: u32 = 0
+    last: u32 = 0
+    minimum: u32 = 0
+    maximum: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct RefSamples {
+    samples: u64 = 0
+    skipped: u64 = 0
+    inconsistent: u64 = 0
+    add_ref: RefRange = RefRange{}
+    release: RefRange = RefRange{}
+}
+
+priv fn update_range(mut r: RefRange, value: u32, first: bool) {
+    if first { r.first = value }
+    if first || value < r.minimum { r.minimum = value }
+    if first || value > r.maximum { r.maximum = value }
+    r.last = value
+}
+
+priv fn observe_refs(mut s: RefSamples, added: u32, released: u32) {
+    update_range(mut s.add_ref, added, s.samples == 0)
+    update_range(mut s.release, released, s.samples == 0)
+    if added.to_u64() != released.to_u64() + 1 { s.inconsistent += 1 }
+    s.samples += 1
+}
+
+@repr(C) @derive(Copy)
+priv struct RtHeader {
+    depth: DepthCopies = DepthCopies{}
+    setup_calls: u64 = 0
+    setup_success: u64 = 0
+    target_id: u64 = 0
+    targets: CreationTotals = CreationTotals{}
+    dds: CreationTotals = CreationTotals{}
+    file: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct RtRow {
+    id: u64
+    target_bytes: u64
+    resolve: u8
+    name: [u8; 64]
+    desc: Texture
+}
+
+@repr(C) @derive(Copy)
+priv struct DdsBucket { count: u64, desc: Texture }
+
+// Keep the samples out of the header copied on every texture creation.
+priv fn ref_addr(p: u64, i: u64) -> u64 {
+    p + std.mem.size_of<RtHeader>() + std.mem.size_of<RefSamples>() * i
+}
+
+priv fn object_addr(p: u64, i: u64) -> u64 {
+    ref_addr(p, 2) + std.mem.size_of<DepthObject>() * i
+}
+
+priv fn target_addr(p: u64, i: u64) -> u64 {
+    object_addr(p, 2 * DEPTH_OBJECTS) + std.mem.size_of<RtRow>() * i
+}
+
+priv fn dds_addr(p: u64, i: u64) -> u64 {
+    target_addr(p, RT_ROWS) + std.mem.size_of<DdsBucket>() * i
+}
+
+priv fn add_target(p: u64, mut h: RtHeader, row: RtRow, bytes: u64) needs { std.Unsafe } {
+    let i = h.targets.created
+    rt_add(mut h.targets, bytes)
+    if i < RT_ROWS { store(target_addr(p, i), row) }
+    else { h.targets.detail_dropped += 1 }
+}
+
+priv fn add_dds(p: u64, mut h: RtHeader, desc: Texture, bytes: u64) needs { std.Unsafe } {
+    rt_add(mut h.dds, bytes)
+    // Bounded open addressing. The full descriptor, including all flags,
+    // determines equality even when dimensions and formats match.
+    let hash = 0u64
+    for n in [desc.width, desc.height, desc.depth, desc.layers, desc.mips, desc.format, desc.misc] {
+        hash = (hash * 65599 + n.to_u64()) % 4294967296
+    }
+    let start = (hash ^ (hash >> 16)) % DDS_ROWS
+    for n in 0..16u64 {
+        let addr = dds_addr(p, (start + n) % DDS_ROWS)
+        let bucket = load<DdsBucket>(addr)
+        if bucket.count == 0 || bucket.desc == desc {
+            store(addr, DdsBucket { count: bucket.count + 1, desc })
+            return
+        }
+    }
+    h.dds.detail_dropped += 1
+}
+
+priv extern service D3D {
+    @indirect fn setup(fp: u64, a: u32, b: u32, c: u32, d: u32) -> i32
+    @indirect fn target(fp: u64, device: u64, rt: u64, srv: u64, spec: u64, name: u64) -> i32
+    @indirect fn dds(fp: u64, device: u64, resource: u64, srv: u64, spec: u64) -> i32
+    @indirect fn get_desc(fp: u64, resource: u64, @ptr mut out: [u32])
+    @indirect fn copy(fp: u64, ctx: u64, dst: u64, sub: u32, x: u32, y: u32, z: u32, src: u64, index: u32, box: u64)
+    @indirect fn get_private(fp: u64, resource: u64, @ptr guid: [u32], mut size: u32, mut value: u32) -> u32
+    @indirect fn set_private(fp: u64, resource: u64, @ptr guid: [u32], size: u32, @ptr value: [u32]) -> u32
+    @indirect fn add_ref(fp: u64, resource: u64) -> u32
+    @indirect fn release(fp: u64, resource: u64) -> u32
+    fn restore_error(value: u32) = "SetLastError"
+}
+
+priv fn texture(resource: u64, kind: u32) -> Texture needs { D3D, std.Unsafe } {
+    let raw = [0u32; 11]
+    if resource != 0 { D3D.get_desc(load<u64>(load<u64>(resource) + 0x50), resource, mut raw) }
+    texture_desc(kind, raw)
+}
+
+// Accept only terminated printable names from the stock .rdata section.
+// The optional fifth argument can be null on a device reset.
+priv fn target_name(image: u64, ptr: u64) -> [u8; 64] needs { Win, std.Unsafe } {
+    let name = [0u8; 64]
+    if ptr < image + 0xc1b000 || ptr > image + 0xf036ae - 64 ||
+       !mapped(image, ptr - image, 64) { return name }
+    for i in 0..64u64 {
+        let b = load<u8>(ptr + i)
+        if b == 0 { return name }
+        if b < 32 || b > 126 { break }
+        name[i] = b
+    }
+    [0u8; 64]
+}
+
+@c_fn("ndb_rt_setup")
+priv fn rt_setup(a: u32, b: u32, c: u32, d: u32) -> i32 {
+    provide { std.Unsafe } { provide { Win, D3D } {
+        let result = D3D.setup(base() + RT_SETUP, a, b, c, d)
+        let error = Win.last_error()
+        let p = load<u64>(slot(RT_BASE))
+        Win.lock(slot(RT_LOCK))
+        let h = load<RtHeader>(p)
+        h.setup_calls += 1
+        if result != 0 { h.setup_success += 1 }
+        store(p, h)
+        Win.unlock(slot(RT_LOCK))
+        D3D.restore_error(error)
+        result
+    } }
+}
+
+// 25cfa7 is a tail JMP, preserving the fifth argument at [rsp+28].
+// 259984..25999d publishes the two owned texture pointers only on success.
+// The no-resolve branch AddRefs the very same object. Count it once.
+@c_fn("ndb_rt_create")
+priv fn rt_create(device: u64, rt: u64, srv: u64, spec: u64, name: u64) -> i32 {
+    provide { std.Unsafe } { provide { Win, D3D } {
+        let image = base()
+        let result = D3D.target(image + RT_FACTORY, device, rt, srv, spec, name)
+        let error = Win.last_error()
+        let p = load<u64>(slot(RT_BASE))
+        if result == 1 {
+            let pair = load<u64>(rt + 0x60)
+            let primary = if pair != 0 { load<u64>(pair) } else { 0u64 }
+            let other = if pair != 0 { load<u64>(pair + 8) } else { 0u64 }
+            let first = texture(primary, 3)
+            let second = if primary != other { texture(other, 3) } else { first }
+            let bytes = logical_bytes(first)
+            let extra = if primary != other { logical_bytes(second) } else { 0u64 }
+            let target_bytes = if bytes == 0 || (primary != other && extra == 0) { 0u64 } else { bytes + extra }
+            let label = target_name(image, name)
+            Win.lock(slot(RT_LOCK))
+            let h = load<RtHeader>(p)
+            h.target_id += 1
+            let id = h.target_id
+            add_target(p, mut h, RtRow { id, target_bytes, name: label, resolve: 0, desc: first }, bytes)
+            if primary != other {
+                add_target(p, mut h, RtRow { id, target_bytes, name: label, resolve: 1, desc: second }, extra)
+            }
+            store(p, h)
+            Win.unlock(slot(RT_LOCK))
+        } else {
+            Win.lock(slot(RT_LOCK))
+            let h = load<RtHeader>(p)
+            h.targets.factory_failures += 1
+            store(p, h)
+            Win.unlock(slot(RT_LOCK))
+        }
+        D3D.restore_error(error)
+        result
+    } }
+}
+
+@c_fn("ndb_rt_dds")
+priv fn rt_dds(device: u64, out: u64, srv: u64, spec: u64) -> i32 {
+    provide { std.Unsafe } { provide { Win, D3D } {
+        let result = D3D.dds(base() + DDS_FACTORY, device, out, srv, spec)
+        let error = Win.last_error()
+        let p = load<u64>(slot(RT_BASE))
+        if result == 1 {
+            let desc = texture(load<u64>(out), load<u32>(spec))
+            let bytes = logical_bytes(desc)
+            Win.lock(slot(RT_LOCK))
+            let h = load<RtHeader>(p)
+            add_dds(p, mut h, desc, bytes)
+            store(p, h)
+            Win.unlock(slot(RT_LOCK))
+        } else {
+            Win.lock(slot(RT_LOCK))
+            let h = load<RtHeader>(p)
+            h.dds.factory_failures += 1
+            store(p, h)
+            Win.unlock(slot(RT_LOCK))
+        }
+        D3D.restore_error(error)
+        result
+    } }
+}
+
+// Only installed for CPU profiles. No game reference is consumed here.
+@c_fn("ndb_rt_copy")
+priv fn rt_copy(ctx: u64, dst: u64, sub: u32, x: u32, y: u32, z: u32, src: u64, index: u32, box: u64) {
+    provide { std.Unsafe } { provide { Win, D3D } {
+        D3D.copy(load<u64>(load<u64>(ctx) + 0x170), ctx, dst, sub, x, y, z, src, index, box)
+        let error = Win.last_error()
+        track_depth(load<u64>(slot(RT_BASE)), src, dst)
+        D3D.restore_error(error)
+    } }
+}

@@ -61,6 +61,9 @@ Startup retries use the normal [bounded retry policy](benchmark-retries.md).
   override common ones. The booleans `profile`, `profile_draws`, `capture` and
   `capture_once` default to false. Draw profiling enables profiling. Choose
   either capture per motion or one still per visit.
+- The [scene controls](scene-quality.md) `hold_enemies` and `strict_scene` are
+  independent booleans. Both default to false. A strict job still excludes
+  catalog combat risks when enemy behavior is held.
 - The parser rejects unknown fields. Jobs cannot supply shell commands,
   arbitrary arguments, output paths or Steam lifetime controls.
 

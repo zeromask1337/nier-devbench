@@ -205,7 +205,7 @@ pub fn CompanionClient.teleport(c: CompanionClient, x: f64, y: f64, z: f64, rot_
 }
 
 pub fn CompanionClient.stabilize(c: CompanionClient, enabled: bool, pin_player: bool = true,
-    freeze_enemies: bool = true, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
+    freeze_enemies: bool = false, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
     -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let end = ipc_deadline(c.timeout_s)?
     let delay = 125000000u64
@@ -235,7 +235,7 @@ pub fn CompanionClient.stabilize(c: CompanionClient, enabled: bool, pin_player: 
 // Only an explicit legacy command rejection means unsupported. A successful
 // request can still leave one or both actors uncontrolled.
 priv fn stabilize_if_supported(c: CompanionClient, enabled: bool, pin_player: bool = true,
-    freeze_enemies: bool = true, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
+    freeze_enemies: bool = false, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
     -> Option<std.json.Value> needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     let reply = c.stabilize(enabled, pin_player, freeze_enemies, pos, rot_y) catch {
         e => {
@@ -248,7 +248,7 @@ priv fn stabilize_if_supported(c: CompanionClient, enabled: bool, pin_player: bo
 
 // Reports command support. Consult the reply or state for actual actor flags.
 pub fn CompanionClient.try_stabilize(c: CompanionClient, enabled: bool, pin_player: bool = true,
-    freeze_enemies: bool = true, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
+    freeze_enemies: bool = false, pos: Option<Vec3> = .None, rot_y: Option<f64> = .None)
     -> bool needs { std.os.Libc, std.sys.Clock } fails { DevError } {
     stabilize_if_supported(c, enabled, pin_player, freeze_enemies, pos, rot_y)?.is_some()
 }

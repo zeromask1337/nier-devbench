@@ -298,6 +298,7 @@ pub struct GatePre {
 
 @derive(std.Json)
 pub struct GateAttempt {
+    @std.Json(omit_empty) recovery: Vec<GateSampleReport> = []
     ok: bool
     pre: GatePre
     @std.Json(omit_empty) samples: Vec<GateSampleReport> = []

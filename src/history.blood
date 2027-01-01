@@ -227,11 +227,21 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
             "profile=${plan.profile}", "profile_draws=${plan.profile_draws}", "capture=${plan.capture}",
             "capture_once=${plan.capture_once}", "stabilize=${plan.stabilize}", "keep_steam=${plan.keep_steam}"])
         if plan.proton_amd_contrib { arm.configuration.push("proton_amd_contrib=true") }
+        if plan.hold_enemies { arm.configuration.push("hold_enemies=true") }
+        if plan.fx_ao is .Some(enabled) { arm.configuration.push("fx_ao=$enabled") }
         if plan.cpu_slices { arm.configuration.push("cpu_slices=true") }
         if plan.cpu_segment_rows is .Some(size) { arm.configuration.push("cpu_segment_rows=$size") }
         entry.arms.push(move arm)
     }
     if record.exit_code != 0 { return }
+    if plan.record_frames || plan.replay_frames.is_some() {
+        for i in 0..count {
+            if plan.replay_frames is .Some(id) { entry.arms[i].configuration.push("replay_frames=$id") }
+            else { entry.arms[i].configuration.push("record_frames=true") }
+        }
+        entry.baseline_note = "Fixed frame diagnostic excluded from gameplay history"
+        return
+    }
     let (summary, kind) = history_summary(record)?
     if kind == "diagnostic" {
         if summary.command != "sweep" || plan.command != "sweep" || !summary.results.is_empty() {
@@ -258,7 +268,8 @@ priv fn history_benchmark(cmd: DevCommand, record: CommandRecord, paths: RunnerP
     else if !history_guarded(plan, summary) { entry.baseline_note = "Incomplete or ambiguous timing evidence" }
     else {
         for key in options.keys_view() {
-            if !renderer_key(key) || (options.get(key) ?? "").trim().is_empty() {
+            let value = options.get(key) ?? ""
+            if !renderer_option(key, value) || value.trim().is_empty() {
                 entry.baseline_note = "Invalid or empty renderer setting"
                 return
             }

@@ -13,7 +13,9 @@ Persistent multi-location switching, deterministic camera & scripted motion cont
 - **[Companion IPC DLL](companion/README.md)** (`companion/core/src/*.blood`)
   Blood implements the Windows loader, XInput forwarding, IPC, numeric formatting, synchronization, engine calls and camera controls.
   Dev-only MinGW-w64 x64 `xinput1_4.dll` proxy (loaded strictly inside DevBench's isolated per-run sandbox; never touches Steam's install folder or ships in NVR). Verifies 23 byte signatures in `NieRAutomata.exe` (`09854c2d45d9a72e66357e72f50cee379bb2eafe35b3d64e5e88f4eddc8613fa`), installs non-RWX near-trampoline call-site hooks at `0x75FF29` (simulation tick) and `0x743CF6` (pre-matrix camera commit), and exposes a JSON-over-newline TCP IPC server on `127.0.0.1:17920` for live phase/subphase jumps (`0x7613E0`), FastTravel (`0x358860`), player pose reset (`0x4F1720`), zero-sway camera lock, deterministic scripted motion (`still`, `orbit360`, `pan_lr`, `run_forward`), and live state/title/loading/fade introspection.
-  [CPU profiling](docs/cpu-profiling.md) adds live simulation counters and per-tick recordings. Use `--cpu-slices` for measured subsystem intervals in Perfetto.
+  [CPU profiling](docs/cpu-profiling.md) adds live simulation counters and per-tick recordings. Use `--cpu-slices` for Perfetto intervals, render and worker timings, native HAP statistics and a render-target allocation snapshot.
+  The [engine source study](docs/nier-source-study.md) maps those intervals to the game code and compares stock GPU profiles across six Oasis zones and three FX zones.
+  The [NVR v3.3 baseline](docs/phase0-baseline.md) compares the same six zones at native resolution and FSR Quality. The [live measurements](docs/phase0-live.md) include CPU timers, allocation totals and timed host comparisons. The [controlled follow-up](docs/phase0-followup.md) covers enemy behavior, Desert MSAA, reference counts, Mac AO and image comparisons. The [fixed-frame results](docs/phase0-fixed-frame.md) isolate renderer throughput and image differences for the same inputs. See [resource tracking](docs/rt-telemetry.md) and [GPU pass attribution](docs/gpu-pass-identity.md) for what the counters measure.
   On Linux, `--proton-amd-contrib` for session start or diagnostic sweeps can supply a missing optional Steam DLL in a disposable copy of stable Proton.
 - **Linux NVIDIA runner** ([session layer](src/linux_nvidia.blood), [GPU guard](src/gpu_guard.blood))
   Reboot-proof state under `~/.local/state/nier-devbench/` (warm Proton 11.0 prefix, persistent DXVK/NVIDIA shader caches, disposable per-run save overlay copied read-only from real Steam saves, reflinked private launch workspace, headless Gamescope 3.17.0 + managed systemd user scopes, dedicated PipeWire null sink with strict teardown verification, automatic headless zero-GPU Steam management, state-driven title bootstrap, 1600×900 stall detection, NVML + `nvidia-smi pmon` GPU clock/throttle/competitor guard, and before/after protected-file SHA-256 integrity checks).
@@ -371,6 +373,13 @@ independent of `--gpu` and `--dxvk`.
 
 ## Compare captures
 
+For runs where the game moves between visits, use the optional
+[fixed-frame diagnostic](docs/frame-replay.md) to check one recorded
+D3D11 frame per view on both builds. It measures renderer throughput
+and checks the result against the game’s original back buffer. The
+[Phase 0 comparison](docs/phase0-fixed-frame.md) gives all 12 view
+deltas, the Desert shader controls and the verified command ledger.
+
 `diff --metrics-only` writes just `comparison.json` and records that file
 in evidence. Existing images in the output directory stay untouched. Use a
 fresh directory for a full `diff` when you need the strip and crops for review.
@@ -387,6 +396,15 @@ the requested locations but skips candidate and source verification. Its
 durations exclude startup, travel, readbacks and retries.
 
 Use `sweep --profile-only` for guarded GPU diagnostics without FPS windows.
+When the selected DXVK bridge includes `nier_engine_opt.dll`, DevBench
+stages it alongside DXGI. Use `build-nvr --dxvk` for changes to that bridge.
+The host stays separate from the development XInput companion. An explicit
+`--opt NVR_OPT_STATE_FLUSH=0` or `=1` reaches the host for diagnostics.
+Inherited settings are cleared, and the Phase 0 host installs no patches.
+Check the per-session `engine_host` entries in `summary.json` for the
+bridge's initialization status, executable digest, site checks and active
+patch count. A missing entry provides no evidence that the DLL loaded.
+
 Read the [phase timing guide](docs/phase-timing.md) to compare planned work
 with elapsed time, interpret retries and inspect interrupted runs.
 
@@ -412,8 +430,10 @@ has no benchmark pose and is excluded from `--locations all`.
 
 Each timing row records [scene quality](docs/scene-quality.md), including
 observed player pinning, enemy AI state and camera drift. Keep Forest Kingdom
-as a separate stress run. Use `--strict-scene` on `sweep` or `abba` to reject
-unverified scenes. The shipped catalog has no confirmed quiet locations yet.
+as a separate stress run. For controlled comparisons on Linux NVIDIA use
+`--hold-enemies --strict-scene` on `sweep` or `abba`. This requires observed
+enemy stops throughout the timed interval. The catalog has no scenes
+certified to be combat-free without controls.
 
 ## Agent workflow and evidence
 

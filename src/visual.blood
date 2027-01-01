@@ -162,7 +162,16 @@ priv fn rgb_delta8(a: [u8], b: [u8], at: u64) -> (u64, u64, simd<u32, 8>) {
     (sum.to_u64(), sq.to_u64(), std.simd.u32x8.max(dr, std.simd.u32x8.max(dg, db)))
 }
 
-priv fn visual_delta(a: [u8], b: [u8], mut peak: [u8], mut heat: [u8], mut r: ComparisonResult) {
+priv fn comparison_for(a: image.Image, label_a: str, label_b: str) -> ComparisonResult {
+    ComparisonResult {
+        width: a.w, height: a.h, resolution_ok: a.w == FRAME_WIDTH && a.h == FRAME_HEIGHT,
+        label_a: label_a.clone(), label_b: label_b.clone(), mae_rgb: 0.0, rmse_rgb: 0.0,
+        psnr_db: .None, max_delta: 0, pct_diff_gt_2: 0.0, pct_diff_gt_8: 0.0,
+        comparison_strip: "", crops: [],
+    }
+}
+
+priv fn visual_delta(a: [u8], b: [u8], mut peak: [u8], mut heat: [u8], mut r: ComparisonResult) -> (u64, u64) {
     let colors = [0u32; 256]
     if !heat.is_empty() {
         for i in 0..256u64 { colors[i] = heat_color(i) }
@@ -198,6 +207,7 @@ priv fn visual_delta(a: [u8], b: [u8], mut peak: [u8], mut heat: [u8], mut r: Co
     r.max_delta = std.simd.u32x8.reduce_max(largest).to_u8()
     r.pct_diff_gt_2 = 100.0 * gt2.to_f64() / n
     r.pct_diff_gt_8 = 100.0 * gt8.to_f64() / n
+    (gt2, gt8)
 }
 
 @derive(Copy)
@@ -402,15 +412,10 @@ priv fn compare_images(img_a_path: str, img_b_path: str, out_dir: str, opts: Com
     std.sys.Fs.make_dir_all(out_dir) catch { e => fail io_to_dev(e) }
     let w = a.w.to_u64()
     let h = a.h.to_u64()
-    let r = ComparisonResult {
-        width: a.w, height: a.h, resolution_ok: a.w == FRAME_WIDTH && a.h == FRAME_HEIGHT,
-        label_a: opts.label_a.clone(), label_b: opts.label_b.clone(), mae_rgb: 0.0, rmse_rgb: 0.0,
-        psnr_db: .None, max_delta: 0, pct_diff_gt_2: 0.0, pct_diff_gt_8: 0.0,
-        comparison_strip: "", crops: [],
-    }
+    let r = comparison_for(a, opts.label_a, opts.label_b)
     let peak = if opts.metrics_only || num_crops == 0 { Vec.new<u8>() } else { Vec.filled<u8>(w * h, 0) }
     let colors = if opts.metrics_only { Vec.new<u8>() } else { Vec.filled<u8>(w * h * 4, 0) }
-    visual_delta(a.pixels, b.pixels, mut peak, mut colors, mut r)
+    let _ = visual_delta(a.pixels, b.pixels, mut peak, mut colors, mut r)
     if !opts.metrics_only {
         let heat = image.Image { w: a.w, h: a.h, pixels: move colors }
         r.comparison_strip = "comparison_strip.png"

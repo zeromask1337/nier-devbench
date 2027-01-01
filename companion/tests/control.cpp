@@ -4,8 +4,28 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <cassert>
 #include <xinput.h>
 extern "C" int ndb_test_cpu_log();
+extern "C" unsigned ndb_test_peers();
+static DWORD WINAPI peer_wait(void* event) {
+    return WaitForSingleObject(event, 15000);
+}
+
+static void test_peer_pause() {
+    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(stop);
+    HANDLE peer = CreateThread(nullptr, 0, peer_wait, stop, 0, nullptr);
+    assert(peer);
+    const auto checked = ndb_test_peers();
+    assert(SetEvent(stop));
+    assert(WaitForSingleObject(peer, 5000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    assert(GetExitCodeThread(peer, &code) && code == WAIT_OBJECT_0);
+    assert(CloseHandle(peer) && CloseHandle(stop));
+    assert(checked == 1);
+}
+void test_rt_callbacks();
 #endif
 #include "control.hpp"
 #include <cassert>
@@ -93,6 +113,13 @@ static void replies() {
            R"("camera_eye":[0,0,0],"camera_target":[0,0,0],"camera_up":[0,1,0],"camera_fov_deg":0,)"
            R"("camera_locked":true,"camera_motion":"pan_lr","width":2560,"height":1440,"active_width":0,)"
            R"("active_height":0,"aa_setting":8,"aa_active":0,"smaa":0,"sim_tid":103,"cam_tid":105})" "\n");
+    r.state.holdSince = 4294967301;
+    r.state.holdBlocked = 8589934634;
+    r.state.holdTicks = 4294967320;
+    const auto held = R"("enemy_ai_frozen":true,"enemy_hold_since":4294967301,"enemy_hold_blocked":8589934634,"enemy_hold_ticks":4294967320)";
+    assert(format(r).find(held) != string::npos);
+    r.command = Command::Stabilize;
+    assert(format(r).find(held) != string::npos);
     Message msg{};
     const string longError(lineCapacity, 'a');
     assert(!ndb_reply(&r, reinterpret_cast<const uint8_t*>(longError.data()), longError.size(), &msg));
@@ -134,6 +161,10 @@ int main() {
     auto pin = parse(R"({"cmd":"stabilize","enabled":true,"pos":[1,2,3]})");
     assert(pin.command == Command::Stabilize && pin.pinPlayer && pin.hasPosition && !pin.hasYaw);
     assert(!parse(R"({"cmd":"stabilize","enabled":false})").pinPlayer);
+    assert(!pin.freezeEnemies);
+    assert(parse(R"({"cmd":"stabilize","enabled":true,"freeze_enemies":true})").freezeEnemies);
+    assert(!parse(R"({"cmd":"stabilize","enabled":true,"pin_player":false,"freeze_enemies":true})").freezeEnemies);
+    assert(!parse(R"({"cmd":"stabilize","enabled":false,"freeze_enemies":true})").freezeEnemies);
     parse(R"({"cmd":"ping","c\u006dd":"ping"})", "duplicate field");
     parse(R"({"cmd":"ping","x":1,"x":1})", "duplicate field");
     parse(R"({"cmd":"ping"}!)", "trailing JSON");
@@ -187,8 +218,10 @@ int main() {
     assert(!ndb_arrive(&gate, 101, 0, 1, 0, 1) && !gate.expires);
 #ifdef _WIN32
     assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", "cpu.csv"));
+    test_peer_pause();
     assert(ndb_test_cpu_log() == 1);
     assert(SetEnvironmentVariableA("DEVBENCH_CPU_LOG", nullptr));
+    test_rt_callbacks();
     // This small synthetic PE must fail validation before any socket or
     // in-process patch. Keep the module loaded until the test process exits.
     assert(SetEnvironmentVariableA("DEVBENCH_CTRL_LOG", "guard.log"));

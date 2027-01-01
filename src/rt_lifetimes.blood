@@ -1,0 +1,133 @@
+namespace devbench
+
+// A missing measurement must remain unknown, including in an otherwise
+// consistent snapshot. Never accept a guessed true or false in its place.
+priv fn rt_verdict(row: std.json.Value, key: str, known: bool, expected: bool) fails { DevError } {
+    let bad = value_err("Invalid depth-copy verdict $key")
+    let value = row.get_view(key) ?? fail bad
+    if known {
+        if value.as_bool() != .Some(expected) { fail bad }
+    } else if !value.is_null() { fail bad }
+}
+
+priv fn validate_rt_growth(row: std.json.Value, copies: u64, after: u64, complete: bool) fails { DevError } {
+    let bad = value_err("Invalid depth-copy reference growth")
+    let range = validate_rt_probes(row, copies)?
+    let samples = rt_number(row, "samples")?
+    let steps = if samples > 0 { samples - 1 } else { 0u64 }
+    let down = rt_number(row, "decreases")?
+    let flat = rt_number(row, "unchanged")?
+    let exact = rt_number(row, "exact_steps")?
+    if down > steps || flat > steps - down || exact > steps - down - flat { fail bad }
+    let change = row.get_view("release_delta") ?? fail bad
+    if steps == 0 {
+        if !change.is_null() { fail bad }
+    } else {
+        let delta = range[1].to_i64() - range[0].to_i64()
+        if change.as_i64() != .Some(delta) || (flat == steps) != (range[2] == range[3]) ||
+            (down == 0 && (range[0] != range[2] || range[1] != range[3] || range[1] - range[0] < steps - flat)) ||
+            (down + flat == steps && (range[1] != range[2] || range[0] != range[3] || range[0] - range[1] < down)) {
+            fail bad
+        }
+        // The first observation already includes the first copy's results.
+        // On complete traces each exact step adds one, or two for an alias.
+        if samples == copies {
+            let matches = range[1] >= range[0] && range[1] - range[0] == after
+            if (exact == steps && !matches) || (matches && steps - exact == 1) ||
+                (matches && down + flat == 0 && after == steps && exact != steps) { fail bad }
+        }
+    }
+    let known = complete && steps != 0 && samples == copies && rt_number(row, "inconsistent_pairs")? == 0 && range[2] != 0
+    rt_verdict(row, "strictly_increasing", known, down + flat == 0)?
+    rt_verdict(row, "matches_get_resource_growth", known, exact == steps)?
+}
+
+// If the object always participates in the same role, that role contains
+// all of its probes. In the single-resource case the two series coincide.
+priv fn validate_rt_role_subset(row: std.json.Value, role: std.json.Value, only: bool) fails { DevError } {
+    let bad = value_err("Depth-copy role and object disagree")
+    for key in ["samples", "skipped", "inconsistent_pairs"] {
+        let n = rt_number(row, key)?
+        let total = rt_number(role, key)?
+        if n > total || (only && n != total) { fail bad }
+    }
+    let samples = rt_number(row, "samples")?
+    if samples == 0 { return }
+    for key in ["add_ref", "release"] {
+        let a = rt_ref_range(row.get_view(key) ?? fail bad, samples)?
+        let b = rt_ref_range(role.get_view(key) ?? fail bad, rt_number(role, "samples")?)?
+        if a[2] < b[2] || a[3] > b[3] || (only && a != b) { fail bad }
+    }
+}
+
+priv fn validate_rt_lifetimes(depth: std.json.Value, refs: std.json.Value, calls: u64, src: u64, dst: u64)
+    fails { DevError } {
+    let bad = value_err("Invalid depth-copy object lifetimes")
+    let life = depth.get_view("object_lifetimes") ?? fail bad
+    let rows = life.get_view("objects") ?? fail bad
+    let issued = rt_number(life, "tags_issued")?
+    if (life.get_view("identity") ?? fail bad).as_str() != .Some("d3d11_private_data") ||
+        rt_number(life, "capacity")? != 64 || issued > 64 || !rows.is_array() || rows.len() > issued { fail bad }
+
+    let source = refs.get_view("source") ?? fail bad
+    let destination = refs.get_view("destination") ?? fail bad
+    let pending_src = rt_number(source, "pending")?
+    let pending_dst = rt_number(destination, "pending")?
+    let lost_src = rt_number(life, "unidentified_source")?
+    let lost_dst = rt_number(life, "unidentified_destination")?
+    if pending_src > src || pending_dst > dst || lost_src > src - pending_src || lost_dst > dst - pending_dst { fail bad }
+    // The parent caps calls at u64.MAX/2 and each role at calls.
+    let lost = lost_src + lost_dst
+    let contended = rt_number(life, "contended_results")?
+    let dropped = rt_number(life, "capacity_dropped")?
+    let errors = rt_number(life, "tag_errors")?
+    if contended > lost || dropped > lost - contended || errors != lost - contended - dropped ||
+        issued - rows.len() > errors || (dropped != 0 && issued != 64) { fail bad }
+    let complete = lost == 0 && pending_src == 0 && pending_dst == 0
+    let source_left = src - pending_src - lost_src
+    let destination_left = dst - pending_dst - lost_dst
+    let sources = 0u64
+    let destinations = 0u64
+    let aliases = 0u64
+    let skipped = 0u64
+    let inconsistent = 0u64
+    let previous = 0u64
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail bad
+        let id = rt_number(row, "object_id")?
+        let a = rt_number(row, "source")?
+        let b = rt_number(row, "destination")?
+        let both = rt_number(row, "both_roles")?
+        if id <= previous || id > issued || a > source_left || b > destination_left ||
+            both > std.num.min(a, b) || a + b == 0 { fail bad }
+        previous = id
+        source_left -= a
+        destination_left -= b
+        if a != 0 { sources += 1 }
+        if b != 0 { destinations += 1 }
+        aliases += both
+        let copies = a + b - both
+        let first = rt_number(row, "first_copy")?
+        let last = rt_number(row, "last_copy")?
+        let after = rt_number(row, "results_after_first_copy")?
+        if first == 0 || last < first || last > calls || copies > last - first + 1 ||
+            (copies == 1 && first != last) || rt_number(row, "get_resource_results")? != a + b ||
+            after >= a + b || a + b - after > 2 ||
+            (a + b - after == 2 && both == 0) || (a + b - after == 1 && both == copies) { fail bad }
+        validate_rt_growth(row, copies, after, complete)?
+        if a == copies { validate_rt_role_subset(row, source, a == src - pending_src)? }
+        if b == copies { validate_rt_role_subset(row, destination, b == dst - pending_dst)? }
+        skipped += rt_number(row, "skipped")?
+        inconsistent += rt_number(row, "inconsistent_pairs")?
+    }
+    let same = rt_number(depth, "same_resource")?
+    if source_left != 0 || destination_left != 0 ||
+        same > aliases + std.num.min(lost_src + pending_src, lost_dst + pending_dst) { fail bad }
+    // One probe for a shared object contributes to both role rollups.
+    let role_skips = rt_number(source, "skipped")? + rt_number(destination, "skipped")?
+    let role_mismatches = rt_number(source, "inconsistent_pairs")? + rt_number(destination, "inconsistent_pairs")?
+    if role_skips < skipped || role_skips - skipped < contended || role_skips - skipped > aliases + lost ||
+        role_mismatches < inconsistent || role_mismatches - inconsistent > aliases + lost - contended { fail bad }
+    rt_verdict(source, "same_object_across_samples", lost_src == 0 && src >= 2 && rt_number(source, "samples")? == src, sources == 1)?
+    rt_verdict(destination, "same_object_across_samples", lost_dst == 0 && dst >= 2 && rt_number(destination, "samples")? == dst, destinations == 1)?
+}

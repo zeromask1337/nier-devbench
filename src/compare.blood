@@ -58,6 +58,7 @@ pub struct CompareScenario {
 
 @derive(std.Json)
 pub struct CompareReport {
+    @std.Json(omit_empty) pub frame_replay: Option<str> = .None
     pub label_a: str
     pub label_b: str
     pub exploratory: bool = false
@@ -207,6 +208,8 @@ priv struct CompareInputs {
     b: CompareArm = CompareArm {}
     issues: Vec<str> = []
     sessions: u64 = 0
+    saw_held: bool = false
+    saw_unheld: bool = false
 }
 
 priv fn compare_range(mut low: Option<f64>, mut high: Option<f64>, value: Option<f64>) {
@@ -312,6 +315,15 @@ priv fn CompareInputs.collect(mut c: CompareInputs, doc: std.json.Value, split: 
     let bad_order = Set.new<(str, str)>()
     for i in 0..results.len() {
         let .Some(row) = results.at_view(i) else { continue }
+        // Older summaries requested a freeze even on unheld runs. Only
+        // the opt-in companion reports a hold epoch in the pin reply.
+        let scene = report_field(row, "scene")
+        let pin = report_field(scene, "stabilize")
+        if (report_field(pin, "enemy_hold_since").as_u64() ?? 0) > 0 {
+            c.saw_held = true
+        } else {
+            c.saw_unheld = true
+        }
         let location = report_get(row, "location", "")
         let motion = report_get(row, "motion", "still")
         let build = report_get(row, "build", "")
@@ -382,6 +394,7 @@ priv fn CompareArm.record(mut arm: CompareArm, key: (str, str), build: str,
 }
 
 priv fn CompareInputs.check_views(mut c: CompareInputs, split: bool) {
+    if c.saw_held && c.saw_unheld { c.issues.push("Mixed held and unheld enemy behavior across timing windows") }
     if c.a.builds.len() > 1 { c.issues.push("Multiple builds in arm A") }
     if c.b.builds.len() > 1 { c.issues.push("Multiple builds in arm B") }
     for i in 0..c.a.groups.len() {
@@ -410,11 +423,36 @@ priv fn CompareInputs.check_views(mut c: CompareInputs, split: bool) {
     }
 }
 
+priv fn comparison_recording(doc: std.json.Value) -> str fails { DevError } {
+    let .Some(value) = doc.get_view("frame_replay") else { return "" }
+    let id = value.as_str() ?? ""
+    if !is_hex64(id) { fail value_err("Invalid frame recording ID") }
+    check_no_cpu_recording(doc)?
+    if doc.get_view("scene_quality").is_some() { fail value_err("Frame replay cannot report live scene quality") }
+    if doc.get_view("results") is .Some(rows) {
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { continue }
+            if row.get_view("scene").is_some() || row.get_view("cpu").is_some() {
+                fail value_err("Frame replay cannot carry live observations")
+            }
+            if doc.get_view("engine_host") is .Some(hosts) &&
+                hosts.get_view(report_get(row, "session", "")) is .Some(status) { check_frame_host(status)? }
+        }
+    }
+    id
+}
+
 priv fn compare_inputs(doc_a: std.json.Value, doc_b: Option<std.json.Value>,
     label_a: str = "", label_b: str = "") -> CompareInputs fails { DevError } {
     let c = CompareInputs {}
     let identity = summary_platform(doc_a)?
-    if doc_b is .Some(other) { check_platform(summary_platform(other)?, identity)? }
+    let recording = comparison_recording(doc_a)?
+    if doc_b is .Some(other) {
+        check_platform(summary_platform(other)?, identity)?
+        if recording != comparison_recording(other)? {
+            fail value_err("Cannot compare live and replay windows or different frame recordings")
+        }
+    }
     if identity.backend == "fx-steamos" { c.issues.push(FX_CAVEAT.clone()) }
     c.a.label = label_a.clone()
     c.b.label = label_b.clone()
@@ -523,6 +561,7 @@ priv fn compare_summary(c: CompareInputs, doc_a: std.json.Value, doc_b: Option<s
     let gpu_a = compare_gpu(doc_a, a, b, doc_b.is_none())
     let gpu_b = if doc_b is .Some(other) { compare_gpu(other, b, a, false) } else { compare_gpu(doc_a, b, a, true) }
     .Some(CompareReport {
+        frame_replay: report_field(doc_a, "frame_replay").as_str(),
         label_a: a.label.clone(), label_b: b.label.clone(), exploratory: !c.issues.is_empty(), issues: c.issues.clone(),
         matched_count: count, geomean_a_fps: ga, geomean_b_fps: gb, geomean_delta_pct: compare_pct(ga, gb),
         pooled_a_fps: pa, pooled_b_fps: pb, pooled_delta_pct: compare_pct(pa, pb),
@@ -617,6 +656,9 @@ priv fn compare_shader_text(mut out: str, arm: str, tag: str, lists: Map<str, Ve
 
 pub fn format_compare_report(report: CompareReport) -> str {
     let out = "A  ${report.label_a}    B  ${report.label_b}    ${report.matched_count} matched scenarios"
+    if report.frame_replay is .Some(id) {
+        out.push("\nFixed D3D11 renderer throughput from recording $id. Gameplay and camera movement are excluded.")
+    }
     if report.exploratory {
         out.push("\nExploratory only")
         for issue in report.issues { out.push("\n  $issue") }

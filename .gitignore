@@ -23,3 +23,5 @@ __pycache__/
 *.xz
 *.zip
 *.tmp
+# Private D3D11 command captures
+*.ndb

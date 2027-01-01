@@ -102,18 +102,29 @@ while read -r symbol; do
         AcquireSRWLockExclusive|CloseHandle|CreateFileA|CreateThread|CreateToolhelp32Snapshot|FlushInstructionCache|\
         FreeLibrary|GetCurrentProcess|GetCurrentProcessId|GetCurrentThreadId|GetEnvironmentVariableA|GetLastError|\
         GetModuleFileNameA|GetModuleHandleA|GetModuleHandleExA|GetProcAddress|GetProcessHeap|GetProcessIdOfThread|\
-        GetStdHandle|GetSystemDirectoryA|GetTickCount64|HeapAlloc|HeapFree|HeapReAlloc|InitOnceExecuteOnce|\
+        GetStdHandle|GetSystemDirectoryA|GetThreadContext|GetThreadId|GetTickCount64|HeapAlloc|HeapFree|HeapReAlloc|InitOnceExecuteOnce|\
         LoadLibraryA|LoadLibraryExA|OpenThread|QueryPerformanceCounter|QueryPerformanceFrequency|ReleaseSRWLockExclusive|\
-        ResumeThread|RtlCaptureStackBackTrace|RtlLookupFunctionEntry|SetLastError|Sleep|SleepConditionVariableSRW|\
+        ResumeThread|RtlCaptureStackBackTrace|RtlLookupFunctionEntry|SetLastError|SetFilePointerEx|SetEndOfFile|Sleep|SleepConditionVariableSRW|\
         SuspendThread|Thread32First|Thread32Next|TlsAlloc|TlsFree|TlsGetValue|TlsSetValue|VirtualAlloc|VirtualFree|\
         VirtualProtect|VirtualQuery|WakeConditionVariable|WriteFile|WSACleanup|WSAStartup|accept|bind|closesocket|\
-        listen|recv|send|setsockopt|socket|___chkstk_ms|_aligned_free|_exit|_tls_index|cos|hypot|memcmp|memcpy|\
+        listen|recv|send|setsockopt|socket|___chkstk_ms|_InterlockedExchangeAdd64|_aligned_free|_exit|_tls_index|cos|hypot|memcmp|memcpy|\
         memset|remainderf|sin|snprintf|strlen|trunc) ;;
         *) echo "Unexpected dependency in Blood companion: $symbol" >&2; exit 1 ;;
     esac
 done < "$work/imports"
 
 if [[ ${1:-} == --check ]]; then
+    # The runtime stubs only tail-jump. Every compiled phase callback
+    # calls into the game and must have its own Windows unwind record.
+    llvm-readobj --unwind "$work/dll.obj" > "$work/unwind"
+    for callback in ndb_cpu_job ndb_cpu_join ndb_cpu_replay ndb_cpu_gc ndb_cpu_flush \
+                   ndb_rt_setup ndb_rt_create ndb_rt_dds ndb_rt_copy; do
+        if ! grep -Fq "StartAddress: $callback (" "$work/unwind"; then
+            echo "Missing Win64 unwind record for $callback" >&2
+            exit 1
+        fi
+    done
+
     # Compile the portable callbacks from the same shards for an independent
     # ABI consumer. No fixture or C++ code participates in the DLL link.
     api=ndb_camera,ndb_change_camera,ndb_pin,ndb_arrive,ndb_decode,ndb_reply
@@ -134,7 +145,7 @@ if [[ ${1:-} == --check ]]; then
     if [[ -n ${DEVBENCH_TEST_WINE:-} ]]; then
         # Only the Windows client can run the real file writer and its worker.
         llvm-link "$work"/ir/*.ll |
-            opt -passes="$fixture_passes" --internalize-public-api-list="$api,ndb_test_cpu_log" -o "$work/windows.bc"
+            opt -passes="$fixture_passes" --internalize-public-api-list="$api,ndb_test_cpu_log,ndb_test_peers,ndb_variables,ndb_rt_setup,ndb_rt_create,ndb_rt_dds,ndb_rt_copy,ndb_test_rt_snapshot" -o "$work/windows.bc"
         "${windows[@]}" "$work/windows.bc" -o "$work/control.obj"
     fi
 fi
@@ -157,7 +168,7 @@ root=$PWD
         -o xinput1_4.dll -lws2_32 -lkernel32
     if [[ ${1:-} == --check && -n ${DEVBENCH_TEST_WINE:-} ]]; then
         x86_64-w64-mingw32-g++ "${mingw[@]}" -std=c++17 -O2 -Wall -Wextra -Werror \
-            -static-libstdc++ "${headers[@]}" "$root/tests/control.cpp" control.obj -o check.exe
+            -static-libstdc++ "${headers[@]}" "$root/tests/control.cpp" "$root/tests/rt_abi.cpp" control.obj -o check.exe
         bash "$root/tests/windows.sh" "$DEVBENCH_TEST_WINE"
     fi
 )

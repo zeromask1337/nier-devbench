@@ -33,6 +33,8 @@ priv struct CommandRecord {
     stage_sha256: str = ""
     @std.Json(omit_empty) controller: Option<FxController> = .None
     @std.Json(omit_empty) host_telemetry: Option<str> = .None
+    @std.Json(omit_empty) frame_tools: Map<str, str> = Map.new()
+    @std.Json(omit_empty) frame_tools_archived: Option<bool> = .None
     artifacts: Map<str, str> = Map.new()
     output_sha256: str = ""
 }
@@ -175,24 +177,34 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         } else { .None }
         let cpu = sweep is .Some(.Sweep { cpu_slices: true, .. })
         let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
+        let ao = sweep is .Some(.Sweep { fx_ao: .Some(_), .. })
+        let frame = frame_arguments(record) || !record.frame_tools.is_empty() || record.frame_tools_archived.is_some()
         let verified_summary = false
         for file in record.artifacts.keys_view() {
-            if !cpu && file.ends_with("/cpu.csv") { fail value_err("Unexpected CPU artifact") }
+            if file.ends_with(".ndb") || file.ends_with(".reference.png") { frame = true }
+            if !cpu && (file.ends_with("/cpu.csv") || file.ends_with("/rt.json")) { fail value_err("Unexpected CPU artifact") }
+            if file.ends_with("/rt.json") {
+                let dir = std.path.parent(file) ?? fail value_err("Expected an RT sweep directory")
+                if record.artifacts.get_view("$dir/summary.json").is_none() { fail value_err("Unexpected RT artifact") }
+            }
             if file.ends_with("/summary.json") {
                 let json = read_evidence_text(file)?
                 if text_digest(json) != (record.artifacts.get(file) ?? "") { fail runtime_err("Changed summary.json") }
                 let doc = std.json.Value.parse(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary_platform(doc)?, record.identity)?
+                check_frame_summary(doc, record, file, paths)?
                 verify_proton_sweep(doc, supplemental, record.identity.backend)?
+                verify_fx_ao(doc, sweep)?
                 if cpu {
                     let dir = std.path.parent(file) ?? fail value_err("Expected a CPU sweep directory")
                     let csv = "$dir/cpu.csv"
-                    verify_cpu_sweep(sweep ?? fail value_err("Expected CPU sweep"), doc, csv, record.artifacts.get(csv) ?? "")?
+                    verify_cpu_sweep(sweep ?? fail value_err("Expected CPU sweep"), doc, csv, record.artifacts.get(csv) ?? "",
+                        record.artifacts.lookup("$dir/rt.json"))?
                 } else { check_no_cpu_recording(doc)? }
                 verified_summary = true
             }
         }
-        if (cpu || supplemental) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
+        if (cpu || supplemental || ao || frame) && !verified_summary { fail runtime_err("Missing diagnostic sweep summary") }
     }
     if command == "build-nvr" {
         let path = record.stage_path
@@ -287,6 +299,20 @@ priv fn begin_record(cmd: DevCommand, argv: Vec<str>, paths: RunnerPaths) -> Com
         },
         _ => (),
     }
+    match cmd {
+        .Sweep { timing, .. } | .Abba { timing, .. } if timing.record_frames || timing.replay_frames.is_some() => {
+            archive_frame_tools(mut record, paths, timing.record_frames)?
+            if timing.replay_frames is .Some(id) {
+                let capture = frame_recording(id, paths)?
+                for file in capture.artifacts.keys_view() {
+                    if file.ends_with(".ndb") {
+                        record.artifacts.insert(file.clone(), capture.artifacts.get(file) ?? fail value_err("Frame digest missing"))
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
     // Check both arms before a benchmark can start Steam or acquire a game session.
     match cmd {
         .TestNvr { spirv_replay: .Some(spec), .. } => {
@@ -309,6 +335,16 @@ priv fn record_artifact(mut record: CommandRecord, path: str) needs { std.sys.Fs
     record.artifacts.insert(file.clone(), digest_file(file)?)
 }
 
+priv fn record_benchmark_capture(mut record: CommandRecord, dir: str, tag: str, image: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    if tag.is_empty() || image != "$tag.png" || image.contains("/") || image.contains("\0") {
+        fail value_err("Unexpected benchmark capture for $tag")
+    }
+    let file = std.path.join(host_realpath(dir)?, image)
+    if host_realpath(file)? != file || host_stat(file)?.is_file == 0 { fail value_err("Unexpected benchmark capture path") }
+    record_artifact(mut record, file)?
+}
+
 priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, home: str = "")
     needs { std.sys.Fs, std.sys.Process, HostBridge } fails { DevError } {
     if record.source is .Some(snapshot) && source_record(snapshot.root)? != snapshot {
@@ -324,17 +360,42 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
             if cmd is .Sweep { cpu_slices: true, .. } {
                 let dir = std.path.parent(output) ?? "."
                 record_artifact(mut record, "$dir/cpu.csv")?
+                record_rt_sweep(mut record, output, dir)?
             }
-            if record.identity.backend == "fx-steamos" && (cmd is .Sweep { .. } || cmd is .Abba { .. }) {
+            if cmd is .Sweep { timing, .. } && timing.record_frames {
+                let doc = profile_text(output)?
+                let summary = std.json.decode<RunSummary>(doc) catch { e => fail json_to_dev(e) }
+                if summary.recorded_frames.len() != summary.diagnostics.len() || summary.recorded_frames.is_empty() {
+                    fail value_err("Incomplete frame recording")
+                }
+                let dir = std.path.parent(output) ?? "."
+                for i in 0..summary.diagnostics.len() {
+                    let row = summary.diagnostics[i]
+                    let key = frame_key(row.location, row.motion)?
+                    if summary.recorded_frames[i] != key { fail value_err("Wrong frame key") }
+                    record_artifact(mut record, "$dir/$key.ndb")?
+                    record_artifact(mut record, "$dir/$key.reference.png")?
+                }
+            }
+            match cmd {
+                .Sweep { timing, .. } | .Abba { timing, .. } if timing.replay_frames.is_some() => verify_artifacts(record)?,
+                _ => (),
+            }
+            let bind_images = match cmd {
+                .Sweep { capture, timing, .. } | .Abba { capture, timing, .. } =>
+                    capture || timing.capture_once || record.identity.backend == "fx-steamos",
+                _ => false,
+            }
+            if bind_images {
                 let json = profile_text(output)?
                 let summary = std.json.decode<RunSummary>(json) catch { e => fail json_to_dev(e) }
                 check_platform(summary.identity, record.identity)?
                 let dir = std.path.parent(output) ?? "."
                 for row in summary.results {
-                    if row.capture is .Some(image) { record_artifact(mut record, "$dir/$image")? }
+                    if row.capture is .Some(image) { record_benchmark_capture(mut record, dir, row.tag, image)? }
                 }
                 for row in summary.diagnostics {
-                    if row.capture is .Some(image) { record_artifact(mut record, "$dir/$image")? }
+                    if row.capture is .Some(image) { record_benchmark_capture(mut record, dir, row.tag, image)? }
                 }
             }
         },
@@ -446,6 +507,13 @@ priv fn finish_record(cmd: DevCommand, move record: CommandRecord, result: Resul
         }
         for stage in record.stages {
             if stage_record(stage.name, paths)? != stage { fail runtime_err("FX layer changed during execution") }
+        }
+    }
+    if result.is_ok() && !record.frame_tools.is_empty() {
+        let recording = record.frame_tools.contains_str("dxgi.dll")
+        let current = frame_tools(paths.project, recording)?
+        for name in record.frame_tools.keys_view() {
+            if current.get_view(name) != record.frame_tools.get_view(name) { fail runtime_err("Frame proxy changed during run") }
         }
     }
     let output: view str = match result {

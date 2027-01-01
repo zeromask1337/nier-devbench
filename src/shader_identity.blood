@@ -1,0 +1,71 @@
+namespace devbench
+
+// Original SM5 objects in data000.cpk. Keep exact, stage-specific module
+// identities separate from the profiler's older 16-character pass hints.
+@derive(std.Json)
+pub struct DxbcSource {
+    pub stage: str
+    pub archive: str = "shader.dat"
+    pub name: str
+    pub sha256: str
+}
+
+@derive(Copy, Eq)
+priv enum GameShader {
+    Unknown, PointLights, SelectCube, SaoCopyZ, SaoMain, SaoBlur, SaoUpsample,
+    SkinMask, SkinH, SkinV, CopyTex, Downsample, Bloom, BloomBlur, Sprite,
+}
+
+priv fn game_shader(stage: str, sha: view str) -> GameShader {
+    if sha.len() != 64 { return .Unknown }
+    if stage == "cs" {
+        return match sha {
+            "dd5056e91c4218f5226096846b5a318fcfefa0c5483ea2ba048f08626177a93c" |
+            "8cce316361370ec60b499058cdfeb2a2d5076f1b8c7138c660eabcf2f9441ed1" => .PointLights,
+            "2ffe48ef18902d8b95c8ef63a4a79159d706fc71da0145e876e997fe86bfe5d9" |
+            "693036b98be4109ea0551577517230e4299d751e1efb3d9d40c381f9907eff30" => .SelectCube,
+            _ => .Unknown,
+        }
+    }
+    if stage != "fs" { return .Unknown }
+    match sha {
+        "7d36af4a7d403cf045d107c16401ce1d83678c72b247a8ef6acfef8e55f80b03" => .SaoCopyZ,
+        "ec66121ba2e038f26530e4d08b5092e183341cebb3cd4eacd422746101a65439" => .SaoMain,
+        "1a8b62f77edaf12a8d7b06967415d558245a4da247d71d9b5c593cf325872e1a" => .SaoBlur,
+        "31c2b4b694a5b7e0ca458d66c5289c3574fe57820fb7a54b9ef748bd53bbe4c6" => .SaoUpsample,
+        "bda8d3652b353e56cee8e89cf6282716aabb078158d35dd403385eb5bf3ae8de" => .SkinMask,
+        "b99f66eca72d9edccc2ccdad6232e54a604e56f1854c02bf2d1f0fddb1e6ca00" |
+        "5577271042cbb8bb02f3e452b58a4f51a6a49bafa7cb3223bb8735c3382afd1a" => .SkinH,
+        "024ccbd526d5ba90b6f7349aca2d8f225eb8d4580de4aa860be7fe51d5667381" |
+        "001c0cf78abce78e64ae02a69d41bee739c195e4cbde31f2f1cd67c95b63c545" => .SkinV,
+        "f3343ef332d15200fdc912d30c1190fdc57c76c59283876a8af45097b83d9302" => .CopyTex,
+        "40cb92a17dd8cfefeef1b2f70589e884b5537a1386aa92dab0a606000c60b594" => .Downsample,
+        "b0da3766b08b2951441c297137e0e5b6d670b4925775e4ac649f6ba2be1f2ae8" => .Bloom,
+        "4eb59fc8159f01e050fb630502e4d89dfcebe1c5623a66b82733b25aa0db4e7c" => .BloomBlur,
+        "18183b5eec8960a8b8a1933d29927b24ae996198284fab365f36cdbf62545c3d" |
+        "c107fcc719a323ff4f7ec9156004ff04ed48b58e220655768a25762b8335cc5f" => .Sprite,
+        _ => .Unknown,
+    }
+}
+
+// The two skin mask filenames can contain identical bytecode. The FX
+// sprites establish an effects pass but have no confirmed DXBC identity.
+priv fn dxbc_source(program: GameShader) -> Option<DxbcSource> {
+    let (name, sha256) = match program {
+        .PointLights => ("tilebasedfowardplus.cso", "5862dfdcc924b382795d200f6213bfae41bf2b6b822690c59e020c3147105055"),
+        .SelectCube => ("SelectCubeTex.cso", "4db61d568a98bea7ffbc61690cb8be504687bcc22d78d475ceb6d6e3f98ef998"),
+        .SaoCopyZ => ("saocopyz.pso", "8ab1eb2a4e362c6c2c88e6fc58808ec3878460180f08a4996fc33b5ca6a4fbdb"),
+        .SaoMain => ("saomain.pso", "eb8c4edd220c07bd23dc07a54150a4a525932db0041a6c4f994aefa68f55cead"),
+        .SaoBlur => ("saoblur.pso", "accc9a7eee96b53e2ae8456220b58fbdc2ace5fa08a5be8d90c92972043b7bd0"),
+        .SaoUpsample => ("saoupsampling.pso", "699e1af833d0e371933f2a7afa00247c0b360fbe42017fb8dadf07f41c114c98"),
+        .SkinH => ("filtershadersssssblurh.pso", "e72169ed9864f75adef9c2e90393cbc8ea254db3e77e2e15e82f07610a9163a8"),
+        .SkinV => ("filtershadersssssblurv.pso", "a83db0d8e17685fceff047077b62f377763a1cf10167cdd7a75ac98c13e2741e"),
+        .CopyTex => ("filtershadercopytex.pso", "b987f26a91e9ae81b70283bec4551af0467f227639dbf82248264fac4d2e61a5"),
+        .Downsample => ("filterdownsample.pso", "3c83196853b552873b0ce4dbfc914cc251c578c0b312629f57947cbfd98437c1"),
+        .Bloom => ("filterbloom.pso", "bed5649d310725d4522d1fedda4ca79936dded6a7a43ade805c190a6a4cfa99c"),
+        .BloomBlur => ("filterbloomblur_ps.pso", "0e3fc3f2012edccb9040942e2470521774b37aad7ac96a640ef1a02e8c644fe6"),
+        _ => { return .None },
+    }
+    .Some(DxbcSource { stage: if name.ends_with(".cso") { "cs" } else { "fs" },
+        archive: if program == .CopyTex { "shader2.dat" } else { "shader.dat" }, name, sha256 })
+}

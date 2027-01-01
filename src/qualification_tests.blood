@@ -236,7 +236,7 @@ test "qualification rejects mixed plans, mutable aliases, previews and A/B toggl
         let a = save_control(paths, "first", QUALIFY_SWEEP, std.json.encode(qualification_fixture(1)))?
         let json = std.json.encode(qualification_fixture(2))
         for flag in ["--opt NIER_A=2", "--warmup 1", "--seconds 5", "--profile-draws", "--capture-once",
-                     "--no-stabilize", "--keep-steam", "--dry-run", "--motion still,still"] {
+                     "--no-stabilize", "--hold-enemies", "--keep-steam", "--dry-run", "--motion still,still"] {
             let b = save_control(paths, "other", "$QUALIFY_SWEEP $flag", json)?
             assert (try run_qualification(paths, "--command sweep $a $b")).is_err()
         }

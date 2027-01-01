@@ -1,0 +1,85 @@
+namespace devbench
+
+// Completed calls between two CPU publications can include work on other
+// threads. Keep them out of the inclusive scene tree and its share arithmetic.
+priv const CPU_ENGINE_SUFFIX: str = ",main_draw_us,main_draw_calls,ot_replay_us,ot_replay_calls,d3d11_flush_sample_us,d3d11_flush_samples,d3d11_flush_calls,mrb_full_gc_us,mrb_full_gc_calls,worker_join_us,worker_join_calls,lane0_work_us,lane0_work_calls,worker_work_us,worker_work_calls"
+priv const ENGINE_NAMES: [str; 7] = [
+    "main_draw", "ot_replay", "d3d11_flush_sample", "mrb_full_gc", "worker_join", "lane0_work", "worker_work",
+]
+
+@derive(Copy)
+priv struct EngineInterval {
+    us: [u64; 7] = [0u64; 7]
+    calls: [u64; 7] = [0u64; 7]
+    flush_calls: u64 = 0
+}
+
+priv fn engine_interval(fields: [view str]) -> EngineInterval fails { DevError } {
+    for field in fields {
+        if field.is_empty() { fail value_err("Missing engine CPU counter") }
+    }
+    let row = EngineInterval { flush_calls: profile_uint(fields[6])? }
+    for i in 0..ENGINE_NAMES.len() {
+        let start = 2 * i + (if i > 2 { 1u64 } else { 0u64 })
+        row.us[i] = profile_uint(fields[start])?
+        row.calls[i] = profile_uint(fields[start + 1])?
+        if (row.calls[i] == 0) != (row.us[i] == 0) { fail value_err("Inconsistent ${ENGINE_NAMES[i]} duration and calls") }
+    }
+    if row.calls[2] > row.flush_calls { fail value_err("More timed flushes than total flushes") }
+    row
+}
+
+priv struct EngineTotals {
+    sum: EngineInterval = EngineInterval{}
+    active: [u64; 7] = [0u64; 7]
+    max_us: [u64; 7] = [0u64; 7]
+}
+
+priv fn engine_sum(a: u64, b: u64) -> u64 fails { DevError } {
+    if b > std.u64.MAX - a { fail value_err("Engine CPU counter overflow") }
+    a + b
+}
+
+priv fn accumulate_engine_interval(mut totals: EngineTotals, row: EngineInterval) fails { DevError } {
+    for i in 0..ENGINE_NAMES.len() {
+        if row.calls[i] == 0 { continue }
+        totals.sum.calls[i] = engine_sum(totals.sum.calls[i], row.calls[i])?
+        totals.sum.us[i] = engine_sum(totals.sum.us[i], row.us[i])?
+        totals.active[i] += 1
+        totals.max_us[i] = std.num.max(totals.max_us[i], row.us[i])
+    }
+    totals.sum.flush_calls = engine_sum(totals.sum.flush_calls, row.flush_calls)?
+}
+
+priv fn write_engine_totals(mut w: std.json.Writer, totals: EngineTotals) {
+    w.key("engine_intervals")
+    w.begin_object()
+    w.field_u64("d3d11_flush_calls", totals.sum.flush_calls)
+    for i in 0..ENGINE_NAMES.len() {
+        let calls = totals.sum.calls[i]
+        let us = totals.sum.us[i].to_f64()
+        w.key(ENGINE_NAMES[i])
+        w.begin_object()
+        w.field_u64("calls", calls)
+        w.field_f64("total_ms", us / 1000.0)
+        w.field_f64("mean_call_us", if calls == 0 { 0.0 } else { us / calls.to_f64() })
+        w.field_u64("active_intervals", totals.active[i])
+        w.field_f64("max_interval_ms", totals.max_us[i].to_f64() / 1000.0)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn trace_engine_interval(mut w: std.json.Writer, ts: f64, row: EngineInterval) {
+    w.begin_object()
+    w.field_str("ph", "C")
+    w.field_u64("pid", 1)
+    w.field_u64("tid", 0)
+    w.field_str("name", "Engine interval totals (us)")
+    w.field_f64("ts", ts)
+    w.key("args")
+    w.begin_object()
+    for i in 0..ENGINE_NAMES.len() { w.field_u64(ENGINE_NAMES[i], row.us[i]) }
+    w.end_object()
+    w.end_object()
+}

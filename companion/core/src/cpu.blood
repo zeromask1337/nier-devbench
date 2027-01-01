@@ -1,6 +1,6 @@
 namespace companion
 
-// Slots 0 and 1 are inclusive. The other slots follow the gameplay calls.
+// Scene, 13 gameplay calls, then seven cross-thread phase aggregates.
 @repr(C) @derive(Copy)
 priv struct CpuTimer {
     calls: u64 = 0
@@ -18,7 +18,7 @@ priv fn CpuTimer.merge(mut t: CpuTimer, sample: CpuTimer) {
 }
 
 @repr(C) @derive(Copy)
-priv struct CpuTimings { timers: [CpuTimer; 14] = [CpuTimer{}; 14] }
+priv struct CpuTimings { timers: [CpuTimer; 21] = [CpuTimer{}; 21] }
 
 // Sum QPC differences before rounding. Applying the one-microsecond minimum
 // to each call separately can make a repeated site exceed its whole scene.
@@ -66,6 +66,8 @@ priv struct CpuRow {
     sim_veto: u32 = 0
     enemy_stop_mask: u32 = 0
     offsets: [u64; 13] = [0u64; 13]
+    phases: [PhaseTotal; 7] = [PhaseTotal{}; 7]
+    flush_calls: u64 = 0
 }
 
 @repr(C) @derive(Copy)
@@ -73,14 +75,20 @@ priv struct CpuStats {
     totals: CpuTimings = CpuTimings{}
     last: CpuRow = CpuRow{}
     profile: u8 = 0
+    flush_calls: u64 = 0
 }
 
-priv fn cpu_observe(mut stats: CpuStats, timings: CpuTimings, row: CpuRow) {
+priv fn cpu_observe(mut stats: CpuStats, timings: CpuTimings, row: CpuRow, untimed: u64 = 0) {
     stats.last = row
     for i in 0..timings.timers.len() {
         stats.totals.timers[i].merge(timings.timers[i])
-        stats.last.us[i] = timings.timers[i].total_us
+        let t = timings.timers[i]
+        if i < row.us.len() { stats.last.us[i] = t.total_us }
+        else { stats.last.phases[i - row.us.len()] = PhaseTotal { us: t.total_us, calls: t.calls } }
     }
+    let count = untimed + stats.totals.timers[row.us.len() + FLUSH_SAMPLE].calls
+    stats.last.flush_calls = count - stats.flush_calls
+    stats.flush_calls = count
 }
 
 // Convert the difference first. Zero in a duration column means skipped.
@@ -162,9 +170,10 @@ priv fn publish_cpu(image: u64, tick: i64, tid: u32, start: i64, end: i64) needs
         if calls.count == 1 { row.offsets[i] = cpu_us(calls.start - start, frequency) }
         if calls.count > 1 { row.offsets[i] = std.u64.MAX }
     }
+    let untimed = if load<u8>(slot(CPU_PROFILE)) != 0 { take_phases(mut timings, frequency) } else { 0u64 }
     Win.lock(slot(CPU_LOCK))
     let stats = load<CpuStats>(slot(CPU_STATS))
-    cpu_observe(mut stats, timings, row)
+    cpu_observe(mut stats, timings, row, untimed)
     store(slot(CPU_STATS), stats)
     let queue = load<CpuQueue>(slot(CPU_QUEUE))
     let wake = false

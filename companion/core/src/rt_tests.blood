@@ -1,0 +1,157 @@
+namespace companion
+
+test "RT ABI slots and near branches preserve argument registers and instruction boundaries" {
+    assert CPU_QUEUE + std.mem.size_of<CpuQueue>() <= RT_LOCK
+    assert RT_LOCK + 8 == RT_BASE && RT_BASE + 8 <= 4096
+    assert RT_STUBS + 16 * RT_PATCHES.len() == 4096
+    assert dds_addr(0, 2 * DDS_ROWS) <= 512 * 1024
+    let dest = [RT_SETUP, RT_FACTORY, DDS_FACTORY]
+    for i in 0..RT_PATCHES.len() {
+        let s = RT_PATCHES[i]
+        assert s.rva % 4096 + s.len <= 4096
+        if i < 3 {
+            let code = [0u8; 5]
+            for j in 0..5u64 { code[j] = s.original[j] }
+            assert s.len == 5 && call_destination(s.rva, code) == dest[i]
+        } else {
+            assert s.rva == 0x2562cd && s.len == 7
+            assert s.original == [0x41u8, 0xff, 0x92, 0x70, 1, 0, 0]
+        }
+        let addr = 0x140000000 + s.rva
+        let code = [0u8; 7]
+        for page in [0x130000000u64, 0x150000000u64] {
+            let stub = page + RT_STUBS + i * 16
+            assert rt_encode(s, addr, stub, mut code)
+            if i == 3 { assert code[..3] == [0x48u8, 0xff, 0x15] }
+            else { assert code[0] == (if i == 1 { 0xe9u8 } else { 0xe8u8 }) }
+            let rel = [0u8; 5]
+            for j in 0..4u64 { rel[j + 1] = code[s.len - 4 + j] }
+            assert call_destination(addr + s.len - 5, rel) == stub
+        }
+        assert !rt_encode(s, addr, addr + s.len + 2147483648, mut code)
+        assert !rt_encode(s, addr, addr + s.len - 2147483649, mut code)
+    }
+}
+
+test "D3D texture descriptors preserve all counts, flags and mip dimensions" {
+    let ms = texture_desc(3, [1920, 1080, 1, 2, 10, 4, 7, 0, 40, 0, 4])
+    assert ms.dimension == 2 && ms.quality == 7 && ms.layers == 2 && ms.misc == 4 && ms.bind == 40
+    assert logical_bytes(ms) == 1920 * 1080 * 8 * 2 * 4
+    let line = texture_desc(2, [9, 4, 6, 61, 1, 8, 0, 4, 0, 0, 0])
+    assert line.dimension == 1 && line.samples == 1 && line.usage == 1
+    assert logical_bytes(line) == (9 + 4 + 2 + 1) * 6
+    let volume = texture_desc(4, [7, 5, 3, 3, 28, 1, 8, 0, 0, 0, 0])
+    assert volume.dimension == 3 && volume.mips == 3 && volume.layers == 1
+    assert logical_bytes(volume) == (7 * 5 * 3 + 3 * 2 + 1) * 4
+    let bc = texture_desc(3, [9, 5, 4, 6, 71, 1, 0, 1, 8, 0, 4])
+    assert logical_bytes(bc) == (3 * 2 + 1 + 1 + 1) * 8 * 6
+    bc.format = 99
+    assert logical_bytes(bc) == 864
+    for f in [0u32, 103, 200, std.u32.MAX] {
+        bc.format = f
+        assert logical_bytes(bc) == 0
+    }
+    let invalid = ms
+    invalid.width = std.u32.MAX
+    assert logical_bytes(invalid) == 0
+    invalid = ms
+    invalid.mips = 0
+    assert logical_bytes(invalid) == 0
+    invalid.mips = 15
+    assert logical_bytes(invalid) == 0
+    assert mip_bytes(66, 9, 3) == 6 && mip_bytes(68, 3, 2) == 16
+    assert mip_bytes(80, 5, 2) == 16 && mip_bytes(84, 5, 2) == 32
+    assert mip_bytes(2, 2, 2) == 64 && mip_bytes(7, 2, 2) == 48
+    assert mip_bytes(41, 5, 6) == 120 && mip_bytes(54, 2, 3) == 12
+}
+
+test "RT snapshot path and advertised capability follow the profiled CPU log" {
+    let msg = Message{}
+    let log = CpuLog{}
+    for c in b"Z:\\foo/prof/cpu.csv" { log.path[log.len] = c; log.len += 1 }
+    rt_path(log, mut msg)
+    assert msg.data[..msg.used] == b"Z:\\foo/prof/rt.json\0"
+    let off = cpu_reply(CpuStats{}, CpuQueue{}, mut msg)
+    assert (try std.json.Cursor.new(msg.data[..off]).field("rt_tracking")).is_err()
+    let on = cpu_reply(CpuStats { profile: 1 }, CpuQueue{}, mut msg)
+    assert std.json.Cursor.new(msg.data[..on]).field("rt_tracking")?.as_bool()?
+}
+
+test "RT logical totals flag unknown layouts and overflow without wrapping" {
+    let totals = CreationTotals{}
+    rt_add(mut totals, 0)
+    rt_add(mut totals, std.u64.MAX)
+    rt_add(mut totals, 1)
+    assert totals.created == 3 && totals.unknown_sizes == 1 && totals.overflow == 1
+    let depth = DepthCopies{}
+    observe_depth(mut depth, 1, 1)
+    observe_depth(mut depth, 7, 0)
+    observe_depth(mut depth, 6, 9)
+    assert depth.calls == 3 && depth.source == 3 && depth.destination == 2 && depth.same == 1
+}
+
+test "depth-copy probes preserve raw ULONGs and use disjoint storage" {
+    let s = RefSamples{}
+    observe_refs(mut s, std.u32.MAX, std.u32.MAX - 1)
+    observe_refs(mut s, 0, std.u32.MAX)
+    observe_refs(mut s, 0, 0)
+    observe_refs(mut s, 5, 4)
+    assert s.samples == 4 && s.inconsistent == 2
+    assert s.add_ref.first == std.u32.MAX && s.add_ref.last == 5 && s.add_ref.minimum == 0
+    assert s.release.first == std.u32.MAX - 1 && s.release.last == 4 && s.release.maximum == std.u32.MAX
+    assert ref_addr(0, 0) >= std.mem.size_of<RtHeader>()
+    assert ref_addr(0, 1) + std.mem.size_of<RefSamples>() <= object_addr(0, 0)
+    assert object_addr(0, 2 * DEPTH_OBJECTS) <= target_addr(0, 0)
+}
+
+test "depth identities require a verified private tag and never reuse a failed slot" {
+    let tags = DepthTags { issued: 64, verified: 1 | (1u64 << 63) }
+    assert known_tag(tags, 4, DEPTH_TOKEN + 1) == 1
+    assert known_tag(tags, 4, DEPTH_TOKEN + 64) == 64
+    for value in [0u32, DEPTH_TOKEN, DEPTH_TOKEN + 2, DEPTH_TOKEN + 65, std.u32.MAX] {
+        assert known_tag(tags, 4, value) == 0
+    }
+    assert known_tag(tags, 8, DEPTH_TOKEN + 1) == 0
+    assert known_tag(DepthTags{}, 4, DEPTH_TOKEN + 1) == 0
+}
+
+priv fn check_depth_row(o: DepthObject, complete: bool) -> str fails { std.Malformed } {
+    let w = Message{}
+    write_depth_object(mut w, 1, o, complete)
+    assert w.used < 2048
+    std.text.from_utf8_slice(w.data[..w.used])?
+}
+
+test "shared depth resources contribute both results once and growth is per object across gaps" {
+    let o = DepthObject{}
+    observe_object(mut o, 1, true, true, RefProbe { available: true, added: 5, released: 4 })
+    let single = check_depth_row(o, true)?
+    assert single.contains("\"release_delta\":null") && single.contains("\"strictly_increasing\":null")
+    observe_object(mut o, 3, false, true, RefProbe { available: true, added: 6, released: 5 })
+    observe_object(mut o, 7, true, true, RefProbe { available: true, added: 8, released: 7 })
+    assert o.source == 2 && o.destination == 3 && o.both == 2 && o.refs.samples == 3
+    let clean = check_depth_row(o, true)?
+    assert clean.contains("\"get_resource_results\":5") && clean.contains("\"results_after_first_copy\":3")
+    assert clean.contains("\"release_delta\":3") && clean.contains("\"matches_get_resource_growth\":true")
+    assert check_depth_row(o, false)?.contains("\"matches_get_resource_growth\":null")
+    observe_object(mut o, 8, true, false, RefProbe { available: true, added: 11, released: 10 })
+    let excess = check_depth_row(o, true)?
+    assert excess.contains("\"strictly_increasing\":true") && excess.contains("\"matches_get_resource_growth\":false")
+    observe_object(mut o, 9, true, false, RefProbe { available: true, added: 4, released: 3 })
+    observe_object(mut o, 10, true, false, RefProbe { available: true, added: 4, released: 3 })
+    assert o.decreases == 1 && o.unchanged == 1 && o.exact_steps == 2
+    let falling = check_depth_row(o, true)?
+    assert falling.contains("\"release_delta\":-1") && falling.contains("\"strictly_increasing\":false")
+}
+
+test "zero, inconsistent or unavailable probe results cannot establish growth" {
+    for probe in [RefProbe{}, RefProbe { available: true, added: 1, released: 0 },
+                  RefProbe { available: true, added: 20, released: 5 }] {
+        let o = DepthObject{}
+        observe_object(mut o, 1, true, false, RefProbe { available: true, added: 5, released: 4 })
+        observe_object(mut o, 2, true, false, probe)
+        observe_object(mut o, 3, true, false, RefProbe { available: true, added: 7, released: 6 })
+        let json = check_depth_row(o, true)?
+        assert json.contains("\"strictly_increasing\":null") && json.contains("\"matches_get_resource_growth\":null")
+    }
+}

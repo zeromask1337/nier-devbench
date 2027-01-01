@@ -50,6 +50,7 @@ priv struct ControlConfiguration {
     seconds: f64
     warmup: f64
     stabilize: bool
+    hold_enemies: bool
     profile: bool
     profile_draws: bool
     capture: bool
@@ -88,7 +89,7 @@ priv fn control_configuration(record: CommandRecord, plan: BenchmarkPlan, catalo
     ControlConfiguration {
         build: stage.name.clone(), build_evidence: stage.evidence.clone(), options: plan.arm_options[0].clone(),
         locations: plan.locations.clone(), motions: plan.motions.clone(), seconds: plan.seconds, warmup: plan.warmup,
-        stabilize: plan.stabilize, profile: plan.profile, profile_draws: plan.profile_draws,
+        stabilize: plan.stabilize, hold_enemies: plan.hold_enemies, profile: plan.profile, profile_draws: plan.profile_draws,
         capture: plan.capture, capture_once: plan.capture_once, keep_steam: plan.keep_steam,
     }
 }
@@ -330,6 +331,7 @@ priv fn qualify_controls(command: str, controls: Vec<str>, policy: Qualification
         let cmd = parse_command(record.argv) catch { _ => fail value_err("Invalid control arguments in $id") }
         if benchmark_preview(cmd) { fail value_err("Cannot qualify a preview") }
         let plan = benchmark_plan(cmd, catalog, paths)?
+        if plan.replay_frames.is_some() { fail value_err("Renderer replay cannot qualify a live scene") }
         let config = control_configuration(record, plan, catalog, paths)?
         if configuration is .Some(previous) && previous != config {
             fail value_err("Control $id differs in build, settings or scenario grid")

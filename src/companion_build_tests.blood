@@ -31,9 +31,12 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
             assert wine.is_empty()
             return
         }
-        let build = std.sys.command(std.path.join(root, "companion/build.sh"))
+        let fixtures = std.r#test.TempDir.new()?
+        defer fixtures.close()?
+        let snapshots = fixtures.join("snapshots")?
+        let build = std.sys.command("/usr/bin/env")
         build.cwd = root.clone()
-        build.args = ["--check"]
+        build.args = ["DEVBENCH_TEST_RT_EXPORT=$snapshots", std.path.join(root, "companion/build.sh"), "--check"]
         build.timeout_ns = 120_000_000_000
         let out = std.sys.Process.run_status(build)?
         let combined = "${out.stdout}\n${out.stderr}"
@@ -45,6 +48,10 @@ test "companion x64 DLL build, NX sections, XInput ordinals, and standalone impo
         if !wine.is_empty() {
             assert combined.contains("Windows companion callbacks and DLL load passed")
             assert combined.contains("Windows CPU writer verified 250,001 rows across four segments")
+            assert combined.contains("Windows RT and DDS callbacks, depth copy and repeated snapshots verified")
+            for name in ["rt-clean", "rt-reused", "rt-opaque", "rt-pending", "rt"] {
+                let _ = read_rt_snapshot("$snapshots/$name.json")?
+            }
         }
 
         // 1. x64 DLL, NX-compat, zero RWX sections

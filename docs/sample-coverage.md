@@ -77,14 +77,57 @@ checks the available audit counters against that reconstruction. Old zero
 capture. The recorded layout covers pipeline raster state, the first color
 view and the depth view available to the layer.
 
+### Dynamic raster sample counts
+
+The profiler reads the sample count at draw time. A static pipeline supplies
+its own count. For `VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT`, the layer
+tracks `vkCmdSetRasterizationSamplesEXT` on each command buffer, including
+commands recorded before a burst. DXVK can leave a zero in both fragment
+libraries when the state is dynamic. The layer carries the declaration
+through [graphics pipeline library links](https://docs.vulkan.org/refpages/latest/refpages/source/VkGraphicsPipelineLibraryCreateInfoEXT.html)
+and ignores the placeholder, even when it is nonzero. On an executable
+link the [Vulkan subset rules](https://docs.vulkan.org/refpages/latest/refpages/source/VkGraphicsPipelineLibraryCreateInfoEXT.html)
+distinguish an explicit inline fragment subset from a link with no
+inline state. With a nonempty library list and no subset declaration,
+the layer ignores both inline sample pointers.
+
+The setter can precede or follow a dynamic bind. A static sample-count
+bind, secondary command execution, a reset or a new recording invalidates
+the previous value. See the [Vulkan dynamic state rules](https://docs.vulkan.org/spec/latest/chapters/pipelines.html#pipelines-dynamic-state).
+Missing library records, missing setters and invalid sample counts leave
+`raster_samples` at zero. Attachment counts cannot establish a raster count.
+
+In `shaders.csv`, each effective count for a dynamic pipeline has a distinct
+`pipeline` ID. Parent totals and timed child draws share that ID, including
+when a later draw switches back to the same count. The frame log still
+counts Vulkan pipeline creations. The audit counts each parent draw once.
+The [historical Desert Center bursts](phase0-baseline.md#sampling-and-limits)
+retain their two unknown R26 counts. In a [fresh native 8× capture](phase0-followup.md#native-8-msaa)
+the layer resolved both draws as sample-shaded. The original renderer
+failed with 26 violations, including 24 R32 cutouts. The corrected
+renderer passed the same strict check without any unknown counts.
+
+For an offline regression test, run `./tests/vulkan-samples.sh` with C++20
+and Vulkan headers. It uses a fake loader and driver to check library links,
+setter forwarding, timestamp order and published rows without a GPU. On
+Linux x86-64, build the shared layer first with `./layers/build.sh`. On
+macOS the test builds a native Blood archive with test substitutes for
+the Linux registry, idle lookup and atomic imports.
+
 ## Validation logs
 
 The `vvl` summary reports `vvl_log_status`. Missing, empty or whitespace-only
-game and Proton logs yield `no_log_data` and omit `vvl_errors`. With usable
+game, Proton and private validation logs yield `no_log_data` and omit `vvl_errors`. With usable
 text, `diagnostics` or `no_diagnostics` accompanies the count of lines
 containing `Validation Error`, `VUID-` or `SYNC-HAZARD`. A count of zero means
 the scan found no matches. It does not establish that the validation layer
-or synchronization validation was active.
+or synchronization validation was active. The runner requests informational
+output in the session's `validation.log`. Check `vvl_activation` for the
+layer's startup report and the list of enabled checks. Recent layers print
+`- Core Checks` and `- Synchronization` under `Current Validation Enabled`.
+Older layers report `Current Enables`. A settings warning or an entry in
+the disabled list cannot confirm activation. When the enabled checks are
+absent, treat activation as unconfirmed.
 
 `vvl_examples` keeps up to eight matching lines of at most 4096 bytes each.
 Longer lines still count toward `vvl_errors`. Add `--profile-draws` to

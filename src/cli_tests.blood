@@ -594,3 +594,53 @@ test "cli validation logging preserves example limits without hiding synchroniza
         assert summary.vvl_examples.len() == 8 && summary.vvl_examples[0] == line
     }
 }
+
+test "DXGI engine host status is preserved per session without inferring activation from silence" {
+    provide { std.sys.MemFs } {
+        let session = SessionInfo { backend: "linux-nvidia", id: "s1", build: "candidate", log_dir: "/" }
+        let summary = RunSummary { identity: Platform {}, command: "abba" }
+        let path = "/NieRAutomata_dxgi.log"
+        engine_host_log(session, mut summary)?
+        assert summary.engine_host.is_empty()
+        let marker = r#"info:  nier_engine_opt {"schema":1,"initialized":true,"status":"verified","active_patches":0,"features":{"NVR_OPT_STATE_FLUSH":{"enabled":0}}}"#
+        std.sys.write_text(path, "info:  DXVK\n$marker\r\n")?
+        engine_host_log(session, mut summary)?
+        assert summary.engine_host.get("s1")?.get("status")?.as_str() == .Some("verified")
+        session.id = "s2"
+        std.sys.write_text(path, r#"warn:  nier_engine_opt {"schema":1,"initialized":false,"status":"load_failed","active_patches":0}"#)?
+        engine_host_log(session, mut summary)?
+        assert summary.engine_host.get("s2")?.get("initialized")?.as_bool() == .Some(false)
+        for bad in ["$marker\n$marker", "info:  nier_engine_opt {}", "warn:  nier_engine_opt {", "info:  nier_engine_opt ${"a".repeat(4096)}",
+                    r#"warn:  nier_engine_opt {"schema":1,"initialized":true,"status":"verified","active_patches":0}"#,
+                    r#"info:  nier_engine_opt {"schema":1,"initialized":false,"status":"load_failed","active_patches":0}"#] {
+            std.sys.write_text(path, bad)?
+            assert (try engine_host_log(session, mut summary)).is_err()
+        }
+        session.build = "stock"
+        engine_host_log(session, mut summary)?
+        assert summary.engine_host.len() == 2
+    }
+}
+
+test "VVL retains explicit activation details and reads the private validation log" {
+    provide { std.sys.MemFs } {
+        let session = SessionInfo { id: "vvl", build: "stock", log_dir: "/" }
+        let summary = RunSummary { identity: Platform {}, command: "vvl" }
+        std.sys.write_text("/validation.log", "Khronos Validation Layer Active:\n  Current Enables: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.len() == 2 && summary.vvl_errors == .Some(0)
+        std.sys.write_text("/validation.log", "Validation Information: [ CURRENT-VALIDATION-ENABLED ] | MessageID = 0xfd7b2292\nvkCreateInstance(): Current Validation Enabled:\n  - Core Checks\n  - Object lifetime\n  - Synchronization\n\nObjects: 1\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.len() == 4 && summary.vvl_errors == .Some(0)
+        assert summary.vvl_activation[2] == "- Core Checks" && summary.vvl_activation[3] == "- Synchronization"
+        std.sys.write_text("/validation.log", "vkCreateInstance(): Current Validation Enabled:\n  - Core Checks\nvkCreateInstance(): Current Validation Disabled:\n  - Synchronization\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.len() == 2 && summary.vvl_activation[1] == "- Core Checks"
+        std.sys.write_text("/validation.log", "  - Synchronization\nDeprecated: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.is_empty()
+        std.sys.write_text("/validation.log", "SYNC-HAZARD-WRITE-AFTER-WRITE\n")?
+        session_logs(session, 0, mut summary)?
+        assert summary.vvl_activation.is_empty() && summary.vvl_errors == .Some(1)
+    }
+}

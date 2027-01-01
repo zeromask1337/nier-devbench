@@ -52,6 +52,13 @@ priv fn validate_image(image: u64) -> u64 needs { Win, std.Unsafe } {
 // All selected unaligned calls must change together. Build the handle
 // list first. Never allocate, log, or acquire a user lock while a peer is
 // suspended. Every exit resumes all paused threads in reverse order.
+@repr(C) @derive(Copy)
+priv struct Peer {
+    handle: u64
+    id: u32
+    seen: u32 = 0
+}
+
 priv struct Peers {
     handles: u64 = 0
     count: u64 = 0
@@ -59,16 +66,22 @@ priv struct Peers {
     paused: u64 = 0
 }
 
-priv fn Peers.push(mut p: Peers, h: u64) -> bool needs { Win, std.Unsafe } {
+priv fn Peers.at(p: Peers, i: u64) -> u64 {
+    p.handles + i * std.mem.size_of<Peer>()
+}
+
+priv fn Peers.push(mut p: Peers, h: u64, id: u32) -> bool needs { Win, std.Unsafe } {
     if p.count == p.capacity {
+        if p.capacity >= 4096 { return false }
         let n = if p.capacity == 0 { 32u64 } else { p.capacity * 2 }
-        let addr = if p.handles == 0 { Win.alloc(Win.heap(), 0, n * 8) }
-            else { Win.resize(Win.heap(), 0, p.handles, n * 8) }
+        let bytes = n * std.mem.size_of<Peer>()
+        let addr = if p.handles == 0 { Win.alloc(Win.heap(), 0, bytes) }
+            else { Win.resize(Win.heap(), 0, p.handles, bytes) }
         if addr == 0 { return false }
         p.handles = addr
         p.capacity = n
     }
-    store(p.handles + p.count * 8, h)
+    store(p.at(p.count), Peer { handle: h, id })
     p.count += 1
     true
 }
@@ -83,10 +96,15 @@ priv fn Peers.collect(mut p: Peers) -> bool needs { Win, std.Unsafe } {
     if Win.first(snap, mut e) == 0 { return false }
     loop {
         if e.pid == pid && e.id != tid {
-            let h = Win.open_thread(0x802, 0, e.id)
+            // THREAD_QUERY_LIMITED_INFORMATION | GET_CONTEXT | SUSPEND_RESUME
+            let h = Win.open_thread(0x80a, 0, e.id)
             if h != 0 {
                 // IDs can be reused between the snapshot and OpenThread.
-                if Win.owner(h) != pid || !p.push(h) {
+                let owner = Win.owner(h)
+                if owner != pid {
+                    let _ = Win.close(h)
+                    if owner == 0 { return false }
+                } else if !p.push(h, e.id) {
                     let _ = Win.close(h)
                     return false
                 }
@@ -97,29 +115,129 @@ priv fn Peers.collect(mut p: Peers) -> bool needs { Win, std.Unsafe } {
     }
 }
 
-priv fn Peers.pause(mut p: Peers) -> bool needs { Win, std.Unsafe } {
+// A second Toolhelp snapshot can allocate on the process heap while its
+// owner is suspended. Walk just this process through the native iterator
+// instead. Require a one-to-one match, including the calling thread, and
+// an explicit end of enumeration. No logging or heap operations here.
+priv fn Peers.stable(p: Peers, iterator: u64) -> bool needs { Win, std.Unsafe } {
+    let self_id = Win.tid()
+    let self_seen = false
+    let current = 0u64
+    let matched = 0u64
+    loop {
+        let next = 0u64
+        let status = Win.next_peer(iterator, Win.process(), current, 0x800, 0, 0, mut next)
+        if current != 0 { let _ = Win.close(current) }
+        if status == 0x8000001a { return self_seen && matched == p.paused } // STATUS_NO_MORE_ENTRIES
+        if status != 0 || next == 0 { return false }
+        current = next
+        let id = Win.thread_id(current)
+        if id == self_id && !self_seen { self_seen = true; continue }
+        let found = false
+        for i in 0..p.paused {
+            let entry = load<Peer>(p.at(i))
+            if entry.id == id && entry.seen == 0 {
+                entry.seen = 1
+                store(p.at(i), entry)
+                matched += 1
+                found = true
+                break
+            }
+        }
+        if !found { let _ = Win.close(current); return false }
+    }
+}
+
+// A suspended peer could be stopped on the original three-byte CALL,
+// or on the rel32 CALL after leading NOPs during removal. Never restart
+// such a thread in the middle of a different instruction.
+priv fn inside_phase_patch(image: u64, rip: u64) -> bool {
+    if rip < image { return false }
+    let rva = rip - image
+    if rva > HOLD_SITE && rva < HOLD_SITE + 10 { return true }
+    for i in FIRST_PHASE..HOOK_COUNT {
+        let at = hook_site(i)
+        if rva > at && rva < at + hook_width(i) { return true }
+    }
+    false
+}
+
+priv fn Peers.freeze(mut p: Peers, profile: bool, iterator: u64) -> bool needs { Win, std.Unsafe } {
     if !p.collect() { return false }
     while p.paused < p.count {
-        if Win.suspend(load<u64>(p.handles + p.paused * 8)) == std.u32.MAX { return false }
+        let handle = load<Peer>(p.at(p.paused)).handle
+        if Win.suspend(handle) == std.u32.MAX { return false }
         p.paused += 1
     }
-    true
+    // SuspendThread alone can return before the thread actually stops.
+    for i in 0..p.paused {
+        let ctx = ThreadContext{}
+        if Win.context(load<Peer>(p.at(i)).handle, mut ctx) == 0 ||
+            (profile && inside_phase_patch(base(), ctx.rip)) { return false }
+    }
+    p.stable(iterator)
 }
 
 priv fn Peers.close(mut p: Peers) needs { Win, std.Unsafe } {
     while p.paused != 0 {
         p.paused -= 1
-        let _ = Win.resume(load<u64>(p.handles + p.paused * 8))
+        let _ = Win.resume(load<Peer>(p.at(p.paused)).handle)
     }
-    for i in 0..p.count { let _ = Win.close(load<u64>(p.handles + i * 8)) }
+    for i in 0..p.count { let _ = Win.close(load<Peer>(p.at(i)).handle) }
     if p.handles != 0 { let _ = Win.free(Win.heap(), 0, p.handles) }
+    p = Peers{}
 }
+
+priv fn peer_iterator() -> u64 needs { Win, std.Unsafe } {
+    let library = Win.library(c"ntdll.dll".as_ptr())
+    if library == 0 { return 0 }
+    Win.proc(library, c"NtGetNextThread")
+}
+
+priv fn Peers.pause(mut p: Peers, profile: bool) -> bool needs { Win, std.Unsafe } {
+    let iterator = peer_iterator()
+    if iterator == 0 { return false }
+    // Retry only transient acquisition failures. A new peer, exiting thread
+    // or interior RIP always releases the whole set before the next attempt.
+    for attempt in 0..8 {
+        if p.freeze(profile, iterator) { return true }
+        p.close()
+        if attempt != 7 { Win.sleep(1) }
+    }
+    false
+}
+
+// Wine fixture only. Internalized away from the shipping DLL.
+@c_fn("ndb_test_peers")
+priv fn abi_peers() -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let iterator = peer_iterator()
+        if iterator == 0 { return 0 }
+        let peers = Peers{}
+        // The fixture owns a live worker, so an empty snapshot must fail.
+        if peers.stable(iterator) { return 0 }
+        for profile in [false, true] {
+            if !peers.pause(profile) { return 0 }
+            let count = peers.paused
+            peers.close()
+            if count == 0 || peers.handles != 0 || peers.count != 0 { return 0 }
+        }
+        1
+    } }
+}
+
+priv const FIRST_PHASE: u64 = 15
+priv const FIRST_RT: u64 = 27
+priv const HOOK_COUNT: u64 = 31
+priv const STUB_SIZE: u64 = 48
 
 @repr(C) @derive(Copy)
 priv struct Hooks {
     page: u64 = 0
     count: u64 = 2
-    changed: [[u8; 5]; 15] = [[0u8; 5]; 15]
+    hold: bool = false
+    hold_call: [u8; 10] = [0u8; 10]
+    changed: [[u8; 7]; 31] = [[0u8; 7]; 31]
 }
 
 priv fn reserve_near(image: u64, size: u64) -> u64 needs { Win } {
@@ -142,11 +260,34 @@ priv fn reserve_near(image: u64, size: u64) -> u64 needs { Win } {
 }
 
 priv fn hook_site(i: u64) -> u64 {
+    if i >= FIRST_RT { return RT_PATCHES[i - FIRST_RT].rva }
+    if i >= FIRST_PHASE { return PHASE_SITES[i - FIRST_PHASE].call }
     if i == 0 { CODE_NORMAL_TICK_CALL } else if i == 1 { CODE_CAMERA_COMMIT_CALL } else { CPU_SITES[i - 2].call }
 }
 
-priv fn original_call(i: u64) -> [u8; 5] {
-    if i == 0 { SIG_NORMAL_TICK_CALL } else if i == 1 { SIG_CAMERA_COMMIT_CALL } else { CPU_SITES[i - 2].signature }
+priv fn hook_width(i: u64) -> u64 {
+    if i >= FIRST_RT { return RT_PATCHES[i - FIRST_RT].len }
+    if i >= FIRST_PHASE { PHASE_SITES[i - FIRST_PHASE].width } else { 5 }
+}
+
+priv fn original_call(i: u64) -> [u8; 7] {
+    if i >= FIRST_RT { return RT_PATCHES[i - FIRST_RT].original }
+    if i >= FIRST_PHASE { return PHASE_SITES[i - FIRST_PHASE].signature }
+    let sig = if i == 0 { SIG_NORMAL_TICK_CALL } else if i == 1 { SIG_CAMERA_COMMIT_CALL } else { CPU_SITES[i - 2].signature }
+    [sig[0], sig[1], sig[2], sig[3], sig[4], 0, 0]
+}
+
+priv fn hook_target(i: u64) -> u64 needs { Win } {
+    if i == 0 { return Win.tick().raw() }
+    if i == 1 { return Win.commit().raw() }
+    if i < FIRST_PHASE { return Win.subsystem().raw() }
+    let phase = PHASE_SITES[i - FIRST_PHASE].phase
+    if phase == OT_REPLAY { return Win.replay().raw() }
+    if phase == FULL_GC { return Win.gc().raw() }
+    if phase == FLUSH_SAMPLE { return Win.flush_state().raw() }
+    if phase == WORKER_JOIN { return Win.join().raw() }
+    if phase == LANE0_WORK || phase == WORKER_WORK { return Win.job().raw() }
+    0
 }
 
 priv fn cpu_signatures(image: u64, size: u64) -> bool needs { Win, std.Unsafe } {
@@ -155,19 +296,67 @@ priv fn cpu_signatures(image: u64, size: u64) -> bool needs { Win, std.Unsafe } 
         if !matches_code(image, size, site.call, site.signature) ||
            !matches_code(image, size, site.target, site.entry) { return false }
     }
+    phase_signatures(image, size) && rt_signatures(image, size)
+}
+
+// The flush gate uses only volatile R10, RAX and flags. Non-samples go
+// directly to the original callee with the caller's RCX and RDX intact.
+// The sampled path falls through to the usual absolute callback jump.
+priv fn encode_flush_gate(stub_addr: u64, original: u64, tickets: u64, mut stub: [u8; 48]) -> bool {
+    let end = stub_addr + 28
+    let delta = original.to_i64() - end.to_i64()
+    if tickets == 0 || tickets % 8 != 0 || delta < -2147483648 || delta > 2147483647 { return false }
+    stub[0] = 0x49
+    stub[1] = 0xba // mov r10, tickets
+    for j in 0..8u64 { stub[2 + j] = ((tickets >> (8 * j)) & 255).to_u8() }
+    let gate = [
+        0xb8u8, 1, 0, 0, 0,           // mov eax, 1
+        0xf0, 0x49, 0x0f, 0xc1, 0x02, // lock xadd [r10], rax
+        0xa8, (FLUSH_STRIDE - 1).to_u8(), // test al, 63
+        0x0f, 0x85,                   // jnz original
+    ]
+    for j in 0..gate.len() { stub[10 + j] = gate[j] }
+    let disp = original.wrapping_sub(end)
+    for j in 0..4u64 { stub[24 + j] = ((disp >> (8 * j)) & 255).to_u8() }
     true
 }
 
-priv fn encode_call(addr: u64, page: u64, target: u64, i: u64, mut next: [u8; 5], mut stub: [u8; 16]) -> bool {
-    let delta = page.to_i64() - (addr + 5).to_i64()
+// Keep the original return PC, shadow space and alignment. The generated
+// stubs are leaf tail jumps, with no stack or nonvolatile register changes.
+// Only the compiled callbacks, with Win64 unwind tables, make nested calls.
+priv fn encode_call(addr: u64, page: u64, target: u64, i: u64, mut next: [u8; 7], mut stub: [u8; 48],
+                    tickets: u64 = 0) -> bool {
+    let width = hook_width(i)
+    let delta = page.to_i64() - (addr + width).to_i64()
     if delta < -2147483648 || delta > 2147483647 || target == 0 { return false }
-    let disp = page.wrapping_sub(addr + 5)
-    next[0] = 0xe8
-    for j in 0..4u64 { next[j + 1] = ((disp >> (8 * j)) & 255).to_u8() }
-    // Optional sites use at most RCX, XMM1 and R8D. Pass the site index
-    // in the unused fourth Win64 argument (mov r9b, imm8), then tail-jump.
+    let disp = page.wrapping_sub(addr + width)
+    for j in 0..width - 5 { next[j] = 0x90 }
+    next[width - 5] = 0xe8
+    for j in 0..4u64 { next[width - 4 + j] = ((disp >> (8 * j)) & 255).to_u8() }
     let at = 0u64
-    if i >= 2 {
+    if i >= FIRST_PHASE {
+        let phase = PHASE_SITES[i - FIRST_PHASE].phase
+        if phase == LANE0_WORK {
+            // Replay mov rdx,[rax+28h] then mov rcx,[rax+20h].
+            for b in [0x48u8, 0x8b, 0x50, 0x28, 0x48, 0x8b, 0x48, 0x20] { stub[at] = b; at += 1 }
+        } else if phase == WORKER_WORK {
+            // RDX already holds the context. mov rcx,[rbx+20h].
+            for b in [0x48u8, 0x8b, 0x4b, 0x20] { stub[at] = b; at += 1 }
+        }
+        if phase == FLUSH_SAMPLE {
+            if addr < hook_site(i) || !encode_flush_gate(page, addr - hook_site(i) + CODE_D3D11_FLUSH, tickets, mut stub) {
+                return false
+            }
+            at = 28
+        } else if at != 0 {
+            // mov r8b,site. The callback restores RCX=0 for both jobs.
+            stub[at] = 0x41
+            stub[at + 1] = 0xb0
+            stub[at + 2] = phase.to_u8()
+            at += 3
+        }
+    } else if i >= 2 {
+        // Gameplay calls use at most RCX, XMM1 and R8D. mov r9b,index.
         stub[0] = 0x41
         stub[1] = 0xb1
         stub[2] = (i - 2).to_u8()
@@ -182,28 +371,49 @@ priv fn encode_call(addr: u64, page: u64, target: u64, i: u64, mut next: [u8; 5]
 }
 
 priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { Win, std.Unsafe } {
-    // All sites sharing a page are contiguous in the table. Protect each
-    // page once and restore the original protection even on partial failure.
-    let pages = [0u64; 15]
-    let prior = [0u32; 15]
+    // A depth copy and several flush calls share the same page. Make
+    // every distinct page writable once, before changing any instruction.
+    let pages = [0u64; 32]
+    let prior = [0u32; 32]
     let writable = 0u64
     let checked = 0u64
     for i in 0..hooks.count {
         let addr = image + hook_site(i)
         let expected = if install { original_call(i) } else { hooks.changed[i] }
-        if !equal_bytes(addr, expected) { break }
+        if !equal_bytes(addr, expected[..hook_width(i)]) { break }
         let page = addr - addr % 4096
-        if writable == 0 || pages[writable - 1] != page {
+        let seen = false
+        for j in 0..writable {
+            if pages[j] == page { seen = true; break }
+        }
+        if !seen {
             if Win.protect(page, 4096, 4, mut prior[writable]) == 0 { break }
             pages[writable] = page
             writable += 1
         }
         checked += 1
     }
-    if checked == hooks.count {
+    let ready = checked == hooks.count
+    if ready && hooks.hold {
+        // This site occupies its own page, disjoint from all other hooks.
+        let expected = if install { HOLD_ORIGINAL } else { hooks.hold_call }
+        let addr = image + HOLD_SITE
+        let page = addr - addr % 4096
+        if !equal_bytes(addr, expected) || Win.protect(page, 4096, 4, mut prior[writable]) == 0 {
+            ready = false
+        } else {
+            pages[writable] = page
+            writable += 1
+        }
+    }
+    if ready {
+        if hooks.hold {
+            let code = if install { hooks.hold_call } else { HOLD_ORIGINAL }
+            for j in 0..code.len() { store(image + HOLD_SITE + j, code[j]) }
+        }
         for i in 0..hooks.count {
             let replacement = if install { hooks.changed[i] } else { original_call(i) }
-            for j in 0..5u64 { store(image + hook_site(i) + j, replacement[j]) }
+            for j in 0..hook_width(i) { store(image + hook_site(i) + j, replacement[j]) }
         }
     }
     while writable != 0 {
@@ -215,7 +425,7 @@ priv fn replace_calls(image: u64, hooks: Hooks, install: bool) -> bool needs { W
         }
         let _ = Win.flush(Win.process(), addr, 4096)
     }
-    checked == hooks.count
+    ready
 }
 
 priv fn install_checked(image: u64, size: u64, h: Hooks) -> bool needs { Win, std.Unsafe } {
@@ -224,31 +434,64 @@ priv fn install_checked(image: u64, size: u64, h: Hooks) -> bool needs { Win, st
         return false
     }
     let peers = Peers{}
-    if !peers.pause() { peers.close(); return false }
+    if !peers.pause(h.count != 2 || h.hold) { peers.close(); return false }
     let site = mismatch(image, size)
-    let ok = site == 0 && (h.count == 2 || cpu_signatures(image, size)) && replace_calls(image, h, true)
+    let ok = site == 0 && (h.count == 2 || cpu_signatures(image, size))
+        && (!h.hold || hold_signatures(image, size)) && replace_calls(image, h, true)
     peers.close()
     if site != 0 { log_mismatch(site) }
     ok
 }
 
-priv fn install_hooks(size: u64, profile: bool) -> bool needs { Win, std.Unsafe } {
+priv fn install_hooks(size: u64, profile: bool, hold: bool) -> bool needs { Win, std.Unsafe } {
     let image = base()
-    if profile && !cpu_signatures(image, size) { log_line(b"CPU signature mismatch"); return false }
+    if profile {
+        // Resolve before pausing peers. Under suspension only compare
+        // the game's IAT entry with this known Win64 function pointer.
+        let kernel = Win.library(c"kernel32.dll".as_ptr())
+        if kernel == 0 { return false }
+        store(slot(WAIT_SINGLE), Win.proc(kernel, c"WaitForSingleObject"))
+        if !cpu_signatures(image, size) { log_line(b"CPU signature mismatch"); return false }
+    }
     let page = reserve_near(image, size)
     if page == 0 { return false }
-    let hooks = Hooks { page, count: if profile { 15 } else { 2 } }
+    let hooks = Hooks { page, hold, count: if profile { HOOK_COUNT } else { 2 } }
+    if hold {
+        let stub = [0u8; 48]
+        if !hold_signatures(image, size) ||
+            !encode_hold(image, page + HOLD_STUB, slot(HOLD_ENABLED), mut hooks.hold_call, mut stub) {
+            let _ = Win.release(page, 0, 0x8000)
+            return false
+        }
+        store(page + HOLD_STUB, stub)
+    }
     for i in 0..hooks.count {
-        let target = if i == 0 { Win.tick().raw() } else if i == 1 { Win.commit().raw() } else { Win.subsystem().raw() }
-        let stub = [0u8; 16]
-        let addr = page + i * 16
-        if !encode_call(image + hook_site(i), addr, target, i, mut hooks.changed[i], mut stub) {
+        if i >= FIRST_RT {
+            let j = i - FIRST_RT
+            if !rt_encode(RT_PATCHES[j], image + hook_site(i), page + RT_STUBS + 16 * j, mut hooks.changed[i]) {
+                let _ = Win.release(page, 0, 0x8000)
+                return false
+            }
+            continue
+        }
+        let target = hook_target(i)
+        let stub = [0u8; 48]
+        let addr = page + i * STUB_SIZE
+        if !encode_call(image + hook_site(i), addr, target, i, mut hooks.changed[i], mut stub, slot(FLUSH_TICKETS)) {
             let _ = Win.release(page, 0, 0x8000)
             return false
         }
         store(addr, stub)
     }
+    if profile && !rt_prepare(page) {
+        let _ = Win.release(page, 0, 0x8000)
+        return false
+    }
     if !install_checked(image, size, hooks) {
+        if profile {
+            let _ = Win.release(load<u64>(slot(RT_BASE)), 0, 0x8000)
+            store(slot(RT_BASE), 0u64)
+        }
         let _ = Win.release(page, 0, 0x8000)
         return false
     }
@@ -262,7 +505,7 @@ priv fn detach(terminating: bool) needs { Win, std.Unsafe } {
     // The DLL is pinned before installation. At process termination the OS
     // already stopped peers. Never free a stub a live peer may be executing.
     let peers = Peers{}
-    if !terminating && !peers.pause() { peers.close(); return }
+    if !terminating && !peers.pause(hooks.count != 2 || hooks.hold) { peers.close(); return }
     let restored = replace_calls(base(), hooks, false)
     peers.close()
     if terminating && restored {

@@ -184,13 +184,14 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
     for path in guest.artifacts.keys_view() {
         if path == FX_TELEMETRY { continue }
         let name = std.path.file_name(path) ?? fail bad
-        if path != "$base/$name" || (name != "summary.json" && !name.ends_with(".png") && !(cpu && name == "cpu.csv")) ||
+        if path != "$base/$name" || (name != "summary.json" && !name.ends_with(".png") && !(cpu && (name == "cpu.csv" || name == "rt.json"))) ||
             guest.artifacts.get_view(path) != record.artifacts.get_view("$dir/result/$name") { fail bad }
     }
     let summary = fx_bound(record, "$dir/result/summary.json")?
     if guest.artifacts.get_view(output) != .Some(text_digest(summary)) { fail bad }
     let doc = std.json.Value.parse(summary) catch { e => fail json_to_dev(e) }
     check_platform(summary_platform(doc)?, guest.identity)?
+    verify_fx_ao(doc, .Some(cmd.clone()))?
     if report_get(doc, "command", "") != args[0] { fail bad }
     let captures = Set.new<str>()
     let rows_seen = 0u64
@@ -208,7 +209,9 @@ priv fn verify_fx_export(record: CommandRecord, build: Option<str>) needs { std.
         }
     }
     if cpu {
-        verify_cpu_sweep(cmd, doc, "$dir/result/cpu.csv", guest.artifacts.get("$base/cpu.csv") ?? "")?
+        let rt = guest.artifacts.lookup("$base/rt.json")
+        verify_cpu_sweep(cmd, doc, "$dir/result/cpu.csv", guest.artifacts.get("$base/cpu.csv") ?? "", rt)?
+        if rt.is_some() { let _ = captures.insert("rt.json") }
         let _ = captures.insert("cpu.csv")
     } else { check_no_cpu_recording(doc)? }
     if rows_seen == 0 || captures.len() + 2 != guest.artifacts.len() { fail bad }
@@ -218,7 +221,7 @@ priv fn run_macos_fx(argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, HostBridge } fails { DevError } {
     let (args, out, _) = fx_request(argv)?
     if !std.os.macos() || std.os.host_arch_raw() != .Some(.Aarch64) { fail value_err("fx requires macOS ARM64") }
-    let paths = cli_paths()
+    let paths = cli_paths(.Fx)
     let cmd = parse_command(args) catch { _ => fail value_err("Invalid FX request") }
     let catalog = load_locations()?
     let plan = benchmark_plan(cmd, catalog, paths)?

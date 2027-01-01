@@ -1,0 +1,278 @@
+namespace companion
+
+priv fn rt_path(log: CpuLog, mut w: Message) {
+    w.used = 0
+    let start = 0u64
+    for i in 0..log.len {
+        if log.path[i] == '/' || log.path[i] == '\\' { start = i + 1 }
+    }
+    w.text(log.path[..start])
+    w.text(b"rt.json\0")
+}
+
+priv fn Message.count(mut w: Message, key: [u8], n: u64) {
+    w.key(key)
+    w.unsigned(n)
+}
+
+// Every MiB fraction terminates within 20 digits. Keep exact integer
+// arithmetic even when a cumulative byte total is too large for f64.
+priv fn Message.mib(mut w: Message, bytes: u64) {
+    w.unsigned(bytes / 1048576)
+    let remainder = bytes % 1048576
+    if remainder > 0 { w.byte('.') }
+    while remainder > 0 {
+        remainder *= 10
+        w.byte('0' + (remainder / 1048576).to_u8())
+        remainder %= 1048576
+    }
+}
+
+priv fn Message.texture_fields(mut w: Message, t: Texture) {
+    w.count(b"dimension", t.dimension.to_u64())
+    w.count(b"width", t.width.to_u64())
+    w.count(b"height", t.height.to_u64())
+    w.count(b"depth", t.depth.to_u64())
+    w.count(b"mip_levels", t.mips.to_u64())
+    w.count(b"array_size", t.layers.to_u64())
+    w.count(b"dxgi_format", t.format.to_u64())
+    w.count(b"sample_count", t.samples.to_u64())
+    w.count(b"sample_quality", t.quality.to_u64())
+    w.count(b"usage", t.usage.to_u64())
+    w.count(b"bind_flags", t.bind.to_u64())
+    w.count(b"cpu_access_flags", t.access.to_u64())
+    w.count(b"misc_flags", t.misc.to_u64())
+    let bytes = logical_bytes(t)
+    if bytes == 0 { w.text(b",\"logical_bytes\":null,\"logical_mib\":null") }
+    else {
+        w.count(b"logical_bytes", bytes)
+        w.key(b"logical_mib")
+        w.mib(bytes)
+    }
+    w.byte('}')
+}
+
+priv fn Message.target_row(mut w: Message, row: RtRow) {
+    w.text(b"{\"target_id\":")
+    w.unsigned(row.id)
+    w.key(b"name")
+    if row.name[0] == 0 { w.text(b"null") } else { w.quoted(row.name) }
+    if row.resolve != 0 { w.text(b",\"kind\":\"resolve\",\"site\":\"0x2597a7\"") }
+    else {
+        w.text(b",\"kind\":\"primary\",\"site\":\"0x259775\"")
+        if row.target_bytes == 0 { w.text(b",\"target_logical_bytes\":null,\"target_logical_mib\":null") }
+        else {
+            w.count(b"target_logical_bytes", row.target_bytes)
+            w.key(b"target_logical_mib")
+            w.mib(row.target_bytes)
+        }
+    }
+    w.texture_fields(row.desc)
+}
+
+priv fn Message.dds_row(mut w: Message, bucket: DdsBucket) {
+    w.text(b"{\"count\":")
+    w.unsigned(bucket.count)
+    w.key(b"site")
+    match bucket.desc.dimension {
+        1 => w.quoted(b"0x25bfc5"),
+        3 => w.quoted(b"0x25be2a"),
+        _ => w.quoted(b"0x25bee1"),
+    }
+    w.texture_fields(bucket.desc)
+}
+
+priv fn Message.creation_totals(mut w: Message, t: CreationTotals) {
+    w.text(b"{\"created\":")
+    w.unsigned(t.created)
+    w.count(b"factory_failures", t.factory_failures)
+    w.count(b"detail_dropped", t.detail_dropped)
+    w.count(b"unknown_sizes", t.unknown_sizes)
+    w.flag(b"overflow", t.overflow != 0)
+    if t.overflow != 0 { w.text(b",\"known_logical_bytes\":null,\"known_logical_mib\":null") }
+    else {
+        w.count(b"known_logical_bytes", t.known_bytes)
+        w.key(b"known_logical_mib")
+        w.mib(t.known_bytes)
+    }
+    w.byte('}')
+}
+
+priv fn Message.ref_range(mut w: Message, key: [u8], r: RefRange, samples: u64) {
+    w.key(key)
+    if samples == 0 { w.text(b"null"); return }
+    w.text(b"{\"first\":")
+    w.unsigned(r.first.to_u64())
+    w.count(b"last", r.last.to_u64())
+    w.count(b"min", r.minimum.to_u64())
+    w.count(b"max", r.maximum.to_u64())
+    w.byte('}')
+}
+
+priv fn Message.ref_counts(mut w: Message, s: RefSamples) {
+    w.count(b"samples", s.samples)
+    w.count(b"inconsistent_pairs", s.inconsistent)
+    w.count(b"skipped", s.skipped)
+    w.ref_range(b"add_ref", s.add_ref, s.samples)
+    w.ref_range(b"release", s.release, s.samples)
+}
+
+priv fn Message.ref_role(mut w: Message, key: [u8], s: RefSamples, nonnull: u64, unknown: u64, objects: u64) {
+    w.key(key)
+    // A snapshot can race a live probe. Never wait for a COM call.
+    w.text(b"{\"pending\":")
+    w.unsigned(nonnull - s.samples - s.skipped)
+    w.ref_counts(s)
+    if unknown != 0 || s.samples != nonnull || nonnull < 2 {
+        w.text(b",\"same_object_across_samples\":null")
+    } else { w.flag(b"same_object_across_samples", objects == 1) }
+    w.byte('}')
+}
+
+priv fn write_depth_object(mut w: Message, id: u64, o: DepthObject, complete: bool) {
+    w.text(b"{\"object_id\":")
+    w.unsigned(id)
+    w.count(b"first_copy", o.first_copy)
+    w.count(b"last_copy", o.last_copy)
+    w.count(b"source", o.source)
+    w.count(b"destination", o.destination)
+    w.count(b"both_roles", o.both)
+    w.count(b"get_resource_results", o.source + o.destination)
+    w.count(b"results_after_first_copy", o.source + o.destination - o.first_results)
+    let s = o.refs
+    w.ref_counts(s)
+    w.count(b"decreases", o.decreases)
+    w.count(b"unchanged", o.unchanged)
+    w.count(b"exact_steps", o.exact_steps)
+    w.key(b"release_delta")
+    let delta = s.release.last.to_i64() - s.release.first.to_i64()
+    if s.samples < 2 { w.text(b"null") }
+    else if delta < 0 { w.byte('-'); w.unsigned((-delta).to_u64()) }
+    else { w.unsigned(delta.to_u64()) }
+    if !complete || s.samples < 2 || s.skipped != 0 || s.inconsistent != 0 || s.release.minimum == 0 {
+        w.text(b",\"strictly_increasing\":null,\"matches_get_resource_growth\":null")
+    } else {
+        w.flag(b"strictly_increasing", o.decreases == 0 && o.unchanged == 0)
+        w.flag(b"matches_get_resource_growth", o.exact_steps == s.samples - 1)
+    }
+    w.byte('}')
+}
+
+priv fn Message.rt_header(mut w: Message, h: RtHeader, src: RefSamples, dst: RefSamples, sources: u64, destinations: u64) {
+    w.used = 0
+    w.text(b"{\"schema\":3,\"scope\":\"successful_factories_since_install\"")
+    w.count(b"setup_calls", h.setup_calls)
+    w.count(b"setup_success", h.setup_success)
+    w.count(b"target_count", h.target_id)
+    w.text(b",\"totals\":{\"targets\":")
+    w.creation_totals(h.targets)
+    w.key(b"dds")
+    w.creation_totals(h.dds)
+    w.text(b"},\"depth_copy\":{\"copy_calls\":")
+    w.unsigned(h.depth.calls)
+    w.count(b"nonnull_source", h.depth.source)
+    w.count(b"nonnull_destination", h.depth.destination)
+    w.count(b"same_resource", h.depth.same)
+    w.count(b"inferred_get_resource_calls", h.depth.calls * 2)
+    w.count(b"inferred_unreleased_in_function", h.depth.source + h.depth.destination)
+    w.text(b",\"static_release_calls_in_function\":0,\"observed_refcounts\":{\"stride\":1")
+    w.text(b",\"scope\":\"per_role_diagnostic_returns\"")
+    let d = h.depth
+    w.ref_role(b"source", src, d.source, d.unknown_source, sources)
+    w.ref_role(b"destination", dst, d.destination, d.unknown_destination, destinations)
+    w.text(b"},\"net_leak\":null,\"object_lifetimes\":{\"identity\":\"d3d11_private_data\"")
+    w.count(b"capacity", DEPTH_OBJECTS)
+    w.count(b"tags_issued", d.tags.issued)
+    w.count(b"unidentified_source", d.unknown_source)
+    w.count(b"unidentified_destination", d.unknown_destination)
+    w.count(b"contended_results", d.contended_results)
+    w.count(b"capacity_dropped", d.capacity_dropped)
+    w.count(b"tag_errors", d.unknown_source + d.unknown_destination - d.contended_results - d.capacity_dropped)
+    w.text(b",\"objects\":[")
+}
+
+priv fn Message.rt_flush(mut w: Message, file: u64) -> bool needs { Win } {
+    if w.used > w.data.len() || !cpu_write(file, w.data[..w.used]) { return false }
+    w.used = 0
+    true
+}
+
+priv fn rt_snapshot(log: CpuLog, mut w: Message) -> bool needs { Win, std.Unsafe } {
+    let p = load<u64>(slot(RT_BASE))
+    if p == 0 { return false }
+    Win.lock(slot(RT_LOCK))
+    let h = load<RtHeader>(p)
+    let src = load<RefSamples>(ref_addr(p, 0))
+    let dst = load<RefSamples>(ref_addr(p, 1))
+    // Target rows are immutable once published. Freeze both mutable
+    // tables with their totals. No COM, formatting or I/O under lock.
+    let sources = 0u64
+    let destinations = 0u64
+    for i in 0..h.depth.tags.issued {
+        let o = load<DepthObject>(object_addr(p, i))
+        if o.source != 0 { sources += 1 }
+        if o.destination != 0 { destinations += 1 }
+        store(object_addr(p, DEPTH_OBJECTS + i), o)
+    }
+    for i in 0..DDS_ROWS {
+        store(dds_addr(p, DDS_ROWS + i), load<DdsBucket>(dds_addr(p, i)))
+    }
+    Win.unlock(slot(RT_LOCK))
+    let file = h.file
+    if file == 0 {
+        rt_path(log, mut w)
+        file = Win.file(w.data, 0x40000000, 1, 0, 1, 128, 0)
+        if file == std.u64.MAX { return false }
+        Win.lock(slot(RT_LOCK))
+        let current = load<RtHeader>(p)
+        current.file = file
+        store(p, current)
+        Win.unlock(slot(RT_LOCK))
+    } else {
+        // Truncate only the file we created, through the same retained handle.
+        if Win.seek(file, 0, 0, 0) == 0 || Win.truncate(file) == 0 { return false }
+    }
+    w.rt_header(h, src, dst, sources, destinations)
+    let complete = h.depth.busy == 0 && h.depth.unknown_source == 0 && h.depth.unknown_destination == 0
+    let emitted = false
+    for i in 0..h.depth.tags.issued {
+        let o = load<DepthObject>(object_addr(p, DEPTH_OBJECTS + i))
+        if o.first_copy == 0 { continue }
+        if emitted { w.byte(',') }
+        emitted = true
+        write_depth_object(mut w, i + 1, o, complete)
+        if w.used > 6144 && !w.rt_flush(file) { return false }
+    }
+    w.text(b"]}},\"targets\":[")
+    for i in 0..std.num.min(h.targets.created, RT_ROWS) {
+        if i > 0 { w.byte(',') }
+        w.target_row(load<RtRow>(target_addr(p, i)))
+        if w.used > 7168 && !w.rt_flush(file) { return false }
+    }
+    w.text(b"],\"dds\":[")
+    let comma = false
+    for i in 0..DDS_ROWS {
+        let bucket = load<DdsBucket>(dds_addr(p, DDS_ROWS + i))
+        if bucket.count == 0 { continue }
+        if comma { w.byte(',') }
+        comma = true
+        w.dds_row(bucket)
+        if w.used > 7168 && !w.rt_flush(file) { return false }
+    }
+    w.text(b"]}\n")
+    w.rt_flush(file)
+}
+
+// The Windows fixture runs after abi_cpu_log. Exercise the same stop path
+// as a real profile, reusing that worker's queue and configured log path.
+@c_fn("ndb_test_rt_snapshot")
+priv fn abi_rt_snapshot() -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let w = Message{}
+        Win.lock(slot(CPU_LOCK))
+        store(slot(CPU_STATS), CpuStats { profile: 1 })
+        Win.unlock(slot(CPU_LOCK))
+        let n = cpu_command(CPU_STOP, mut w)
+        bit(n >= 10 && w.data[..10] == b"{\"ok\":true").to_u32()
+    } }
+}

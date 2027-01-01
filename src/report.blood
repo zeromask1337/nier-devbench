@@ -1,9 +1,9 @@
 namespace devbench
 
-priv const REPORT_PASSES: [str; 10] = ["R07", "R08/DR", "R09", "R10", "C2", "AO", "R26", "R32", "Bloom", "Other"]
-priv const REPORT_COLORS: [str; 10] = [
+priv const REPORT_PASSES: [str; 11] = ["R07", "R08/DR", "R09", "R10", "C2", "AO", "Skin", "R26", "R32", "Bloom", "Other"]
+priv const REPORT_COLORS: [str; 11] = [
     "#81aaff", "#b698ff", "#ff9eb7", "#ffbc78", "#f7e28e",
-    "#86d9a7", "#32c4bc", "#69cbfb", "#c5d782", "#66758f",
+    "#86d9a7", "#e99479", "#32c4bc", "#69cbfb", "#c5d782", "#66758f",
 ]
 priv const REPORT_EMPTY: str = "<p class=\"empty\">No measurements recorded</p>"
 
@@ -87,20 +87,19 @@ priv struct ReportRow {
     samples: Vec<std.json.Value> = []
     fps: ReportMean = ReportMean {}
     p99: ReportMean = ReportMean {}
-    passes: [f64; 10] = [0.0; 10]
+    passes: [f64; 11] = [0.0; 11]
     pass_count: u64 = 0
     rates: Map<str, ReportMean> = Map.new()
 }
 
 priv fn report_bucket(key: str) -> u64 {
-    if key == "R08" { return 1 }
-    if key == "R12-R16_AO" { return 5 }
-    if key == "R34-R49_Bloom" { return 8 }
-    if key.starts_with("R32") { return 7 }
-    for i in 0..10u64 {
-        if key == REPORT_PASSES[i] { return i }
+    let label = if key == "R08" { "R08/DR" } else if key == AO { "AO" }
+        else if key == SKIN { "Skin" } else if key == BLOOM { "Bloom" }
+        else if key.starts_with("R32") { "R32" } else { key.clone() }
+    for i in 0..REPORT_PASSES.len() {
+        if label == REPORT_PASSES[i] { return i }
     }
-    9
+    REPORT_PASSES.len() - 1
 }
 
 priv fn report_passes(sample: std.json.Value) -> Option<view std.json.Value> {
@@ -268,7 +267,7 @@ priv fn report_prepare(mut rows: Vec<ReportRow>) -> Vec<str> {
     for row in mut rows {
         row.samples.clear()
         if row.pass_count > 0 {
-            for i in 0..10u64 { row.passes[i] /= row.pass_count.to_f64() }
+            for i in 0..row.passes.len() { row.passes[i] /= row.pass_count.to_f64() }
         }
         if !builds.contains(row.build) { builds.push(row.build.clone()) }
         if row.build != "Stock" && row.build != "NVR 3.1" { standard = false }
@@ -320,7 +319,7 @@ priv fn report_chart(rows: Vec<ReportRow>, builds: Vec<str>, gpu: bool) -> str {
     let scale = if largest == 0.0 { 520.0 } else { 520.0 / largest }
     let unit = if gpu { "µs" } else { "FPS" }
     let out = "<div class=\"legend\">"
-    let n = if gpu { 10u64 } else { builds.len() }
+    let n = if gpu { REPORT_PASSES.len() } else { builds.len() }
     for i in 0..n {
         let label = if gpu { REPORT_PASSES[i].clone() } else { report_escape(builds[i]) }
         out.push("<span><i style=\"background:${report_color(i, gpu)}\"></i>$label</span>")
@@ -338,7 +337,7 @@ priv fn report_chart(rows: Vec<ReportRow>, builds: Vec<str>, gpu: bool) -> str {
         out.push("<rect x=\"420\" y=\"${y - 13}\" width=\"520\" height=\"16\" fill=\"#222e41\"/>")
         let x = 420.0f64
         let first = if gpu { 0u64 } else { builds.index_of(row.build) ?? 0 }
-        let last = if gpu { 10u64 } else { first + 1 }
+        let last = if gpu { REPORT_PASSES.len() } else { first + 1 }
         for i in first..last {
             let value = if gpu { row.passes[i] } else { total }
             if value <= 0.0 { continue }
@@ -582,6 +581,7 @@ priv fn ReportGallery.add(mut g: ReportGallery, folder: str, comp: std.json.Valu
 }
 
 priv struct ReportRun {
+    recording: Option<str> = .None
     identity: Option<Platform> = .None
     rows: Vec<ReportRow>
     shaders: Vec<std.json.Value>
@@ -609,6 +609,11 @@ priv fn ReportRun.collect(mut run: ReportRun, doc: std.json.Value, path: str) ne
     let fallback = if stem == "summary" || stem == "result" { report_name(folder) } else { stem.clone() }
     let root = folder == run.gallery.root && name == "summary.json"
     if doc.get_view("results").is_some() {
+        let recording = comparison_recording(doc)?
+        if run.recording is .Some(prior) && prior != recording {
+            fail value_err("Cannot report live and replay windows or different frame recordings together")
+        }
+        run.recording = .Some(move recording)
         let identity = summary_platform(doc)?
         if run.identity is .Some(prior) { check_platform(identity, prior)? }
         if identity.backend == "fx-steamos" && !run.issues.contains(FX_CAVEAT) { run.issues.push(FX_CAVEAT.clone()) }
@@ -753,7 +758,9 @@ priv fn report_cards(run: ReportRun, builds: Vec<str>) -> str {
     let uncovered = report_card_count(run.summary, "uncovered_shader_count", if run.discovery { .Some(unique.len()) } else { .None })
     let against = if builds.len() >= 2 { " vs ${report_escape(builds[0])}" } else { "" }
     let out = ""
-    let title = if run.issues.is_empty() { "Cross-game speedup" } else { "Exploratory FPS change" }
+    let title = if !run.issues.is_empty() { "Exploratory FPS change" }
+        else if !(run.recording ?? "").is_empty() { "Fixed-frame throughput change" }
+        else { "Cross-game speedup" }
     report_card(mut out, title, report_signed(pooled, 2, "%"), "$matched matched scenarios · pooled FPS$against")
     report_card(mut out, "Amusement Park", report_signed(park.value(), 2, "%"), "FPS change$against")
     report_card(mut out, "Location median", report_signed(median, 2, "%"), note)
@@ -844,6 +851,9 @@ priv fn report_write_page(file: std.sys.AtomicFile, mut run: ReportRun) needs { 
     head.push("<title>NieR DevBench · $name</title><style>$REPORT_STYLE</style></head>\n")
     head.push("<body><main><header><div><small>NIER / DEVBENCH</small><h1>Renderer benchmark</h1></div>\n")
     head.push("<span>$name · ${zones.len()} locations</span></header>\n")
+    if run.recording is .Some(id) && !id.is_empty() {
+        head.push("<aside><strong>Fixed D3D11 renderer throughput</strong> · Recording ${report_escape(id)}. Each view repeats one frame. Gameplay and camera motion are excluded.</aside>")
+    }
     if !run.issues.is_empty() {
         head.push("<aside><strong>Exploratory only</strong><ul>")
         for issue in run.issues { head.push("<li>${report_escape(issue)}</li>") }

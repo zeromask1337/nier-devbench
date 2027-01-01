@@ -17,8 +17,17 @@ The checks also use host `g++` and `llvm-readobj`.
 
 ```bash
 ./companion/build.sh
-(cd companion/core && blood check && blood lint && blood test --release)
+(cd companion/core && export BLOOD_TOOLCHAIN=0.0.24 && blood check && blood lint && blood test --release)
 BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test --release src/companion_build_tests.blood
+```
+
+To compare all CPU patch sites and target fingerprints with a local stock
+Steam executable, run this optional read-only check. It requires the exact
+SHA-256 recorded in [offsets.blood](core/src/offsets.blood).
+
+```bash
+(cd companion/core && BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 \
+  DEVBENCH_TEST_CPU_IMAGE=/path/to/NieRAutomata.exe blood test --release src/cpu_tests.blood)
 ```
 
 The build checks the package sources, build scripts, export map, settings,
@@ -51,7 +60,9 @@ prefix without a display or inherited game flags. On a Linux Steam host,
 selects the Proton Wine binary. The Windows test client feeds 250,001
 synthetic ticks through the real CPU queue, writer thread and stop/start
 commands. The test checks all four CSV headers, row order and rollover
-every 80,000 rows. The fixture entry point is excluded from the shipping DLL.
+every 80,000 rows. Mock D3D11 objects exercise texture and depth-copy
+callbacks, bounded storage and repeated snapshots. Python 3 checks the JSON.
+The fixture entry points are excluded from the shipping DLL.
 
 The client loads the DLL under a distinct filename, checks
 lazy XInput lookup and confirms that the enabled proxy rejects the synthetic
@@ -82,8 +93,30 @@ The default path forwards XInput only. An explicit IPC port or
 validates the image against [offsets.blood](core/src/offsets.blood) and checks
 the signatures again before installing the selected calls. The default pair
 measures inclusive scene time and controls the camera. [CPU profiling](../docs/cpu-profiling.md)
-can add 13 gameplay calls at startup. The installer resumes paused threads
-before writing diagnostics.
+adds 13 gameplay calls, four [D3D11 texture and depth-copy sites](../docs/rt-telemetry.md)
+and 12 timing sites only when
+`DEVBENCH_CPU_PROFILE=1`. The latter cover replay, full GC, seven state flush
+callers, two job dispatches and one completion wait. The generated stubs
+preserve the stack. The build's `--check` verifies Win64 unwind records
+for the compiled phase and resource callbacks.
+
+The installer collects handles before suspending any peer. It synchronizes
+each suspension with `GetThreadContext` and checks for instruction pointers
+inside displaced sequences. It then uses `NtGetNextThread` on this process
+to confirm the same set of thread IDs without repeating a heap-allocating
+snapshot while peers are paused. A mismatch resumes the entire set before
+retrying, up to eight attempts. Missing iterator support, repeated acquisition
+failures or changed signatures leave the game unpatched. The Wine fixture
+checks rejection of an incomplete set and resumption of a real worker.
+
+[Phase counters](core/src/cpu_phases.blood) aggregate across threads between
+scene publications. A MainDraw job also contributes to worker time. The
+flush gate counts all seven callers with one shared atomic counter, timing
+the first and every 64th call thereafter. Unsampled calls count on entry.
+Sampled calls count on completion along with their measured duration.
+The sampled total has no extrapolation. These aggregates appear in live
+profile stats and in the extended CSV when `DEVBENCH_CPU_SLICES=1`.
+The original CSV and native `hap_ms` remain unchanged.
 
 The single socket worker accepts one newline-terminated request per loopback
 connection, up to 8192 bytes including the newline. It decodes escapes in

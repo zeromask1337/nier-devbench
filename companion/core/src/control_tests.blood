@@ -62,3 +62,52 @@ test "arrival waits for the destination and three consecutive gameplay ticks" {
     assert arrive(mut a, 10, 0, 0, 1, 1) == 1
     assert arrive(mut a, 11, 0, 0, 1, 1) == 0 && a.expires == 0
 }
+
+test "enemy control requires observed worker decisions on successive pinned ticks" {
+    let h = EnemyHold{}
+    advance_hold(mut h, true, true, true, 6, 10, true)
+    assert h.since == 6 && h.blocked == 10 && h.consecutive == 0
+    advance_hold(mut h, true, false, false, 7, 14, true)
+    advance_hold(mut h, true, false, false, 8, 18, true)
+    assert h.since == 6 && h.blocked == 18 && h.consecutive == 2
+    let response = Response { command: STATE }
+    response.state.hold = h
+    let w = Message{}
+    let n = reply(response, [], mut w)
+    let doc = std.json.Cursor.new(w.data[..n])
+    assert doc.field("enemy_ai_frozen")?.as_bool()?
+    assert doc.field("enemy_hold_ticks")?.as_u64()? == 2
+    advance_hold(mut h, true, false, false, 9, 18, true)
+    assert h.consecutive == 0
+    advance_hold(mut h, true, false, false, 10, 20, false)
+    assert h.consecutive == 0
+    advance_hold(mut h, true, true, true, 11, 24, true)
+    assert h.since == 11 && h.consecutive == 0
+    advance_hold(mut h, false, false, false, 12, 27, true)
+    assert h.since == 0 && h.consecutive == 0
+    advance_hold(mut h, true, true, true, 13, 30, true)
+    advance_hold(mut h, true, true, false, 14, 33, true)
+    assert h.since == 0
+}
+
+test "enemy gate has a disjoint page, guarded return PC and an intact native TEST" {
+    assert HOLD_STUB >= HOOK_COUNT * STUB_SIZE && HOLD_STUB + STUB_SIZE <= RT_STUBS
+    assert HOLD_ENABLED >= WAIT_SINGLE + 8 && HOLD_COUNTER == HOLD_ENABLED + 8
+    assert HOLD_INSTALLED == HOLD_COUNTER + 8 && HOLD_INSTALLED + 1 <= CAMERA_STATE
+    for i in 0..HOOK_COUNT { assert hook_site(i) / 4096 != HOLD_SITE / 4096 }
+    let im = 0x140000000u64
+    let at = im + HOLD_SITE
+    let code = [0u8; 48]
+    let next = [0u8; 10]
+    for dst in [im - 0x20000000, im + 0x60000000] {
+        assert encode_hold(im, dst, 0x12345678, mut next, mut code)
+        assert call_destination(at + 5, next[5..10]) == dst
+        assert next[..6] == [0x0fu8, 0x1f, 0x44, 0, 0, 0xe8]
+        assert code[13] == 0x74 && 15 + code[14] == 24
+        assert code[20..24] == [0x48u8, 0x85, 0xc0, 0xc3] && code[24..26] == [0x48u8, 0xb8]
+        assert code[34..41] == [0xf7u8, 0, 0, 0, 0, 0x20, 0xc3]
+    }
+    assert !encode_hold(im, at + 10 + 2147483648, 8, mut next, mut code)
+    assert !encode_hold(im, im, 7, mut next, mut code)
+    assert inside_phase_patch(im, at + 5) && !inside_phase_patch(im, at + 10)
+}
