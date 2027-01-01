@@ -15,7 +15,7 @@ priv fn frame_key(location: str, motion: str) -> str fails { DevError } {
 }
 
 priv fn validate_frame_plan(plan: BenchmarkPlan, timing: TimingArgs, backend: Backend) fails { DevError } {
-    if backend != .Nvidia || timing.capture_once || plan.cpu_slices || plan.proton_amd_contrib {
+    if backend != .Nvidia || timing.capture_once || plan.engine_samples || plan.cpu_slices || plan.proton_amd_contrib {
         fail value_err("Use separate native Linux NVIDIA runs for frame diagnostics")
     }
     if plan.warmup > 120.0 { fail value_err("Frame diagnostic warmup may last at most 120 seconds") }
@@ -436,6 +436,7 @@ priv fn check_frame_summary(doc: std.json.Value, command: CommandRecord, file: s
 priv fn native_frame_options(options: Map<str, str>) fails { DevError } {
     if (options.get_view("NIER_FSR_MENU") ?? "0") != "0" ||
         (options.get_view("NIER_FSR") ?? "off") != "off" ||
+        (options.get_view(DEPTH_OPTION) ?? "0") != "0" ||
         (options.get_view("NVR_OPT_STATE_FLUSH") ?? "0") != "0" {
         fail value_err("Frame diagnostics require native NVR, the original game image and an inactive optimizer")
     }

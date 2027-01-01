@@ -255,3 +255,20 @@ test "FX CPU sweep requires bound CSV, all sites and a drained lossless recordin
         assert (try cpu_recorded_rows(std.json.Value.parse(zero)?)).is_err()
     }
 }
+
+test "FX verifies the exact stock inputs even for per-arm digests" {
+    let digest = "a".repeat(64)
+    let adapter = "b".repeat(64)
+    let args = "abba --a stock --b stock --locations flooded_city --opt-a $ENGINE_DIGEST=$digest --opt-b $ENGINE_DIGEST=$digest --opt-a $DEPTH_OPTION=0 --opt-b $DEPTH_OPTION=1"
+    let cmd = parse_command(args.split(" "))?
+    let bundle = Map.new<str, str>()
+    bundle.insert(STOCK_HOST.clone(), digest.clone())
+    bundle.insert(STOCK_ADAPTER.clone(), adapter.clone())
+    let doc = std.json.Value.parse("{\"stock_adapter_sha256\":\"$adapter\"}")?
+    verify_fx_engine(cmd, bundle, doc)?
+    bundle.insert(STOCK_ADAPTER.clone(), digest.clone())
+    assert (try verify_fx_engine(cmd, bundle, doc)).is_err()
+    let control = parse_command("sweep --build stock --locations flooded_city".split(" "))?
+    assert (try verify_fx_engine(control, bundle, doc)).is_err()
+    verify_fx_engine(control, Map.new(), .Null)?
+}

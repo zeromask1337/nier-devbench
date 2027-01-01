@@ -1,0 +1,57 @@
+namespace devbench
+
+priv fn validation_line(line: view str) -> bool {
+    line.contains("Validation Error") || line.contains("VUID-") || line.contains("SYNC-HAZARD")
+}
+
+@derive(std.Json)
+priv struct ValidationReport {
+    log_sha256: Map<str, str> = Map.new()
+    matching_lines: u64 = 0
+    unclassified_lines: u64 = 0
+    identifiers: Map<str, u64> = Map.new()
+}
+
+// Count every token, including references in explanatory text. A diagnostic
+// may span several lines or include the same VUID more than once.
+priv fn validation_tokens(mut report: ValidationReport, line: view str) {
+    if !validation_line(line) { return }
+    report.matching_lines += 1
+    let recognized = false
+    for prefix in ["VUID-", "SYNC-HAZARD"] {
+        let start = 0u64
+        loop {
+            let tail: view str = line[start..]
+            let index = tail.find(prefix) ?? tail.len()
+            if index == tail.len() { break }
+            let first = start + index
+            let end = first + prefix.len()
+            while end < line.len() {
+                let b = line.byte(end)
+                if !is_ascii_alnum(b) && b != '_' && b != '-' { break }
+                end += 1
+            }
+            if end - first <= 192 && end - first > prefix.len() {
+                let key: view str = line[first..end]
+                let pos = report.identifiers.ensure_str(key, 0)
+                let values = report.identifiers.values_view_mut()
+                values[pos] += 1
+                recognized = true
+            }
+            start = end
+        }
+    }
+    if !recognized { report.unclassified_lines += 1 }
+}
+
+priv fn analyze_validation(dir: str) -> ValidationReport needs { std.sys.Fs } fails { DevError } {
+    let report = ValidationReport {}
+    for name in ["validation.log", "steam-524220.log", "game.log"] {
+        let .Some(path) = existing_log(std.path.join(dir, name))? else { continue }
+        let hash = digest_file(path)?
+        read_log_lines(path, { line => validation_tokens(mut report, line) }) catch { e => fail io_to_dev(e) }
+        report.log_sha256.insert(name.clone(), move hash)
+    }
+    if !report.log_sha256.contains_str("validation.log") { fail value_err("Missing validation.log") }
+    report
+}

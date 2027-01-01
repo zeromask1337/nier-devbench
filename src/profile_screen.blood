@@ -44,7 +44,20 @@ priv fn validate_screen_summary(summary: RunSummary) fails { DevError } {
     if count == 0 || expected != .Some(count) || !summary.results.is_empty() || summary.gpu_guard.len() != count {
         fail runtime_err("Expected one guarded diagnostic per motion and no FPS samples")
     }
+    let sampled = (summary.phase_timing.plan.get("engine_samples") ?? .Null).as_bool() == .Some(true)
+    let windows = if sampled { count } else { 0 }
+    if summary.engine_samples.len() != windows || summary.engine_sample_guards.len() != windows {
+        fail runtime_err("Missing or unexpected engine samples")
+    }
     for i in 0..count {
+        if sampled {
+            let tag = "${summary.diagnostics[i].tag}_samples"
+            let g = summary.engine_sample_guards[i]
+            let bad = runtime_err("Incomplete engine sample window")
+            let row = summary.engine_samples.get_view(tag) ?? fail bad
+            if g.profile != .Some(tag) || g.attempts.is_empty() || !g.attempts[g.attempts.len()-1].ok ||
+                report_field(row, "lost").as_u64() != .Some(0) || (report_field(row, "game").as_u64() ?? 0) == 0 { fail bad }
+        }
         let gate = summary.gpu_guard[i]
         if gate.profile != .Some(summary.diagnostics[i].tag.clone()) || gate.attempts.is_empty() ||
             !gate.attempts[gate.attempts.len() - 1].ok || !summary.diagnostics[i].profile.valid {

@@ -213,6 +213,7 @@ pub fn scope_members(unit: str) -> Vec<u64> needs { std.sys.Fs } fails { DevErro
 
 @derive(std.Json)
 pub struct SessionInfo {
+    @std.Json(omit_empty) stock_adapter_sha256: Option<str> = .None
     pub backend: str = "linux-nvidia"
     @std.Json(omit_empty) fx_ao: Option<FxAoSettings> = .None
     @std.Json(omit_empty) previous_app: Option<u64> = .None
@@ -346,7 +347,7 @@ priv fn fsr_needs_menu(options: Map<str, str>) -> bool {
 }
 
 priv fn renderer_option(key: str, value: str, engine: bool = true) -> bool {
-    if key == "NVR_OPT_STATE_FLUSH" { return engine && (value == "0" || value == "1") }
+    if key == "NVR_OPT_STATE_FLUSH" || key == DEPTH_OPTION { return engine && (value == "0" || value == "1") }
     if !key.starts_with("NIER_") || key.len() <= 5 { return false }
     for i in 5..key.len() {
         let c = key.byte(i)
@@ -429,12 +430,25 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
     }
     let argv = Vec.new<str>()
     let overrides = Vec.new<str>()
+    if stock_host_option(session.build, opts.options)?.is_some() {
+        overrides.push("d3d11=n")
+        stock_host_env(session, opts.options, mut env)
+    }
     if !stock {
         argv.push("${std.path.parent(work) ?? "."}/nvr/run.sh")
         for key in opts.options.keys_view() {
             let value = opts.options.get(key) ?? ""
             if !renderer_option(key, value) { fail value_err("Invalid renderer option $key") }
             env.insert(key.clone(), move value)
+        }
+        if opts.options.contains_str(DEPTH_OPTION) {
+            if (opts.options.get_view("NIER_FSR_MENU") ?? "0") != "0" {
+                fail value_err("Depth-copy trials require the original Steam image")
+            }
+            env.insert("NIER_FSR_MENU", "0")
+            if opts.options.get_view(DEPTH_OPTION) == .Some("1") {
+                env.insert("NVR_ENGINE_OPT_LOG", "Z:$logs/nier_engine_opt.jsonl")
+            }
         }
         env.insert("NIER_FPS", if opts.highfps { "unlimited" } else { "stock" })
     }
@@ -449,7 +463,7 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
         if opts.hold_enemies { env.insert("DEVBENCH_HOLD_ENEMIES", "1") }
         if !stock {
             // Keep the unpatched Steam PE image unless an active FSR preset or explicit NIER_FSR_MENU requests the menu patch.
-            if !opts.options.contains_str("NIER_FSR_MENU") {
+            if !env.contains_str("NIER_FSR_MENU") {
                 env.insert("NIER_FSR_MENU", if fsr_needs_menu(opts.options) { "1" } else { "0" })
             }
             argv.push("bash")
@@ -1205,6 +1219,9 @@ priv fn SessionManager.launch(mut manager: SessionManager, mut session: SessionI
         hold_enemies: opts.hold_enemies, cpu_profile: opts.cpu_profile, cpu_log: opts.cpu_log, cpu_slices: opts.cpu_slices, cpu_segment_rows: opts.cpu_segment_rows,
         syncval: opts.syncval ?? opts.vvl, highfps: session.highfps, proxy: session.companion.clone(),
         options: opts.options.clone() }
+    if stock_host_option(session.build, opts.options)? is .Some(digest) {
+        stage_stock_host(paths, mut session, digest)?
+    }
     let launch = SessionRuntime.command(session, game_opts, paths)?
     if session.companion is .Some(proxy) {
         copy_regular(proxy, "${session.work_dir}/${proxy_name(proxy)?}")?

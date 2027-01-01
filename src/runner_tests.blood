@@ -899,3 +899,52 @@ test "Proton staging evidence matches the command, backend and diagnostic plan" 
         assert (try verify_proton_sweep(std.json.Value.parse(bad)?, true, "linux-nvidia")).is_err()
     }
 }
+
+test "stock engine runs pin a digest, isolate the loader and never ignore the depth toggle" {
+    provide { std.sys.Env.Test } {
+        let session = runner_fixture("/test")
+        let opts = GameOptions {}
+        opts.options.insert(DEPTH_OPTION.clone(), "1")
+        assert (try game_command(session, opts, runner_paths())).is_err()
+        opts.options.insert(ENGINE_DIGEST.clone(), "bad")
+        assert (try game_command(session, opts, runner_paths())).is_err()
+        opts.options.insert(ENGINE_DIGEST.clone(), "a".repeat(64))
+        let cmd = game_command(session, opts, runner_paths())?
+        assert cmd.env.get("WINEDLLOVERRIDES")? == "d3d11=n"
+        assert cmd.env.get(DEPTH_OPTION)? == "1"
+        assert cmd.env.contains("NVR_ENGINE_OPT_LOG") && !cmd.env.contains(ENGINE_DIGEST)
+        let plan = BenchmarkPlan { command: "abba", builds: ["stock","stock"], locations: [], out: "/",
+            arm_options: [opts.options.clone(), Map.new()] }
+        assert (try common_stock_host(plan)).is_err()
+        opts.options.insert(DEPTH_OPTION.clone(), "0")
+        plan.arm_options[1] = opts.options.clone()
+        assert common_stock_host(plan)? == .Some("a".repeat(64))
+        session.build = "live-v31"
+        assert (try game_command(session, opts, runner_paths())).is_err()
+        for value in ["0", "1"] {
+            opts.options = parse_opt_map(["NIER_FSR=quality", "$DEPTH_OPTION=$value"])?
+            assert menu_free_quality(session.build, opts.options)
+            let nvr = game_command(session, opts, runner_paths())?
+            assert nvr.env.get("NIER_FSR_MENU")? == "0"
+            assert nvr.env.contains("NVR_ENGINE_OPT_LOG") == (value == "1")
+            opts.options.insert("NIER_FSR_MENU", "1")
+            assert (try game_command(session, opts, runner_paths())).is_err()
+        }
+    }
+}
+
+test "menu-free Quality stages only the input extent and AA fields" {
+    let opts = parse_opt_map(["NIER_FSR_MENU=0", "NIER_FSR=quality"])?
+    assert menu_free_quality("trial", opts)
+    assert !menu_free_quality("stock", opts)
+    assert !menu_free_quality("trial", parse_opt_map(["NIER_FSR=quality"])?)
+    let bytes = Vec.filled<u8>(72, 0)
+    bytes[0x30] = 1
+    quality_settings(mut bytes)?
+    assert std.bytes.load_u32_le(bytes, 8) == 1712 && std.bytes.load_u32_le(bytes, 12) == 960
+    assert std.bytes.load_u32_le(bytes, 0x20) == 4 && bytes[0x30] == 1
+    bytes[0x20] = 5
+    assert (try quality_settings(mut bytes)).is_err()
+    let short = Vec.filled<u8>(71, 0)
+    assert (try quality_settings(mut short)).is_err()
+}

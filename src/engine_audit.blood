@@ -1,0 +1,102 @@
+namespace devbench
+
+// Per-session proof of execution, separate from the loader's install status.
+// A failed or truncated trace cannot contribute a benchmark arm.
+priv const DEPTH_OPTION: str = "NVR_OPT_DEPTH_COPY"
+
+@derive(Copy, std.Json)
+priv struct DepthSample {
+    pid: u64
+    ms: u64
+    copies: u64
+    failed: u64
+    src: u64
+    dst: u64
+}
+
+priv fn depth_audit(session: SessionInfo, mut summary: RunSummary) needs { std.sys.Fs } fails { DevError } {
+    let bad = runtime_err("Missing or invalid depth-copy activation for ${session.id}")
+    let host = summary.engine_host.get_view(session.id) ?? fail bad
+    let flags = report_field(report_field(host, "features"), DEPTH_OPTION)
+    let pid = report_field(host, "pid").as_u64() ?? fail bad
+    if pid == 0 || report_get(host, "status", "") != "verified" || report_get(host, "sha256", "") != EXE_SHA256 ||
+        report_field(host, "initialized").as_bool() != .Some(true) || report_field(host, "options_valid").as_bool() != .Some(true) ||
+        report_field(host, "active_patches").as_u64() != .Some(1) ||
+        report_field(flags, "requested").as_u64() != .Some(1) || report_field(flags, "enabled").as_u64() != .Some(1) { fail bad }
+    let path = std.path.join(session.log_dir, "nier_engine_opt.jsonl")
+    let samples = Vec.new<DepthSample>()
+    let invalid = false
+    read_log_lines(path, { line =>
+        if invalid || line.len() > 256 || samples.len() >= 65536 { invalid = true; return }
+        let .Ok(row) = try std.json.decode<DepthSample>(line) else { invalid = true; return }
+        let n = samples.len()
+        if row.pid != pid || row.failed != 0 || row.copies != (if n == 0 { 1 } else { n * 256 }) ||
+            (n > 0 && row.ms < samples[n - 1].ms) { invalid = true; return }
+        samples.push(row)
+    }) catch { _ => fail bad }
+    if invalid || samples.is_empty() { fail bad }
+    summary.depth_copy.insert(session.id.clone(), move samples)
+}
+
+// A stock run opts in by the digest of the *same* host on both arms.
+// Private staging never replaces the Steam or Proton copy of D3D11.
+priv const ENGINE_DIGEST: str = "NIER_ENGINE_HOST_SHA256"
+priv const STOCK_HOST: str = "engine/nier_engine_opt.dll"
+priv const STOCK_ADAPTER: str = "engine/stock.dll"
+
+priv fn stock_host_option(build: str, options: Map<str, str>) -> Option<str> fails { DevError } {
+    let bad = value_err("Stock engine tests require an explicit host SHA-256 and depth-copy toggle")
+    let .Some(digest) = options.get_view(ENGINE_DIGEST) else {
+        if build == "stock" && options.contains_str(DEPTH_OPTION) { fail bad }
+        return .None
+    }
+    if build != "stock" || options.len() != 2 || !is_hex64(digest) ||
+        !renderer_option(DEPTH_OPTION, options.get_view(DEPTH_OPTION) ?? "") { fail bad }
+    .Some(digest.to_owned())
+}
+
+priv fn stock_host_env(session: SessionInfo, options: Map<str, str>, mut env: Map<str, str>) {
+    env.insert("NVR_ENGINE_STATUS_LOG", "Z:${session.log_dir}/stock-engine.log")
+    env.insert(DEPTH_OPTION.clone(), (options.get_view(DEPTH_OPTION) ?? "0").to_owned())
+    if options.get_view(DEPTH_OPTION) == .Some("1") {
+        env.insert("NVR_ENGINE_OPT_LOG", "Z:${session.log_dir}/nier_engine_opt.jsonl")
+    }
+}
+
+priv fn stage_stock_host(paths: RunnerPaths, mut session: SessionInfo, digest: str)
+    needs { std.sys.Fs, HostBridge } fails { DevError } {
+    for name in [STOCK_HOST, STOCK_ADAPTER] {
+        let path = "${paths.project}/$name"
+        let target = if name == STOCK_HOST { "nier_engine_opt.dll" } else { "d3d11.dll" }
+        let dest = "${session.work_dir}/$target"
+        let bad = runtime_err("Missing, redirected or changed stock engine input $name")
+        if !safe_absolute(path)? || host_stat(path)?.is_file == 0 || !safe_absolute(session.work_dir)? ||
+            host_stat(dest)?.exists != 0 { fail bad }
+        let hash = digest_file(path)?
+        if name == STOCK_HOST && hash != digest { fail bad }
+        copy_regular(path, dest)?
+        if digest_file(dest)? != hash { fail bad }
+        if name == STOCK_ADAPTER { session.stock_adapter_sha256 = .Some(move hash) }
+    }
+}
+
+priv fn common_stock_host(plan: BenchmarkPlan) -> Option<str> fails { DevError } {
+    let host: Option<str> = .None
+    for i in 0..plan.arm_options.len() {
+        let option = stock_host_option(plan.builds[i], plan.arm_options[i])?
+        if i > 0 && option != host { fail value_err("Use the same stock host for every arm") }
+        host = option
+    }
+    host
+}
+
+// Both arms must have a verified host. An absent, older or rejected
+// initialization is not an off control for a requested depth-copy trial.
+priv fn depth_off(session: SessionInfo, summary: RunSummary) fails { DevError } {
+    let bad = runtime_err("Missing or invalid inactive depth-copy control for ${session.id}")
+    let host = summary.engine_host.get_view(session.id) ?? fail bad
+    check_frame_host(host)?
+    let flag = report_field(report_field(host, "features"), DEPTH_OPTION)
+    if report_field(flag, "requested").as_u64() != .Some(0) ||
+        report_field(flag, "enabled").as_u64() != .Some(0) { fail bad }
+}

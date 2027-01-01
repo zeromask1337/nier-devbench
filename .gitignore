@@ -25,3 +25,4 @@ __pycache__/
 *.tmp
 # Private D3D11 command captures
 *.ndb
+/engine/samples

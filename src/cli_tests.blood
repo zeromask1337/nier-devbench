@@ -644,3 +644,66 @@ test "VVL retains explicit activation details and reads the private validation l
         assert summary.vvl_activation.is_empty() && summary.vvl_errors == .Some(1)
     }
 }
+
+test "depth evidence requires execution in the matching game process" {
+    provide { std.sys.MemFs } {
+        let session = SessionInfo { id: "depth", log_dir: "/" }
+        let summary = RunSummary { identity: Platform {}, command: "abba" }
+        let text = r#"{"status":"verified","pid":14,"sha256":"HASH","initialized":true,"options_valid":true,"active_patches":1,"features":{"NVR_OPT_DEPTH_COPY":{"requested":1,"enabled":1}}}"#.replace("HASH", EXE_SHA256)
+        summary.engine_host.insert(session.id.clone(), std.json.Value.parse(text)?)
+        assert (try depth_audit(session, mut summary)).is_err()
+        let path = "/nier_engine_opt.jsonl"
+        let first = r#"{"pid":14,"ms":100,"copies":1,"failed":0,"src":1,"dst":1}"#
+        let next = r#"{"pid":14,"ms":200,"copies":256,"failed":0,"src":1,"dst":1}"#
+        for bad in ["", "{", next.clone(), first.replace("14", "15"), first.replace(":0,", ":1,"), "$first\n$first"] {
+            std.sys.write_text(path, bad)?
+            assert (try depth_audit(session, mut summary)).is_err()
+        }
+        std.sys.write_text(path, "$first\n$next\n")?
+        depth_audit(session, mut summary)?
+        assert summary.depth_copy.get("depth")?.len() == 2
+    }
+}
+
+test "the inactive depth control must identify the same guarded feature" {
+    let session = SessionInfo { id: "inactive" }
+    let summary = RunSummary { identity: Platform {}, command: "abba" }
+    let text = r#"{"status":"verified","pid":14,"sha256":"HASH","initialized":true,"options_valid":true,"active_patches":0,"features":{"NVR_OPT_STATE_FLUSH":{"requested":0,"enabled":0},"NVR_OPT_DEPTH_COPY":{"requested":0,"enabled":0}},"sites":{"state_flush":{"status":"match"},"state_flush_call":{"status":"match"}}}"#.replace("HASH", EXE_SHA256)
+    for wrong in [text.replace("DEPTH_COPY", "OTHER"), text.replace("verified", "site_mismatch"), text.replace("enabled\":0", "enabled\":1")] {
+        summary.engine_host.insert(session.id.clone(), std.json.Value.parse(wrong)?)
+        assert (try depth_off(session, summary)).is_err()
+    }
+    summary.engine_host.insert(session.id.clone(), std.json.Value.parse(text)?)
+    depth_off(session, summary)?
+}
+
+test "validation log audit includes all codes past the example limit and partial final lines" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/game.log", "Validation Error\n")?
+        assert (try analyze_validation("/")).is_err()
+        std.sys.write_text("/validation.log", "Validation Error: [ VUID-draw-1 ]\n".repeat(12))?
+        std.sys.write_text("/steam-524220.log", "é [SYNC-HAZARD-READ-AFTER-WRITE] VUID-2/VUID-3")?
+        let report = analyze_validation("/")?
+        assert report.log_sha256.len() == 3 && report.matching_lines == 14 && report.unclassified_lines == 1
+        assert report.identifiers.lookup("VUID-draw-1") == .Some(12)
+        assert report.identifiers.lookup("VUID-2") == .Some(1) && report.identifiers.lookup("VUID-3") == .Some(1)
+        assert report.identifiers.lookup("SYNC-HAZARD-READ-AFTER-WRITE") == .Some(1)
+    }
+}
+
+test "one-sided depth options keep both NVR Quality arms on the original image" {
+    provide { std.sys.Host } {
+        let base = "abba --a test --b test --locations all --opt NIER_FSR=quality"
+        for side in ["a", "b"] {
+            let cmd = parse_command("$base --opt-$side $DEPTH_OPTION=1".split(" "))?
+            let plan = benchmark_plan(cmd, Map.new(), RunnerPaths {})?
+            for i in 0..4 {
+                let expected = if plan.arm_tags[i] == side { "1" } else { "0" }
+                assert plan.arm_options[i].get(DEPTH_OPTION)? == expected
+                assert menu_free_quality(plan.builds[i], plan.arm_options[i])
+            }
+        }
+        let plain = benchmark_plan(parse_command(base.split(" "))?, Map.new(), RunnerPaths {})?
+        for options in plain.arm_options { assert !options.contains_str(DEPTH_OPTION) }
+    }
+}

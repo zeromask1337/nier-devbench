@@ -1,0 +1,22 @@
+namespace devbench
+
+test "per-pass submissions count each pipeline once and keep profiler modes separate" {
+    let row = r#"{"tag":"park","profile":{"valid":true,"frames":2,
+        "meta":{"tag":"park","profile_draws":false},"passes":{"R09":{"mean_us":42}},
+        "shaders":[{"pass_tag":"R09","pipeline":1,"draws":3,"indices":12},
+          {"pass_tag":"R10","pipeline":2,"draws":10,"indices":444},
+          {"pass_tag":"R09","pipeline":3,"draws":2,"indices":36}]}}"#
+    let timed = "{\"results\":[$row]}"
+    let profiled = "{\"results\":[],\"diagnostics\":[$row]}".replace("false", "true")
+    let report = analyze_submissions(timed, "R09")?
+    assert report.summary_sha256 == text_digest(timed) && report.rows.len() == 1
+    let total = report.rows[0]
+    assert !total.profile_draws && total.tag == "park" && total.mean_us == 42.0
+    assert total.draws == 5 && total.draws_per_frame == 2.5
+    assert total.indices == 48 && total.indices_per_frame == 24.0
+    assert analyze_submissions(profiled, "R09")?.rows[0].profile_draws
+    assert (try analyze_submissions(timed, "R11")).is_err()
+    assert (try analyze_submissions(timed.replace("true", "false"), "R09")).is_err()
+    assert (try analyze_submissions(timed.replace("12", "18446744073709551615"), "R09")).is_err()
+    assert (try analyze_submissions("{\"results\":[]}", "R09")).is_err()
+}

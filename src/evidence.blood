@@ -172,12 +172,12 @@ priv fn load_record(id: str, command: str, paths: RunnerPaths) -> CommandRecord
         }
     }
     if runner_has(["sweep", "abba", "discover", "vvl"], command) {
-        let sweep: Option<DevCommand> = if command == "sweep" {
-            .Some(parse_command(record.argv) catch { _ => fail value_err("Invalid sweep arguments") })
+        let sweep: Option<DevCommand> = if command == "sweep" || command == "abba" {
+            .Some(parse_command(record.argv) catch { _ => fail value_err("Invalid benchmark arguments") })
         } else { .None }
         let cpu = sweep is .Some(.Sweep { cpu_slices: true, .. })
         let supplemental = sweep is .Some(.Sweep { proton_amd_contrib: true, .. })
-        let ao = sweep is .Some(.Sweep { fx_ao: .Some(_), .. })
+        let ao = sweep is .Some(.Sweep { fx_ao: .Some(_), .. }) || sweep is .Some(.Abba { fx_ao: .Some(_), .. })
         let frame = frame_arguments(record) || !record.frame_tools.is_empty() || record.frame_tools_archived.is_some()
         let verified_summary = false
         for file in record.artifacts.keys_view() {
@@ -400,6 +400,19 @@ priv fn record_result(cmd: DevCommand, mut record: CommandRecord, output: str, h
             }
         },
         .Analyze(.Capture { .. }) => record_artifact(mut record, output)?,
+        .Analyze(.Validation { directory }) => {
+            let report = std.json.decode<ValidationReport>(output) catch { e => fail json_to_dev(e) }
+            for i in 0..report.log_sha256.len() {
+                let path = std.path.join(directory, report.log_sha256.keys_view()[i])
+                record.artifacts.insert(host_realpath(path)?, report.log_sha256.values_view()[i].clone())
+            }
+            verify_artifacts(record)?
+        },
+        .Analyze(.Submissions { path, .. }) => {
+            let hash = std.json.Cursor.new(output).str_or("summary_sha256", "") catch { e => fail json_to_dev(e) }
+            record.artifacts.insert(host_realpath(path)?, hash.clone())
+            verify_artifacts(record)?
+        },
         .Analyze(.Cpu { path, trace, segments, .. }) => {
             // Bind the bytes actually parsed. Reject a recording which grew
             // while we were summarizing it.

@@ -371,6 +371,16 @@ each file before reporting success. Verification checks the same exact
 lines and requires the receipt to bind all selected paths and digests. Replay is
 independent of `--gpu` and `--dxvk`.
 
+## Live engine checks
+
+The [Phase 1 results](docs/phase1-engine.md) cover the ten-minute COM
+ownership test, the live comparisons and the decision to keep defaults off.
+
+The [engine trial guide](docs/engine-trials.md) covers the optional
+stock adapter, proof of depth-copy execution, CPU sampling and orbit
+checks. Validate the actual input layout on every Quality trial. Keep
+the host, companion timing redirects and renderer-only replay separate.
+
 ## Compare captures
 
 For runs where the game moves between visits, use the optional

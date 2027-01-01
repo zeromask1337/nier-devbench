@@ -85,6 +85,13 @@ priv enum AnalysisCommand {
         @cli.Command(value_name: "SHA256", help: "Require this fragment shader on the same draw as --require-layout") require_fs: Option<str>
         @cli.Command(value_name: "W,H", help: "Require this first color image size on the same draw as --require-layout") require_color_extent: Option<str>
     }
+    /// Count all Vulkan diagnostics in a completed session log directory
+    Validation { @cli.Command(positional: true, value_name: "LOG_DIR") directory: str }
+    /// Count submitted draws and indices in a saved pass, once per pipeline
+    Submissions {
+        @cli.Command(positional: true, value_name: "SUMMARY") path: str
+        @cli.Command(value_name: "PASS") bucket: str
+    }
     /// Validate and disassemble a captured SPIR-V module with its full SHA-256
     Spirv {
         @cli.Command(positional: true) path: str
@@ -136,6 +143,7 @@ priv struct BenchmarkArgs {
 
 @derive(cli.Command)
 priv struct TimingArgs {
+    @cli.Command(help: "Check nine committed camera poses over an extra orbit outside FPS windows") orbit_check: bool
     @cli.Command(help: "Record one private D3D11 frame per view in a Linux NVR diagnostic sweep") record_frames: bool
     @cli.Command(value_name: "ID", help: "Repeat D3D11 commands from a verified sweep. Measures renderer throughput only.") replay_frames: Option<str>
     @cli.Command(default: "still", help: "Comma-separated motions from still, orbit360, pan_lr, run_forward") motion: str
@@ -188,6 +196,7 @@ priv enum DevCommand {
         timing: TimingArgs
         @cli.Command(help: "Stage 1440p, AA off and selected ambient occlusion in a private FX stock draw diagnostic")
         fx_ao: Option<FxAo>
+        @cli.Command(help: "Sample game user CPU time in fixed code ranges (Linux diagnostic sweep only)") engine_samples: bool
         @cli.Command(help: "Include CPU recording and subsystem offsets with --profile-only") cpu_slices: bool
         @cli.Command(help: "Stage stable Linux Proton with the optional AMD DLL from the installed Steam experimental package")
         proton_amd_contrib: bool
@@ -206,6 +215,8 @@ priv enum DevCommand {
         @cli.Command(help: "Reject plans exceeding this many A/B sessions before launch") max_sessions: Option<u64>
         run: BenchmarkArgs
         timing: TimingArgs
+        @cli.Command(help: "Stage AA off and AO on or off on both private FX stock arms")
+        fx_ao: Option<FxAo>
         @cli.Command(value_name: "KEY=VAL") opt_a: Vec<str>
         @cli.Command(value_name: "KEY=VAL") opt_b: Vec<str>
         profile: bool
@@ -496,6 +507,8 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str, backend: Backend = 
             let target = profile_target(require_layout, require_fs, require_color_extent)?
             analyze_profile_json(load_profile(path, tag)?, target)?
         },
+        .Validation { directory } => std.json.encode(analyze_validation(directory)?),
+        .Submissions { path, bucket } => std.json.encode(analyze_submissions(profile_text(path)?, bucket)?),
         .Spirv { path, sha256 } => disassemble_capture(path, sha256, state_root)?,
         .Counters { dxvk, stderr } => collect_counters_json(dxvk, stderr, Map.new())?,
         .Tail { prof_dir, start_mono_ns, end_mono_ns } => {
@@ -703,7 +716,7 @@ priv fn add_opt_items(mut out: Map<str, str>, items: Vec<str>) fails { DevError 
         let key = item[0..eq].trim().clone()
         let val = item[eq + 1..item.len()].clone()
         if !renderer_option(key, val) {
-            fail value_err("Invalid renderer option '$key' (expected NIER_* or NVR_OPT_STATE_FLUSH=0|1)")
+            fail value_err("Invalid renderer option '$key' (expected NIER_* or a registered binary engine option)")
         }
         out.insert(move key, move val)
     }
@@ -736,6 +749,8 @@ priv struct BenchmarkPlan {
     profile_only: bool = false
     fx_ao: Option<bool> = .None
     cpu_slices: bool = false
+    engine_samples: bool = false
+    orbit_check: bool = false
     cpu_segment_rows: Option<u64> = .None
     proton_amd_contrib: bool = false
     capture: bool = false
@@ -798,6 +813,8 @@ priv fn benchmark_workload(plan: BenchmarkPlan) -> str fails { DevError } {
     w.field_bool("profile_only", plan.profile_only)
     if plan.fx_ao is .Some(enabled) { w.field_bool("fx_ao", enabled) }
     if plan.proton_amd_contrib { w.field_bool("proton_amd_contrib", true) }
+    if plan.orbit_check { w.field_bool("orbit_check", true) }
+    if plan.engine_samples { w.field_bool("engine_samples", true) }
     if plan.cpu_slices { w.field_bool("cpu_slices", true) }
     if plan.cpu_segment_rows is .Some(size) { w.field_u64("cpu_segment_rows", size) }
     if plan.profile_only { w.field_bool("fps_comparable", false) }
@@ -845,6 +862,7 @@ priv struct IntegrityCheck { session: str, protected_paths: str = "verified" }
 
 @derive(std.Json)
 priv struct RunSummary {
+    @std.Json(omit_empty) stock_adapter_sha256: Option<str> = .None
     @std.Json(omit_empty) frame_replay: Option<str> = .None
     @std.Json(omit_empty) recorded_frames: Vec<str> = []
     @std.Json(flatten) identity: Platform
@@ -866,6 +884,10 @@ priv struct RunSummary {
     @std.Json(omit_empty) warmup: Vec<WarmupReport> = []
     @std.Json(omit_empty) comparison: Option<CompareReport> = .None
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
+    @std.Json(omit_empty) orbits: Map<str, Vec<OrbitPoint>> = Map.new()
+    @std.Json(omit_empty) engine_sample_guards: Vec<GateEvidence> = []
+    @std.Json(omit_empty) engine_samples: Map<str, std.json.Value> = Map.new()
+    @std.Json(omit_empty) depth_copy: Map<str, Vec<DepthSample>> = Map.new()
     @std.Json(omit_empty) engine_host: Map<str, std.json.Value> = Map.new()
     @std.Json(omit_empty) vvl_activation: Vec<str> = []
     @std.Json(omit_empty) vvl_errors: Option<u64> = .None
@@ -875,6 +897,7 @@ priv struct RunSummary {
 }
 
 priv struct WindowContext {
+    quality: bool = false
     client: CompanionClient
     ctl: ProfilerControl
     prefix: str
@@ -936,13 +959,16 @@ priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: b
     Stabilization {}
 }
 
-priv fn read_live_profile(path: str, tag: str, plan: BenchmarkPlan) -> ProfileAnalysis
+priv fn read_live_profile(path: str, tag: str, plan: BenchmarkPlan, quality: bool = false) -> ProfileAnalysis
     needs { std.sys.Fs } fails { DevError } {
     let data = load_profile(path, .None)?
     if plan.profile_only || plan.command == "vvl" {
         validate_screen_burst(data, tag, plan.profile_draws)?
     }
-    let analysis = analyze_profile(data)?
+    let target: Option<SampleTarget> = if quality {
+        profile_target(.Some("1,1,1"), .None, .Some("1712,960"))?
+    } else { .None }
+    let analysis = analyze_profile(data, target)?
     if !analysis.valid { fail runtime_err("Incomplete GPU profile $tag at $path") }
     analysis
 }
@@ -973,7 +999,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
         let path = burst.result ?? fail runtime_err("Missing profile path for $tag")
         summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
         profile = .Some(summary.phase_timing.during("profile_analysis", tag) { =>
-            read_live_profile(path, tag, plan)?
+            read_live_profile(path, tag, plan, ctx.quality)?
         }?)
     }
     if plan.record_frames {
@@ -1037,7 +1063,7 @@ priv fn prepare_location(client: CompanionClient, spec: LocationSpec, backend: s
 
 priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: BenchmarkPlan,
     catalog: Map<str, LocationSpec>, mut summary: RunSummary)
-    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, HostBridge, GpuProbe, std.tasks.Tasks } fails { DevError } {
     let needs_warmup = plan.warmup > 0.0
     for id in plan.locations {
         let spec = catalog.get_view(id) ?? fail value_err("Unknown location '$id'")
@@ -1058,7 +1084,34 @@ priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: B
         }
         for i in 0..plan.motions.len() {
             ctx.capture = capture_motion(plan, i)
+            if plan.engine_samples {
+                let mode = plan.motions[i]
+                let tag = "${ctx.prefix}_${spec.id}_${mode}_samples"
+                let pid = ctx.game_pid ?? fail runtime_err("Missing game PID for sampling")
+                let root = runner_paths().project
+                let ms = (plan.seconds * 1000.0).to_u64()
+                let result = gate.run_window(mut summary.phase_timing, "cpu_sampling", tag, plan.out) { mut phases =>
+                    let _ = phases.during("settle") { => prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)? }?
+                    let _ = ctx.client.camera_motion(mode, plan.seconds)?
+                    phases.during("samples") { =>
+                        checked_run(runner_command(["$root/engine/samples", "$pid", "$ms"], root, Map.new()))?
+                    }?
+                }?
+                if !result.ok { fail gate_failure(result, ctx.ctl.prof_dir, tag, true) }
+                let text = result.result ?? fail runtime_err("No engine CPU samples")
+                let histogram = std.json.Value.parse(text) catch { e => fail json_to_dev(e) }
+                summary.engine_samples.insert(tag.clone(), move histogram)
+                summary.engine_sample_guards.push(GateEvidence { profile: .Some(tag.clone()), attempts: move result.attempts })
+            }
             run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
+            if plan.orbit_check && plan.motions[i] == "orbit360" {
+                let tag = "${ctx.prefix}_${spec.id}_orbit360"
+                let points = summary.phase_timing.during("orbit_check", tag) { =>
+                    let _ = prepare_sample(ctx.client, spec, ctx.stabilize, plan.hold_enemies)?
+                    observe_orbit(ctx.client, spec, plan.seconds)?
+                }?
+                summary.orbits.insert(tag.clone(), move points)
+            }
         }
     }
 }
@@ -1079,6 +1132,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
     let index = summary.integrity.len()
     let first = summary.results.len()
     let ctx = WindowContext {
+        quality: !plan.arm_options.is_empty() && menu_free_quality(session.build, plan.arm_options[index % plan.arm_options.len()]),
         client: CompanionClient.new(.Some(session.ipc_port.to_i64()))?,
         ctl: ProfilerControl.new(session.prof_dir)?,
         prefix: if index < 10 { "0$index" } else { "$index" },
@@ -1113,7 +1167,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
                     ctx.ctl.trigger_profile(tag, BURST_FRAMES, 60.0, true)?
                 }?
                 row.profile = .Some(summary.phase_timing.during("profile_analysis", tag) { =>
-                    read_live_profile(path, tag, plan)?
+                    read_live_profile(path, tag, plan, ctx.quality)?
                 }?)
             }
             summary.results.push(move row)
@@ -1142,8 +1196,8 @@ priv fn existing_log(path: str) -> Option<str> needs { std.sys.Fs } fails { DevE
 // Keep the bridge's own report in the receipt-bound summary. A missing
 // marker on a pre-host bridge is normal and conveys no initialization proof.
 priv fn engine_host_log(session: SessionInfo, mut summary: RunSummary) needs { std.sys.Fs } fails { DevError } {
-    if session.backend != "linux-nvidia" || session.build == "stock" { return }
-    let .Some(path) = existing_log(std.path.join(session.log_dir, "NieRAutomata_dxgi.log"))? else { return }
+    let log = if session.build == "stock" { "stock-engine.log" } else { "NieRAutomata_dxgi.log" }
+    let .Some(path) = existing_log(std.path.join(session.log_dir, log))? else { return }
     let marker: Option<str> = .None
     let loaded = false
     let invalid = false
@@ -1216,7 +1270,7 @@ priv fn session_logs(session: SessionInfo, first: u64, mut summary: RunSummary)
                         line.contains("Current Disables:")) {
                         summary.vvl_activation.push(trimmed.to_owned())
                     }
-                    if line.contains("Validation Error") || line.contains("VUID-") || line.contains("SYNC-HAZARD") {
+                    if validation_line(line) {
                         errors += 1
                         if summary.vvl_examples.len() < 8 && line.len() <= 4096 {
                             summary.vvl_examples.push(line.to_owned())
@@ -1308,8 +1362,19 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                     { mut m => start(mut m, build, opts) })?
                 summary.phase_timing.begin("collection", session.id)
                 let collected = try {
+                    if opts.options.contains_str(ENGINE_DIGEST) {
+                        let hash = session.stock_adapter_sha256 ?? fail runtime_err("Missing stock adapter digest")
+                        if summary.stock_adapter_sha256 is .Some(old) && old != hash {
+                            fail runtime_err("Stock adapter changed during benchmark")
+                        }
+                        summary.stock_adapter_sha256 = .Some(hash.clone())
+                    }
                     if plan.fx_ao.is_some() {
-                        summary.fx_ao = .Some(session.fx_ao ?? fail runtime_err("Missing FX AO settings"))
+                        let settings = session.fx_ao ?? fail runtime_err("Missing FX AO settings")
+                        if summary.fx_ao is .Some(old) && std.json.encode(old) != std.json.encode(settings) {
+                            fail runtime_err("FX AO settings changed during benchmark")
+                        }
+                        summary.fx_ao = .Some(settings)
                     }
                     if plan.proton_amd_contrib {
                         let hash = session.proton_amd_sha256 ?? fail runtime_err("Missing staged Proton component digest")
@@ -1329,6 +1394,11 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 saved?
                 summary.integrity.push(IntegrityCheck { session: session.id.clone() })
                 engine_host_log(session, mut summary)?
+                if opts.options.get_view(DEPTH_OPTION) == .Some("1") {
+                    depth_audit(session, mut summary)?
+                } else if opts.options.contains_str(DEPTH_OPTION) {
+                    depth_off(session, summary)?
+                }
                 if plan.record_frames || plan.replay_frames.is_some() {
                     check_frame_session(session.build, summary.engine_host.get_view(session.id), paths)?
                 }
@@ -1385,6 +1455,12 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         .Abba { run, a, b, opt_a, opt_b, .. } => {
             let oa = parse_opt_map(run.opt, opt_a)?
             let ob = parse_opt_map(run.opt, opt_b)?
+            // The off arm needs the same unmodified image and inactive-host
+            // check even when only one NVR arm names the depth flag.
+            if a != "stock" && b != "stock" && (oa.contains_str(DEPTH_OPTION) || ob.contains_str(DEPTH_OPTION)) {
+                let _ = oa.ensure_str(DEPTH_OPTION, "0")
+                let _ = ob.ensure_str(DEPTH_OPTION, "0")
+            }
             ("abba", run.clone(), [a.clone(), b.clone(), b.clone(), a.clone()], [oa.clone(), ob.clone(), ob, oa])
         },
         .Discover { run, build, .. } => ("discover", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),
@@ -1401,7 +1477,7 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         if catalog.get_view(id) is .Some(spec) { plan.catalog_combat_free.insert(id.clone(), spec.combat_free) }
     }
     if cmd is .Discover { src, .. } { plan.discover_src = expand_home(src, paths.home) }
-    if cmd is .Sweep { profile_only, cpu_slices, cpu_segment_rows, proton_amd_contrib, fx_ao, .. } {
+    if cmd is .Sweep { profile_only, engine_samples, cpu_slices, cpu_segment_rows, proton_amd_contrib, fx_ao, .. } {
         if fx_ao is .Some(mode) {
             if paths.backend != .Fx { fail value_err("--fx-ao requires FX SteamOS") }
             plan.fx_ao = .Some(mode == .On)
@@ -1409,10 +1485,19 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         if proton_amd_contrib && paths.backend != .Nvidia { fail value_err("The Proton AMD component requires the Linux NVIDIA backend") }
         plan.proton_amd_contrib = proton_amd_contrib
         plan.profile_only = profile_only
+        if engine_samples && (!profile_only || cpu_slices || paths.backend != .Nvidia) {
+            fail value_err("--engine-samples needs a Linux --profile-only sweep without --cpu-slices")
+        }
+        plan.engine_samples = engine_samples
         plan.cpu_slices = cpu_slices
         plan.cpu_segment_rows = cpu_segment_rows
     }
-    if cmd is .Abba { pairs, a, b, opt_a, opt_b, .. } {
+    let stock_probe = common_stock_host(plan)?
+    if cmd is .Abba { pairs, a, b, opt_a, opt_b, fx_ao, .. } {
+        if fx_ao is .Some(mode) {
+            if paths.backend != .Fx || a != "stock" || b != "stock" || stock_probe.is_none() { fail value_err("--fx-ao requires FX stock arms") }
+            plan.fx_ao = .Some(mode == .On)
+        }
         plan.repeats = pairs
         plan.arm_tags = ["a", "b", "b", "a"]
         plan.arm_label_a = a.clone()
@@ -1427,6 +1512,11 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         .Abba { timing, profile, profile_draws, capture, warmup, .. } => {
             plan.motions = timing.motion.split(",")
             plan.seconds = timing.seconds
+            plan.orbit_check = timing.orbit_check
+            if plan.orbit_check && (!runner_has(plan.motions, "orbit360") || timing.record_frames ||
+                timing.replay_frames.is_some() || plan.seconds < 4.0 || plan.seconds > 60.0) {
+                fail value_err("--orbit-check needs a live orbit360 of 4 to 60 seconds")
+            }
             plan.record_frames = timing.record_frames
             plan.replay_frames = timing.replay_frames.clone()
             plan.strict_scene = timing.strict_scene
@@ -1443,6 +1533,9 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
             plan.profile = profile || profile_draws || plan.profile_only
             if plan.profile_only && plan.strict_scene {
                 fail value_err("--strict-scene needs FPS windows and cannot be used with --profile-only")
+            }
+            if plan.engine_samples && (plan.seconds < 1.0 || plan.seconds > 60.0) {
+                fail value_err("Use 1 to 60 seconds with --engine-samples")
             }
             plan.profile_draws = profile_draws
             plan.capture = capture || timing.capture_once

@@ -1,0 +1,77 @@
+namespace devbench
+
+// The FX guest is discarded after export. Its summary retains one row per
+// pipeline, sample layout and attribution method. A hotlist can count the
+// same draw in multiple shader stages and is unsuitable for these totals.
+@derive(std.Json)
+priv struct SubmissionUse { pass_tag: str, draws: u64, indices: u64 }
+
+@derive(std.Json)
+priv struct SubmissionProfile {
+    valid: bool
+    frames: u64
+    meta: Map<str, std.json.Value>
+    passes: Map<str, Map<str, f64>>
+    shaders: Vec<SubmissionUse>
+}
+
+@derive(std.Json)
+priv struct SubmissionInput {
+    tag: str
+    profile: SubmissionProfile
+}
+
+@derive(std.Json)
+priv struct SubmissionRun {
+    results: Vec<SubmissionInput>
+    diagnostics: Vec<SubmissionInput> = []
+}
+
+@derive(std.Json)
+priv struct SubmissionCounts {
+    tag: str
+    frames: u64
+    profile_draws: bool
+    mean_us: f64
+    draws: u64 = 0
+    indices: u64 = 0
+    draws_per_frame: f64 = 0.0
+    indices_per_frame: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct SubmissionReport {
+    summary_sha256: str
+    bucket: str
+    rows: Vec<SubmissionCounts> = []
+}
+
+priv fn analyze_submissions(text: str, bucket: str) -> SubmissionReport fails { DevError } {
+    let run = std.json.decode<SubmissionRun>(text) catch { e => fail json_to_dev(e) }
+    if run.results.is_empty() == run.diagnostics.is_empty() {
+        fail value_err("Expected one set of profiled visits")
+    }
+    let report = SubmissionReport { summary_sha256: text_digest(text), bucket: bucket.clone() }
+    let visits = if run.results.is_empty() { run.diagnostics.view_of() } else { run.results.view_of() }
+    for visit in visits {
+        let p = visit.profile
+        let bad = value_err("Missing or incomplete $bucket submissions for ${visit.tag}")
+        if !p.valid || p.frames == 0 || (p.meta.get_view("tag") ?? fail bad).as_str() != .Some(visit.tag.clone()) {
+            fail bad
+        }
+        let profile_draws = (p.meta.get_view("profile_draws") ?? fail bad).as_bool() ?? fail bad
+        let mean_us = (p.passes.get_view(bucket) ?? fail bad).lookup("mean_us") ?? fail bad
+        let count = SubmissionCounts { tag: visit.tag.clone(), frames: p.frames, profile_draws, mean_us }
+        for row in p.shaders {
+            if row.pass_tag != bucket { continue }
+            if row.draws > std.u64.MAX - count.draws || row.indices > std.u64.MAX - count.indices { fail bad }
+            count.draws += row.draws
+            count.indices += row.indices
+        }
+        if count.draws == 0 { fail bad }
+        count.draws_per_frame = count.draws.to_f64() / p.frames.to_f64()
+        count.indices_per_frame = count.indices.to_f64() / p.frames.to_f64()
+        report.rows.push(move count)
+    }
+    report
+}
