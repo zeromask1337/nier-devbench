@@ -871,6 +871,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) warmup: Vec<WarmupReport> = []
     @std.Json(omit_empty) comparison: Option<CompareReport> = .None
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
+    @std.Json(omit_empty) engine_sample_guards: Vec<GateEvidence> = []
     @std.Json(omit_empty) engine_samples: Map<str, std.json.Value> = Map.new()
     @std.Json(omit_empty) depth_copy: Map<str, Vec<DepthSample>> = Map.new()
     @std.Json(omit_empty) engine_host: Map<str, std.json.Value> = Map.new()
@@ -1082,7 +1083,7 @@ priv fn guarded_windows(mut ctx: WindowContext, gate: TimingReservation, plan: B
                 let text = result.result ?? fail runtime_err("No engine CPU samples")
                 let histogram = std.json.Value.parse(text) catch { e => fail json_to_dev(e) }
                 summary.engine_samples.insert(tag.clone(), move histogram)
-                summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move result.attempts })
+                summary.engine_sample_guards.push(GateEvidence { profile: .Some(tag.clone()), attempts: move result.attempts })
             }
             run_window(ctx, gate, plan, spec, plan.motions[i], mut summary)?
         }
