@@ -373,6 +373,9 @@ independent of `--gpu` and `--dxvk`.
 
 ## Live engine checks
 
+The [Phase 1 results](docs/phase1-engine.md) cover the ten-minute COM
+ownership test, the live comparisons and the decision to keep defaults off.
+
 The [engine trial guide](docs/engine-trials.md) covers the optional
 stock adapter, proof of depth-copy execution, CPU sampling and orbit
 checks. Validate the actual input layout on every Quality trial. Keep
