@@ -436,6 +436,7 @@ priv fn check_frame_summary(doc: std.json.Value, command: CommandRecord, file: s
 priv fn native_frame_options(options: Map<str, str>) fails { DevError } {
     if (options.get_view("NIER_FSR_MENU") ?? "0") != "0" ||
         (options.get_view("NIER_FSR") ?? "off") != "off" ||
+        (options.get_view(DEPTH_OPTION) ?? "0") != "0" ||
         (options.get_view("NVR_OPT_STATE_FLUSH") ?? "0") != "0" {
         fail value_err("Frame diagnostics require native NVR, the original game image and an inactive optimizer")
     }

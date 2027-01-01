@@ -346,7 +346,7 @@ priv fn fsr_needs_menu(options: Map<str, str>) -> bool {
 }
 
 priv fn renderer_option(key: str, value: str, engine: bool = true) -> bool {
-    if key == "NVR_OPT_STATE_FLUSH" { return engine && (value == "0" || value == "1") }
+    if key == "NVR_OPT_STATE_FLUSH" || key == DEPTH_OPTION { return engine && (value == "0" || value == "1") }
     if !key.starts_with("NIER_") || key.len() <= 5 { return false }
     for i in 5..key.len() {
         let c = key.byte(i)
@@ -436,6 +436,10 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
             if !renderer_option(key, value) { fail value_err("Invalid renderer option $key") }
             env.insert(key.clone(), move value)
         }
+        if opts.options.get_view(DEPTH_OPTION) == .Some("1") {
+            env.insert("NVR_ENGINE_OPT_LOG", "Z:$logs/nier_engine_opt.jsonl")
+            env.insert("NIER_FSR_MENU", "0")
+        }
         env.insert("NIER_FPS", if opts.highfps { "unlimited" } else { "stock" })
     }
     if opts.proxy is .Some(proxy) {
@@ -449,7 +453,7 @@ pub fn game_command(session: SessionInfo, opts: GameOptions, paths: RunnerPaths)
         if opts.hold_enemies { env.insert("DEVBENCH_HOLD_ENEMIES", "1") }
         if !stock {
             // Keep the unpatched Steam PE image unless an active FSR preset or explicit NIER_FSR_MENU requests the menu patch.
-            if !opts.options.contains_str("NIER_FSR_MENU") {
+            if !env.contains_str("NIER_FSR_MENU") {
                 env.insert("NIER_FSR_MENU", if fsr_needs_menu(opts.options) { "1" } else { "0" })
             }
             argv.push("bash")

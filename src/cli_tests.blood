@@ -644,3 +644,23 @@ test "VVL retains explicit activation details and reads the private validation l
         assert summary.vvl_activation.is_empty() && summary.vvl_errors == .Some(1)
     }
 }
+
+test "depth evidence requires execution in the matching game process" {
+    provide { std.sys.MemFs } {
+        let session = SessionInfo { id: "depth", log_dir: "/" }
+        let summary = RunSummary { identity: Platform {}, command: "abba" }
+        let text = r#"{"status":"verified","pid":14,"sha256":"HASH","initialized":true,"options_valid":true,"active_patches":1,"features":{"NVR_OPT_DEPTH_COPY":{"requested":1,"enabled":1}}}"#.replace("HASH", EXE_SHA256)
+        summary.engine_host.insert(session.id.clone(), std.json.Value.parse(text)?)
+        assert (try depth_audit(session, mut summary)).is_err()
+        let path = "/nier_engine_opt.jsonl"
+        let first = r#"{"pid":14,"ms":100,"copies":1,"failed":0,"src":1,"dst":1}"#
+        let next = r#"{"pid":14,"ms":200,"copies":256,"failed":0,"src":1,"dst":1}"#
+        for bad in ["", "{", next.clone(), first.replace("14", "15"), first.replace(":0,", ":1,"), "$first\n$first"] {
+            std.sys.write_text(path, bad)?
+            assert (try depth_audit(session, mut summary)).is_err()
+        }
+        std.sys.write_text(path, "$first\n$next\n")?
+        depth_audit(session, mut summary)?
+        assert summary.depth_copy.get("depth")?.len() == 2
+    }
+}

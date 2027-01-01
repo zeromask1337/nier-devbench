@@ -703,7 +703,7 @@ priv fn add_opt_items(mut out: Map<str, str>, items: Vec<str>) fails { DevError 
         let key = item[0..eq].trim().clone()
         let val = item[eq + 1..item.len()].clone()
         if !renderer_option(key, val) {
-            fail value_err("Invalid renderer option '$key' (expected NIER_* or NVR_OPT_STATE_FLUSH=0|1)")
+            fail value_err("Invalid renderer option '$key' (expected NIER_* or a registered binary engine option)")
         }
         out.insert(move key, move val)
     }
@@ -866,6 +866,7 @@ priv struct RunSummary {
     @std.Json(omit_empty) warmup: Vec<WarmupReport> = []
     @std.Json(omit_empty) comparison: Option<CompareReport> = .None
     @std.Json(omit_empty) session_counters: Map<str, Map<str, u64>> = Map.new()
+    @std.Json(omit_empty) depth_copy: Map<str, Vec<DepthSample>> = Map.new()
     @std.Json(omit_empty) engine_host: Map<str, std.json.Value> = Map.new()
     @std.Json(omit_empty) vvl_activation: Vec<str> = []
     @std.Json(omit_empty) vvl_errors: Option<u64> = .None
@@ -1329,6 +1330,7 @@ priv fn run_benchmark(plan: BenchmarkPlan, catalog: Map<str, LocationSpec>, path
                 saved?
                 summary.integrity.push(IntegrityCheck { session: session.id.clone() })
                 engine_host_log(session, mut summary)?
+                if opts.options.get_view(DEPTH_OPTION) == .Some("1") { depth_audit(session, mut summary)? }
                 if plan.record_frames || plan.replay_frames.is_some() {
                     check_frame_session(session.build, summary.engine_host.get_view(session.id), paths)?
                 }

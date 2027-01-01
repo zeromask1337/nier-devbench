@@ -1,0 +1,39 @@
+namespace devbench
+
+// Per-session proof of execution, separate from the loader's install status.
+// A failed or truncated trace cannot contribute a benchmark arm.
+priv const DEPTH_OPTION: str = "NVR_OPT_DEPTH_COPY"
+
+@derive(std.Json)
+priv struct DepthSample {
+    pid: u64
+    ms: u64
+    copies: u64
+    failed: u64
+    src: u64
+    dst: u64
+}
+
+priv fn depth_audit(session: SessionInfo, mut summary: RunSummary) needs { std.sys.Fs } fails { DevError } {
+    let bad = runtime_err("Missing or invalid depth-copy activation for ${session.id}")
+    let host = summary.engine_host.get_view(session.id) ?? fail bad
+    let flags = report_field(report_field(host, "features"), DEPTH_OPTION)
+    let pid = report_field(host, "pid").as_u64() ?? fail bad
+    if pid == 0 || report_get(host, "status", "") != "verified" || report_get(host, "sha256", "") != EXE_SHA256 ||
+        report_field(host, "initialized").as_bool() != .Some(true) || report_field(host, "options_valid").as_bool() != .Some(true) ||
+        report_field(host, "active_patches").as_u64() != .Some(1) ||
+        report_field(flags, "requested").as_u64() != .Some(1) || report_field(flags, "enabled").as_u64() != .Some(1) { fail bad }
+    let path = std.path.join(session.log_dir, "nier_engine_opt.jsonl")
+    let samples = Vec.new<DepthSample>()
+    let invalid = false
+    read_log_lines(path, { line =>
+        if invalid || line.len() > 256 || samples.len() >= 65536 { invalid = true; return }
+        let row = std.json.decode<DepthSample>(line) catch { _ => { invalid = true; return } }
+        let n = samples.len()
+        if row.pid != pid || row.failed != 0 || row.copies != (if n == 0 { 1 } else { n * 256 }) ||
+            (n > 0 && row.ms < samples[n - 1].ms) { invalid = true; return }
+        samples.push(move row)
+    }) catch { _ => fail bad }
+    if invalid || samples.is_empty() { fail bad }
+    summary.depth_copy.insert(session.id.clone(), move samples)
+}
