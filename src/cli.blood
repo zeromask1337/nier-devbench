@@ -888,6 +888,7 @@ priv struct RunSummary {
 }
 
 priv struct WindowContext {
+    quality: bool = false
     client: CompanionClient
     ctl: ProfilerControl
     prefix: str
@@ -949,13 +950,16 @@ priv fn prepare_sample(client: CompanionClient, spec: LocationSpec, stabilize: b
     Stabilization {}
 }
 
-priv fn read_live_profile(path: str, tag: str, plan: BenchmarkPlan) -> ProfileAnalysis
+priv fn read_live_profile(path: str, tag: str, plan: BenchmarkPlan, quality: bool = false) -> ProfileAnalysis
     needs { std.sys.Fs } fails { DevError } {
     let data = load_profile(path, .None)?
     if plan.profile_only || plan.command == "vvl" {
         validate_screen_burst(data, tag, plan.profile_draws)?
     }
-    let analysis = analyze_profile(data)?
+    let target: Option<SampleTarget> = if quality {
+        profile_target(.Some("1,1,1"), .None, .Some("1712,960"))?
+    } else { .None }
+    let analysis = analyze_profile(data, target)?
     if !analysis.valid { fail runtime_err("Incomplete GPU profile $tag at $path") }
     analysis
 }
@@ -986,7 +990,7 @@ priv fn run_window(ctx: WindowContext, gate: TimingReservation, plan: BenchmarkP
         let path = burst.result ?? fail runtime_err("Missing profile path for $tag")
         summary.gpu_guard.push(GateEvidence { profile: .Some(tag.clone()), attempts: move burst.attempts })
         profile = .Some(summary.phase_timing.during("profile_analysis", tag) { =>
-            read_live_profile(path, tag, plan)?
+            read_live_profile(path, tag, plan, ctx.quality)?
         }?)
     }
     if plan.record_frames {
@@ -1119,6 +1123,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
     let index = summary.integrity.len()
     let first = summary.results.len()
     let ctx = WindowContext {
+        quality: !plan.arm_options.is_empty() && menu_free_quality(session.build, plan.arm_options[index % plan.arm_options.len()]),
         client: CompanionClient.new(.Some(session.ipc_port.to_i64()))?,
         ctl: ProfilerControl.new(session.prof_dir)?,
         prefix: if index < 10 { "0$index" } else { "$index" },
@@ -1153,7 +1158,7 @@ priv fn live_windows(session: SessionInfo, arm: Option<str>, plan: BenchmarkPlan
                     ctx.ctl.trigger_profile(tag, BURST_FRAMES, 60.0, true)?
                 }?
                 row.profile = .Some(summary.phase_timing.during("profile_analysis", tag) { =>
-                    read_live_profile(path, tag, plan)?
+                    read_live_profile(path, tag, plan, ctx.quality)?
                 }?)
             }
             summary.results.push(move row)

@@ -923,3 +923,19 @@ test "stock engine runs pin a digest, isolate the loader and never ignore the de
         assert (try game_command(session, opts, runner_paths())).is_err()
     }
 }
+
+test "menu-free Quality stages only the input extent and AA fields" {
+    let opts = parse_opt_map(["NIER_FSR_MENU=0", "NIER_FSR=quality"])?
+    assert menu_free_quality("trial", opts)
+    assert !menu_free_quality("stock", opts)
+    assert !menu_free_quality("trial", parse_opt_map(["NIER_FSR=quality"])?)
+    let bytes = Vec.filled<u8>(72, 0)
+    bytes[0x30] = 1
+    quality_settings(mut bytes)?
+    assert std.bytes.load_u32_le(bytes, 8) == 1712 && std.bytes.load_u32_le(bytes, 12) == 960
+    assert std.bytes.load_u32_le(bytes, 0x20) == 4 && bytes[0x30] == 1
+    bytes[0x20] = 5
+    assert (try quality_settings(mut bytes)).is_err()
+    let short = Vec.filled<u8>(71, 0)
+    assert (try quality_settings(mut short)).is_err()
+}

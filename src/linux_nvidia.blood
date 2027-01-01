@@ -46,6 +46,7 @@ priv fn prepare_nvidia(mut session: SessionInfo, opts: StartOptions, source: Opt
     prepare_prefix(opts.high, runtime)?
     session.prefix_ready = true
     save_session(session, paths)?
+    if menu_free_quality(session.build, opts.options) { stage_quality(runtime)? }
     copy_game(session, paths)?
     let work = session.work_dir.clone()
     if source is .Some(src) {
@@ -96,4 +97,34 @@ pub layer LiveSessionRuntime: SessionRuntime needs {
         if !scope_members(unit)?.is_empty() { stop_active_scope(unit)? }
         reap_scope(child)?
     }
+}
+
+// Without the optional screen-menu patch, Quality only consumes a
+// 1712x960 single-sample scene. Leaving High's 1440p/8x settings intact
+// silently takes the native path despite the environment variable.
+priv fn menu_free_quality(build: str, options: Map<str, str>) -> bool {
+    build != "stock" && options.get_view("NIER_FSR_MENU") == .Some("0") &&
+        options.get_view("NIER_FSR") == .Some("quality")
+}
+
+priv fn quality_settings(mut bytes: Vec<u8>) fails { DevError } {
+    if bytes.len() != 72 || std.bytes.load_u32_le(bytes, 0x20) > 4 {
+        fail runtime_err("Expected a complete private graphics configuration")
+    }
+    let dst = bytes.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst, 8, 1712)
+    std.bytes.store_u32_le_slice(mut dst, 12, 960)
+    std.bytes.store_u32_le_slice(mut dst, 0x20, 4)
+}
+
+priv fn stage_quality(paths: RunnerPaths) needs { std.sys.Fs, HostBridge } fails { DevError } {
+    let save = prefix_saves(paths)?
+    let path = "$save/SystemData.dat"
+    let bad = runtime_err("Unable to stage private Quality settings")
+    if !safe_absolute(path)? || host_stat(path)?.is_file == 0 || host_stat(path)?.size != 72 { fail bad }
+    let data = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+    quality_settings(mut data)?
+    std.sys.Fs.write_atomic(path, data) catch { e => fail io_to_dev(e) }
+    let staged = std.sys.Fs.read(path) catch { e => fail io_to_dev(e) }
+    if data != staged { fail bad }
 }
