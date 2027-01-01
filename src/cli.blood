@@ -1455,6 +1455,12 @@ priv fn benchmark_plan(cmd: DevCommand, catalog: Map<str, LocationSpec>, paths: 
         .Abba { run, a, b, opt_a, opt_b, .. } => {
             let oa = parse_opt_map(run.opt, opt_a)?
             let ob = parse_opt_map(run.opt, opt_b)?
+            // The off arm needs the same unmodified image and inactive-host
+            // check even when only one NVR arm names the depth flag.
+            if a != "stock" && b != "stock" && (oa.contains_str(DEPTH_OPTION) || ob.contains_str(DEPTH_OPTION)) {
+                let _ = oa.ensure_str(DEPTH_OPTION, "0")
+                let _ = ob.ensure_str(DEPTH_OPTION, "0")
+            }
             ("abba", run.clone(), [a.clone(), b.clone(), b.clone(), a.clone()], [oa.clone(), ob.clone(), ob, oa])
         },
         .Discover { run, build, .. } => ("discover", run.clone(), [build.clone()], [parse_opt_map(run.opt)?]),

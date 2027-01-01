@@ -690,3 +690,20 @@ test "validation log audit includes all codes past the example limit and partial
         assert report.identifiers.lookup("SYNC-HAZARD-READ-AFTER-WRITE") == .Some(1)
     }
 }
+
+test "one-sided depth options keep both NVR Quality arms on the original image" {
+    provide { std.sys.Host } {
+        let base = "abba --a test --b test --locations all --opt NIER_FSR=quality"
+        for side in ["a", "b"] {
+            let cmd = parse_command("$base --opt-$side $DEPTH_OPTION=1".split(" "))?
+            let plan = benchmark_plan(cmd, Map.new(), RunnerPaths {})?
+            for i in 0..4 {
+                let expected = if plan.arm_tags[i] == side { "1" } else { "0" }
+                assert plan.arm_options[i].get(DEPTH_OPTION)? == expected
+                assert menu_free_quality(plan.builds[i], plan.arm_options[i])
+            }
+        }
+        let plain = benchmark_plan(parse_command(base.split(" "))?, Map.new(), RunnerPaths {})?
+        for options in plain.arm_options { assert !options.contains_str(DEPTH_OPTION) }
+    }
+}

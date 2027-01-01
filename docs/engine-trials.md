@@ -27,8 +27,10 @@ the private EXE. The companion's optional `--cpu-slices` redirects two
 calls inside checked instructions. A resulting `site_mismatch` is a valid
 refusal and cannot establish activation.
 
-For a native comparison on the same renderer build, use a separate
-non-strict run for Forest Kingdom. See [scene quality](scene-quality.md).
+When one NVR arm specifies the depth flag, the other NVR arm defaults
+to an explicit off control. Both use the unmodified image and must report
+host status. For a native comparison on the same renderer build, use a
+separate non-strict run for Forest Kingdom. See [scene quality](scene-quality.md).
 
 ```bash
 "$DB" abba --a "$TAG" --b "$TAG" --blocks 1 --locations amusement_park,city_ruins_center,flooded_city,desert_center,abandoned_factory \
