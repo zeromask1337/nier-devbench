@@ -105,3 +105,20 @@ the expected direction with bounded angular steps and return near the
 start. Review `orbits` for the actual offsets. These samples check camera
 motion. They cannot rule out a one-frame image artifact. The normal
 A/B/B/A PNGs remain still views, even on rows labelled with a motion.
+
+## Count the submitted work
+
+Run this on a verified saved summary, including an exported FX summary.
+Verify the new receipt as well as both arms of the original run.
+
+```bash
+"$DB" analyze submissions "$OUT/summary.json" --bucket R09
+"$DB" verify "$ID" --command analyze
+```
+
+The report groups the profiler's pipeline rows by pass in each visit.
+It preserves the input digest, tag, frame count and timing mode. A shader
+hotlist can include both stages of the same draw. Summing that list can
+double count work. Compare index and draw totals per frame before using
+the pass timings. FX tile execution is particularly sensitive to inserting
+a timestamp around every draw. Keep `profile_draws` modes separate.

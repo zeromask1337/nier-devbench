@@ -85,6 +85,11 @@ priv enum AnalysisCommand {
         @cli.Command(value_name: "SHA256", help: "Require this fragment shader on the same draw as --require-layout") require_fs: Option<str>
         @cli.Command(value_name: "W,H", help: "Require this first color image size on the same draw as --require-layout") require_color_extent: Option<str>
     }
+    /// Count submitted draws and indices in a saved pass, once per pipeline
+    Submissions {
+        @cli.Command(positional: true, value_name: "SUMMARY") path: str
+        @cli.Command(value_name: "PASS") bucket: str
+    }
     /// Validate and disassemble a captured SPIR-V module with its full SHA-256
     Spirv {
         @cli.Command(positional: true) path: str
@@ -500,6 +505,7 @@ priv fn analyze_saved(cmd: AnalysisCommand, state_root: str, backend: Backend = 
             let target = profile_target(require_layout, require_fs, require_color_extent)?
             analyze_profile_json(load_profile(path, tag)?, target)?
         },
+        .Submissions { path, bucket } => std.json.encode(analyze_submissions(profile_text(path)?, bucket)?),
         .Spirv { path, sha256 } => disassemble_capture(path, sha256, state_root)?,
         .Counters { dxvk, stderr } => collect_counters_json(dxvk, stderr, Map.new())?,
         .Tail { prof_dir, start_mono_ns, end_mono_ns } => {
